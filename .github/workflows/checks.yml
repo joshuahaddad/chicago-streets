@@ -38,6 +38,11 @@ jobs:
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: uv run pyright
+      - name: JSON files (the pre-commit-hooks entries in .pre-commit-config.yaml)
+        run: |
+          for hook in check-json mixed-line-ending trailing-whitespace end-of-file-fixer; do
+            uv run pre-commit run "$hook" --all-files --show-diff-on-failure
+          done
       - run: uv run pytest -rs --cov --cov-report=term-missing:skip-covered
       - name: Coverage table in the job summary
         if: ${{ !cancelled() }}

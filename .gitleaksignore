@@ -1,2 +1,4 @@
 # Findings gitleaks reports that are not secrets, by fingerprint (commit:file:rule:line),
 # each with a comment saying what the value is.
+# A made-up test key in tests/test_bus_tracker_client.py on the bus-tracker-vehicles branch, replaced with "fake-key".
+2139249a625c6cfa2e1d50bd96e30878b0688ce2:tests/test_bus_tracker_client.py:generic-api-key:124

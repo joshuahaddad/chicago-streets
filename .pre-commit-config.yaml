@@ -17,6 +17,19 @@ repos:
     rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e # v8.30.1
     hooks:
       - id: gitleaks
+  # JSON files: valid, LF line endings, no trailing whitespace, one final newline. The three fixers
+  # rewrite the staged file; checks.yml runs the same four hooks on every file, where a change fails.
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: check-json
+      - id: mixed-line-ending
+        args: [--fix=lf]
+        types: [json]
+      - id: trailing-whitespace
+        types: [json]
+      - id: end-of-file-fixer
+        types: [json]
   - repo: local
     hooks:
       - id: uv-lock
