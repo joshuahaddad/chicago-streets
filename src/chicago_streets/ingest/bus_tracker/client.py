@@ -1,12 +1,9 @@
-"""The Bus Tracker client: classifying each attempt, retrying pending IDs, and merging the results.
+"""The Bus Tracker client: the HTTP calls, and the retry loop every call shares.
 
 The rules are in docs/design/0002-bus-tracker-client.md. Every call asks by one ID parameter, up to 10
 IDs at a time: `get_vehicles` by route (`rt`), `get_predictions_by_stop` by stop (`stpid`) and
-`get_predictions_by_vehicle` by vehicle (`vid`). The caller picks whichever needs fewer calls.
-
-The decisions are plain functions: `classify` turns one parsed attempt into a result per ID, or raises
-for a message that won't change on retry. Every message the client knows is in the tables below; any
-other raises `RequestRejected`, so a new one is added here rather than retried.
+`get_predictions_by_vehicle` by vehicle (`vid`). The caller picks whichever needs fewer calls. What
+each answer means is decided in `retry.py`; this module only runs the attempts.
 
 `CTABusAPI._collect` runs the attempts with tenacity, the same for every call. Each attempt asks only
 for the IDs still pending, and an ID keeps the result of the latest attempt that asked for it. A
@@ -21,10 +18,8 @@ never passed on: retryable ones become a retry, and what is raised is the client
 
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
 
 import httpx
 from tenacity import RetryCallState, RetryError, Retrying, TryAgain, retry_never
@@ -32,147 +27,23 @@ from tenacity import RetryCallState, RetryError, Retrying, TryAgain, retry_never
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
-    DailyLimitExceeded,
-    KeyRejected,
     MalformedResponse,
     RequestRejected,
 )
-from chicago_streets.ingest.bus_tracker.parse import (
-    Parsed,
+from chicago_streets.ingest.bus_tracker.predictions import (
     Prediction,
     PredictionKey,
-    Vehicle,
+    PredictionsResult,
     parse_predictions,
-    parse_vehicles,
 )
+from chicago_streets.ingest.bus_tracker.response import Parsed
+from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetrySettings, classify, pending_ids
+from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
 
 BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
 MAX_IDS = 10  # getvehicles takes at most 10 rt or vid, getpredictions 10 stpid or vid (guide pp.8, 25).
 KEY_FILE_VARIABLE = "CTA_BUS_TRACKER_KEY_FILE"
 TOO_MANY_REQUESTS = 429  # Retried like a 5xx; any other 4xx means our request was wrong.
-
-# The messages from the v3 guide's error table (pp.48-49) that the client acts on, as CTA sends them.
-NO_DATA = "No data found for parameter"  # The guide prints "parameter(s)"; a recorded response has this.
-SERVER_ERROR = "Internal server error - Unable to complete request at this time"
-DAILY_LIMIT = "Transaction limit for current day has been exceeded."
-KEY_MESSAGES = frozenset({"Invalid API access key supplied", "No API access key supplied", "No API access permitted"})
-
-Status = Literal["done", "empty", "pending"]
-
-
-@dataclass(frozen=True, kw_only=True)
-class IdResult[R]:
-    """One ID after an attempt: done (records came back), empty (No data found), or pending (retry it).
-
-    A pending ID keeps the records that did parse, in case no later attempt does better.
-    """
-
-    status: Status
-    records: tuple[R, ...]
-    dropped: int
-
-
-def raise_if_final(msg: str) -> None:
-    """Raise for a message that a retry won't change. Known retryable or empty messages return."""
-    if msg == DAILY_LIMIT:
-        raise DailyLimitExceeded(f"bus tracker: {msg}")
-    if msg in KEY_MESSAGES:
-        raise KeyRejected(f"bus tracker: {msg}")
-    if msg not in (NO_DATA, SERVER_ERROR):
-        raise RequestRejected(msg)
-
-
-def classify[R](attempt: Parsed[R], *, requested: tuple[str, ...]) -> dict[str, IdResult[R]]:
-    """Each requested ID's result from one parsed attempt.
-
-    A server error naming no ID, or a dropped record whose ID can't be read, leaves every ID pending:
-    we can't tell which one it was about.
-
-    Raises:
-        DailyLimitExceeded, KeyRejected, RequestRejected: a message that a retry won't change.
-    """
-    for error in attempt.errors:
-        raise_if_final(error.msg)
-    all_pending = None in attempt.dropped_ids or any(e.msg == SERVER_ERROR and e.about is None for e in attempt.errors)
-    failing = {e.about for e in attempt.errors if e.msg == SERVER_ERROR}
-    empty = {e.about for e in attempt.errors if e.msg == NO_DATA}
-    results: dict[str, IdResult[R]] = {}
-    for key in dict.fromkeys(requested) | dict.fromkeys(attempt.ids):
-        dropped = attempt.dropped_ids.count(key)
-        records = tuple(r for r, i in zip(attempt.records, attempt.ids, strict=True) if i == key)
-        status: Status
-        if all_pending or key in failing or dropped:
-            status = "pending"
-        elif key in empty or not records:
-            status = "empty"
-        else:
-            status = "done"
-        results[key] = IdResult(status=status, records=records, dropped=dropped)
-    return results
-
-
-def pending_ids[R](ids: tuple[str, ...], results: Mapping[str, IdResult[R]]) -> tuple[str, ...]:
-    """The IDs, in the order asked, that no attempt has asked for yet or whose latest result is pending."""
-    return tuple(key for key in ids if key not in results or results[key].status == "pending")
-
-
-@dataclass(frozen=True, kw_only=True)
-class RetrySettings:
-    """How long a call may take. The worst case, every attempt timing out, must end before the next poll.
-
-    Args:
-        timeout: seconds for one request, cut to the time left before the deadline.
-        waits: seconds to wait before each attempt; the first is 0, and the length is the number of attempts.
-        deadline: seconds for the whole call, under the poll interval.
-    """
-
-    timeout: float = 5.0
-    waits: tuple[float, ...] = (0.0, 1.0, 2.0, 4.0)
-    deadline: float = 25.0
-
-
-@dataclass(frozen=True, kw_only=True)
-class Collected[R]:
-    """What the retry loop gathered for one call: the bodies, the records, and each ID's final status.
-
-    `raw` holds every body received, one per attempt that got an answer. `failed` are the IDs still
-    pending when attempts ran out; their records that did parse are in `records`.
-    """
-
-    raw: tuple[bytes, ...]
-    records: tuple[R, ...]
-    dropped: int
-    empty: tuple[str, ...]
-    failed: tuple[str, ...]
-
-
-@dataclass(frozen=True, kw_only=True)
-class VehiclesResult:
-    """What one `get_vehicles` call returns.
-
-    `raw` holds every body received, one per attempt that got an answer. `failed_routes` are the routes
-    still pending when attempts ran out; their vehicles that did parse are in `vehicles`.
-    """
-
-    raw: tuple[bytes, ...]
-    vehicles: tuple[Vehicle, ...]
-    dropped: int
-    empty_routes: tuple[str, ...]
-    failed_routes: tuple[str, ...]
-
-
-@dataclass(frozen=True, kw_only=True)
-class PredictionsResult:
-    """What one `get_predictions_by_stop` or `get_predictions_by_vehicle` call returns.
-
-    `empty` and `failed` are stop IDs or vehicle IDs, whichever the call asked by; otherwise as `VehiclesResult`.
-    """
-
-    raw: tuple[bytes, ...]
-    predictions: tuple[Prediction, ...]
-    dropped: int
-    empty: tuple[str, ...]
-    failed: tuple[str, ...]
 
 
 def utc_now() -> datetime:

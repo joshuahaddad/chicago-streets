@@ -1,20 +1,13 @@
-"""Tests for chicago_streets.ingest.bus_tracker.client: classifying attempts, retrying, and merging by ID."""
+"""Tests for chicago_streets.ingest.bus_tracker.client: the HTTP calls, retrying, and merging by ID."""
 
 import traceback
-from datetime import UTC, date, datetime
-from pathlib import Path
+from datetime import UTC, datetime
 
 import httpx
 import pytest
+from conftest import FIXTURES, NO_DATA, SERVER_ERROR
 
-from chicago_streets.ingest.bus_tracker.client import (
-    CTABusAPI,
-    IdResult,
-    RetrySettings,
-    classify,
-    read_key,
-    utc_now,
-)
+from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
@@ -22,107 +15,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
     KeyRejected,
     RequestRejected,
 )
-from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Parsed, Vehicle
-
-NO_DATA = "No data found for parameter"  # As CTA sends it; the guide prints "parameter(s)".
-SERVER_ERROR = "Internal server error - Unable to complete request at this time"
-
-
-def bus(vid, rt):
-    return Vehicle(
-        vid=vid,
-        tmstmp=datetime(2026, 11, 20, 14, 15, 30),
-        lat=41.88,
-        lon=-87.63,
-        hdg=358,
-        pid=5432,
-        rt=rt,
-        des="Howard",
-        pdist=12400,
-        dly=False,
-        spd=14,
-        tatripid="1001",
-        tablockid="22 -701",
-        origtatripno="260001",
-        zone=None,
-        mode=1,
-        psgld=None,
-        stopid=None,
-        stopstatus=None,
-        timepointid=None,
-        sequence=None,
-        gtfsseq=None,
-        srvtmstmp=None,
-        blk=None,
-        stst=None,
-        stsd=date(2026, 11, 20),
-    )
-
-
-def parsed(*vehicles, dropped=(), errors=()):
-    return Parsed(records=vehicles, ids=tuple(v.rt for v in vehicles), dropped_ids=tuple(dropped), errors=tuple(errors))
-
-
-def test_each_route_is_done_empty_or_pending():
-    attempt = parsed(
-        bus("1", "22"),
-        bus("2", "36"),
-        dropped=["36"],
-        errors=[
-            ErrorEntry(msg=NO_DATA, about="8"),
-            ErrorEntry(msg=SERVER_ERROR, about="9"),
-        ],
-    )
-
-    assert classify(attempt, requested=("22", "36", "8", "9")) == {
-        "22": IdResult(status="done", records=(bus("1", "22"),), dropped=0),
-        "36": IdResult(status="pending", records=(bus("2", "36"),), dropped=1),
-        "8": IdResult(status="empty", records=(), dropped=0),
-        "9": IdResult(status="pending", records=(), dropped=0),
-    }
-
-
-def test_a_server_error_naming_no_route_leaves_every_route_pending():
-    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, about=None)])
-
-    outcome = classify(attempt, requested=("22", "36"))
-
-    assert {rt: r.status for rt, r in outcome.items()} == {"22": "pending", "36": "pending"}
-    assert outcome["22"].records == (bus("1", "22"),)
-
-
-def test_a_dropped_record_with_no_route_leaves_every_route_pending():
-    outcome = classify(parsed(bus("1", "22"), dropped=[None]), requested=("22", "36"))
-
-    assert {rt: r.status for rt, r in outcome.items()} == {"22": "pending", "36": "pending"}
-
-
-@pytest.mark.parametrize(
-    ("msg", "raised"),
-    [
-        ("Transaction limit for current day has been exceeded.", DailyLimitExceeded),
-        ("Invalid API access key supplied", KeyRejected),
-        ("No API access key supplied", KeyRejected),
-        ("No API access permitted", KeyRejected),
-        ("Invalid parameter provided", RequestRejected),
-        ("Maximum number of rt identifiers exceeded", RequestRejected),
-        ("A message nobody has seen before", RequestRejected),
-    ],
-)
-def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
-    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, about=None)])
-
-    with pytest.raises(raised):
-        classify(attempt, requested=("22",))
-
-
-def test_request_rejected_carries_the_message_so_it_can_be_added():
-    with pytest.raises(RequestRejected, match="A message nobody has seen before"):
-        unknown = ErrorEntry(msg="A message nobody has seen before", about="22")
-        classify(parsed(errors=[unknown]), requested=("22",))
-
-
-# --- The client: httpx with a scripted transport, a fake clock, and no real sleeping. ---
+from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
 
@@ -393,11 +286,6 @@ def test_our_clock_is_timezone_naive_utc():
     assert before <= now <= datetime.now(UTC).replace(tzinfo=None)
 
 
-# --- Recorded responses (tests/fixtures/bus_tracker/README.md) ---
-
-FIXTURES = Path(__file__).parent / "fixtures" / "bus_tracker"
-
-
 def recorded(name):
     return httpx.Response(200, content=(FIXTURES / f"{name}.json").read_bytes())
 
@@ -419,9 +307,6 @@ def test_a_recorded_bad_key_raises_key_rejected():
 
     with pytest.raises(KeyRejected):
         api(Script(clock, recorded("vehicles_bad_key")), clock).get_vehicles(("22",))
-
-
-# --- getpredictions: the same loop, keyed by stop or by vehicle ---
 
 
 def prediction_json(stpid, vid):
