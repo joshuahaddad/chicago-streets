@@ -2,7 +2,7 @@
 
 This directory is the maintained source for verifying the user-facing behaviour of chicago-streets
 against the live CTA Bus Tracker API. The user is the poller's author (issue #4): code that calls
-`CTABusAPI.get_vehicles` and relies on what it returns or raises. Read this index, then use the matching
+`CTABusAPI.get_vehicles` or the prediction calls and relies on what they return or raise. Read this index, then use the matching
 feature file as the recipe.
 
 ## Baseline preconditions
@@ -51,8 +51,9 @@ then uses exactly four H2 sections in this order.
 - [Routes with no data, mixed with vehicles](./mixed-routes.md): one call returns vehicles for some routes and an empty result for routes with no buses or that don't exist.
 - [Timestamps in UTC](./timestamps-utc.md): CTA's Chicago local `tmstmp` comes back as naive UTC to the second.
 - [A rejected key](./key-rejected.md): a bad key raises `KeyRejected` at once, without retrying.
+- [Predictions by stop or by vehicle](./predictions.md): one call returns predictions for the stops or vehicles that have them, and an empty result for IDs that don't exist, with times in UTC from CTA's unix milliseconds.
 
 Not drivable live: malformed records and server errors. CTA's live data is well formed, so `dropped` is
-0 and `failed_routes` is empty on a healthy day; their handling is proven by the unit tests in
+0 and `failed_routes` and `failed` are empty on a healthy day; their handling is proven by the unit tests in
 `tests/test_bus_tracker_client.py` and `tests/test_bus_tracker_parse.py`. A live run proves only that
 nothing is dropped or failed on real data.

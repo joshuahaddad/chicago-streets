@@ -6,8 +6,10 @@ the repo root with `uv run --no-sync`. Subcommands:
 
 - `doctor`: read-only checks of the env, the package and the key file, then one live call (`--offline` skips it).
 - `vehicles`: one `CTABusAPI.get_vehicles` call, checked against the routes expected to have vehicles or none.
+- `predictions`: one `get_predictions_by_stop` or `get_predictions_by_vehicle` call, checked the same way.
 - `bad-key`: one `get_vehicles` call with a made-up key, which CTA must refuse with `KeyRejected`.
 - `pick-routes`: from CTA's GTFS feed, the busiest bus routes and the routes with no service on a service day.
+- `pick-stops`: from the same feed, the stops of one of a route's trips on a service day, and a stop ID that isn't one.
 
 Every subcommand writes `command.json` and `summary.json`, plus each raw body CTA sent, to a new
 directory under the evidence root, and prints the summary. The key is never printed or written: a
@@ -26,6 +28,7 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -37,7 +40,7 @@ import httpx
 import chicago_streets
 from chicago_streets.ingest.bus_tracker.client import KEY_FILE_VARIABLE, CTABusAPI, RetrySettings, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import BusTrackerError
-from chicago_streets.ingest.bus_tracker.parse import TIMESTAMP_FORMAT, Vehicle
+from chicago_streets.ingest.bus_tracker.parse import TIMESTAMP_FORMAT, Prediction, Vehicle, from_unix_ms
 
 EVIDENCE_VARIABLE = "VERIFY_EVIDENCE_ROOT"
 CHICAGO = ZoneInfo("America/Chicago")
@@ -48,6 +51,8 @@ GTFS_MAX_AGE = timedelta(days=7)
 BUS = "3"  # GTFS route_type for bus.
 MAX_FUTURE_SECONDS = 120  # A vehicle's tmstmp may run a little ahead of our clock, not more.
 MAX_AGE_SECONDS = 3600  # Older than this means a stale vehicle or a wrong UTC offset.
+NEVER_A_STOP = "999999"  # Not in CTA's stops.txt; pick-stops checks it against the feed.
+STOPS_PICKED = 5  # From the middle of the trip, where every bus on the route passes.
 
 
 @dataclass
@@ -56,10 +61,12 @@ class Traffic:
 
     requests: int = 0
     bodies: list[tuple[int, bytes]] = field(default_factory=list)
+    params: list[dict[str, str]] = field(default_factory=list)
 
     def on_request(self, request: httpx.Request) -> None:
-        # Count only: the request's URL holds the key.
+        # Never the URL, which holds the key: a count, and the query without the key.
         self.requests += 1
+        self.params.append({k: v for k, v in request.url.params.items() if k != "key"})
 
     def on_response(self, response: httpx.Response) -> None:
         self.bodies.append((response.status_code, response.read()))
@@ -122,13 +129,13 @@ def client(key: str, traffic: Traffic) -> CTABusAPI:
     return CTABusAPI(http=http, key=key, settings=RetrySettings())
 
 
-def call(api: CTABusAPI, routes: tuple[str, ...]) -> tuple[Any, str]:
-    """`get_vehicles`, and the outcome's name: `returned`, or the client exception's class name.
+def call(request: Callable[[], Any]) -> tuple[Any, str]:
+    """One client call's result, and the outcome's name: `returned`, or the client exception's class name.
 
     Any other exception is reported by its type only, since httpx's messages hold the URL and the key.
     """
     try:
-        return api.get_vehicles(routes), "returned"
+        return request(), "returned"
     except BusTrackerError as error:
         return error, type(error).__name__
     except Exception as error:  # noqa: BLE001 - reported by type, never by message.
@@ -160,7 +167,8 @@ def doctor(args: argparse.Namespace) -> bool:
     keys: tuple[str, ...] = ()
     if all(checks.values()) and not args.offline:
         keys = (read_key(environ),)
-        result, outcome = call(client(keys[0], traffic), (DOCTOR_ROUTE,))
+        api = client(keys[0], traffic)
+        result, outcome = call(lambda: api.get_vehicles((DOCTOR_ROUTE,)))
         summary |= {"route": DOCTOR_ROUTE, "outcome": outcome, "http_requests": traffic.requests}
         checks["live_call_answered"] = outcome == "returned"
         if isinstance(result, BusTrackerError):
@@ -168,12 +176,12 @@ def doctor(args: argparse.Namespace) -> bool:
     return write_evidence(run_dir, summary, traffic, keys)
 
 
-def raw_records(traffic: Traffic) -> list[list[dict[str, Any]]]:
-    """The `vehicle` records of each raw body, as CTA sent them; an empty list for a body that isn't JSON."""
+def raw_records(traffic: Traffic, entries: str = "vehicle") -> list[list[dict[str, Any]]]:
+    """The `entries` records of each raw body, as CTA sent them; an empty list for a body that isn't JSON."""
     records: list[list[dict[str, Any]]] = []
     for _, body in traffic.bodies:
         try:
-            records.append(json.loads(body)["bustime-response"].get("vehicle", []))
+            records.append(json.loads(body)["bustime-response"].get(entries, []))
         except (ValueError, KeyError, TypeError, AttributeError):
             records.append([])
     return records
@@ -226,7 +234,8 @@ def vehicles(args: argparse.Namespace) -> bool:
     key = read_key(dict(os.environ))
     traffic = Traffic()
     polled_at = utc_now()
-    result, outcome = call(client(key, traffic), routes)
+    api = client(key, traffic)
+    result, outcome = call(lambda: api.get_vehicles(routes))
     summary: dict[str, Any] = {"subcommand": "vehicles", "routes": list(routes), "outcome": outcome}
     checks = {"returned": outcome == "returned"}
     if outcome == "returned":
@@ -249,6 +258,79 @@ def vehicles(args: argparse.Namespace) -> bool:
     return write_evidence(run_dir, summary, traffic, (key,))
 
 
+def prediction_time_checks(
+    predictions: tuple[Prediction, ...], raw: list[list[dict[str, Any]]], polled_at: datetime
+) -> dict[str, bool]:
+    """Whether each parsed time is naive UTC equal to CTA's unix milliseconds, generated recently, and in order."""
+    # A vehicle has one prediction per stop, so (stpid, vid) finds the record CTA sent for each prediction.
+    sent = {(r.get("stpid"), r.get("vid")): r for body in raw for r in body}
+    matched = True
+    for p in predictions:
+        record = sent.get((p.stpid, p.vid))
+        times = None if record is None else (from_unix_ms(record["tmstmp"]), from_unix_ms(record["prdtm"]))
+        matched = matched and times == (p.tmstmp, p.prdtm)
+    ages = [(polled_at - p.tmstmp).total_seconds() for p in predictions]
+    return {
+        "times_naive": all(p.tmstmp.tzinfo is None and p.prdtm.tzinfo is None for p in predictions),
+        "times_equal_unix_ms_sent": matched,
+        "tmstmp_not_in_future": all(age >= -MAX_FUTURE_SECONDS for age in ages),
+        "tmstmp_recent": all(age <= MAX_AGE_SECONDS for age in ages),
+        "prdtm_not_before_tmstmp": all(p.prdtm >= p.tmstmp for p in predictions),
+    }
+
+
+def predictions(args: argparse.Namespace) -> bool:
+    ids = tuple(dict.fromkeys(args.expect_predictions + args.expect_empty))
+    run_dir = new_run_dir(f"predictions-{args.by}")
+    key = read_key(dict(os.environ))
+    traffic = Traffic()
+    polled_at = utc_now()
+    api = client(key, traffic)
+    by_stop = args.by == "stpid"
+    result, outcome = call(lambda: api.get_predictions_by_stop(ids) if by_stop else api.get_predictions_by_vehicle(ids))
+    summary: dict[str, Any] = {"subcommand": "predictions", "by": args.by, "ids": list(ids), "outcome": outcome}
+    checks = {"returned": outcome == "returned"}
+    if outcome == "returned":
+        raw = raw_records(traffic, "prd")
+        per_id = Counter(p.stpid if by_stop else p.vid for p in result.predictions)
+        sample = result.predictions[0] if result.predictions else None
+        summary |= {
+            "query_sent_without_key": traffic.params,
+            "attempts_with_a_body": len(result.raw),
+            "predictions_per_id": dict(per_id),
+            "empty": list(result.empty),
+            "failed": list(result.failed),
+            "dropped": result.dropped,
+            "raw_prd_records_per_attempt": [len(body) for body in raw],
+            "vids_seen": sorted({p.vid for p in result.predictions}),
+            "prdctdn_values": sorted({p.prdctdn for p in result.predictions}),
+            "polled_at_utc": polled_at.isoformat(),
+            "sample": None
+            if sample is None
+            else {
+                "stpid": sample.stpid,
+                "vid": sample.vid,
+                "tmstmp_utc": sample.tmstmp,
+                "prdtm_utc": sample.prdtm,
+                "prdctdn": sample.prdctdn,
+            },
+        }
+        checks["sent_unix_time"] = all(q.get("unixTime") == "true" for q in traffic.params)
+        for key_id in args.expect_predictions:
+            checks[f"{args.by}_{key_id}_has_predictions"] = key_id in per_id
+        for key_id in args.expect_empty:
+            checks[f"{args.by}_{key_id}_empty"] = key_id in result.empty
+        checks["no_failed"] = not result.failed
+        checks["empty_as_expected"] = set(result.empty) == set(args.expect_empty)
+        if len(traffic.bodies) == 1:
+            checks["records_sent_equal_kept_plus_dropped"] = len(raw[0]) == len(result.predictions) + result.dropped
+        checks |= prediction_time_checks(result.predictions, raw, polled_at)
+    elif isinstance(result, BusTrackerError):
+        summary["message"] = str(result)
+    summary |= {"http_requests": traffic.requests, "checks": checks}
+    return write_evidence(run_dir, summary, traffic, (key,))
+
+
 def bad_key(args: argparse.Namespace) -> bool:
     run_dir = new_run_dir("bad-key")
     with tempfile.TemporaryDirectory() as scratch:
@@ -257,7 +339,8 @@ def bad_key(args: argparse.Namespace) -> bool:
         key_file.write_text(FAKE_KEY + "\n")
         key = read_key({KEY_FILE_VARIABLE: str(key_file)})
     traffic = Traffic()
-    result, outcome = call(client(key, traffic), (args.route,))
+    api = client(key, traffic)
+    result, outcome = call(lambda: api.get_vehicles((args.route,)))
     summary: dict[str, Any] = {"subcommand": "bad-key", "route": args.route, "outcome": outcome}
     if isinstance(result, BusTrackerError):
         summary["message"] = str(result)
@@ -328,6 +411,43 @@ def pick_routes(args: argparse.Namespace) -> bool:
     return write_evidence(run_dir, summary, Traffic(), ())
 
 
+def trip_stops(feed: zipfile.ZipFile, trip_id: str) -> list[str]:
+    """One trip's stop IDs in order. Filters stop_times.txt (about 200 MB) by line before parsing it."""
+    prefix = f"{trip_id},"
+    with feed.open("stop_times.txt") as raw:
+        lines = io.TextIOWrapper(raw, encoding="utf-8-sig")
+        header = next(lines)
+        matching = [line for line in lines if line.startswith(prefix)]
+    stops = list(csv.DictReader([header, *matching]))
+    return [s["stop_id"] for s in sorted(stops, key=lambda s: int(s["stop_sequence"]))]
+
+
+def pick_stops(args: argparse.Namespace) -> bool:
+    day = args.date or datetime.now(CHICAGO).date()
+    run_dir = new_run_dir("pick-stops")
+    with zipfile.ZipFile(gtfs_zip()) as feed:
+        calendar, exceptions = rows(feed, "calendar.txt"), rows(feed, "calendar_dates.txt")
+        today = services_on(day, calendar, exceptions)
+        trips = [
+            t["trip_id"] for t in rows(feed, "trips.txt") if t["route_id"] == args.route and t["service_id"] in today
+        ]
+        stop_ids = {s["stop_id"] for s in rows(feed, "stops.txt")}
+        stops = trip_stops(feed, trips[0]) if trips else []
+    middle = len(stops) // 2
+    picked = stops[max(0, middle - STOPS_PICKED // 2) :][:STOPS_PICKED]
+    summary: dict[str, Any] = {
+        "subcommand": "pick-stops",
+        "service_day": day.isoformat(),
+        "route": args.route,
+        "trip_stops": len(stops),
+        "stops": picked,
+        "never_a_stop": NEVER_A_STOP if NEVER_A_STOP not in stop_ids else None,
+        "http_requests": 0,
+        "checks": {"route_runs_on_day": bool(trips), "stops_found": bool(picked)},
+    }
+    return write_evidence(run_dir, summary, Traffic(), ())
+
+
 def routes_arg(value: str) -> list[str]:
     return [rt.strip() for rt in value.split(",") if rt.strip()]
 
@@ -342,15 +462,26 @@ def main() -> None:
     sub.add_argument("--expect-vehicles", type=routes_arg, default=[], help="routes that must return vehicles")
     sub.add_argument("--expect-empty", type=routes_arg, default=[], help="routes that must come back No data found")
     sub.set_defaults(run=vehicles)
+    sub = commands.add_parser("predictions", help="one get_predictions call by stop or vehicle, checked")
+    sub.add_argument("--by", choices=["stpid", "vid"], required=True, help="ask by stop or by vehicle")
+    sub.add_argument("--expect-predictions", type=routes_arg, default=[], help="IDs that must return predictions")
+    sub.add_argument("--expect-empty", type=routes_arg, default=[], help="IDs that must come back No data found")
+    sub.set_defaults(run=predictions)
     sub = commands.add_parser("bad-key", help="one call with a made-up key")
     sub.add_argument("--route", default=DOCTOR_ROUTE)
     sub.set_defaults(run=bad_key)
     sub = commands.add_parser("pick-routes", help="busiest and no-service bus routes for a service day, from GTFS")
     sub.add_argument("--date", type=date.fromisoformat, help="service day, YYYY-MM-DD; default today in Chicago")
     sub.set_defaults(run=pick_routes)
+    sub = commands.add_parser("pick-stops", help="stops on one of a route's trips on a service day, from GTFS")
+    sub.add_argument("--route", required=True, help="a route from pick-routes' busiest_routes")
+    sub.add_argument("--date", type=date.fromisoformat, help="service day, YYYY-MM-DD; default today in Chicago")
+    sub.set_defaults(run=pick_stops)
     args = parser.parse_args()
     if args.run is vehicles and not args.expect_vehicles + args.expect_empty:
         parser.error("vehicles: give --expect-vehicles, --expect-empty, or both")
+    if args.run is predictions and not args.expect_predictions + args.expect_empty:
+        parser.error("predictions: give --expect-predictions, --expect-empty, or both")
     sys.exit(0 if args.run(args) else 1)
 
 
