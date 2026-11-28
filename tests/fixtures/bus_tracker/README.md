@@ -1,12 +1,12 @@
 # Bus Tracker responses
 
-`getvehicles` and `getpredictions` bodies in the shape the live v3 API sends with `format=json&tmres=s`
+`getvehicles`, `getpredictions` and `getpatterns` bodies in the shape the live v3 API sends with `format=json&tmres=s`
 (and `unixTime=true` for predictions): its field order, JSON types and indentation, as recorded on
 2026-11-28. Every response was HTTP 200.
 
-The vehicle and prediction files are made up: invented buses and stops, so no CTA data is kept in the
-repo. The error-only files are the bodies as recorded, since they hold only CTA's message and the route,
-stop or vehicle asked for.
+The vehicle, prediction and pattern files are made up: invented buses, stops and paths, so no CTA data
+is kept in the repo. The error-only files are the bodies as recorded, since they hold only CTA's message
+and the route, stop, vehicle or pattern asked for.
 
 | File | `rt` | What it shows |
 |---|---|---|
@@ -25,6 +25,16 @@ stop or vehicle asked for.
 With `unixTime=true`, `tmstmp` and `prdtm` are UTC milliseconds sent as JSON strings. Prediction bodies
 differ from the guide's schema: `psgld` is blank rather than `N/A`, `prdctdn` is a string (minutes, or
 `DUE`), and `gtfsseq` and `nbus` are never sent.
+
+| File | `pid` | What it shows |
+|---|---|---|
+| `patterns_9001_99999999.json` | `9001,99999999` | Made up. A pattern of stops and waypoints, and an error for a pattern that doesn't exist, in one response |
+| `patterns_900002.json` | `900002` | Made up. A detour pattern: `dtrid`, the original path in `dtrpt`, and fractional `ln` and `pdist` |
+| `patterns_99999999.json` | `99999999` | Recorded. A pattern that doesn't exist: `No data found for parameter`, as for a route |
+
+Pattern bodies differ from the guide's schema: `ln` is a float, fractional on newer patterns (six-digit
+`pid`s, such as 89371.52), and every point sends `pdist`, which is `0.0` on every waypoint. `dtrpt`
+points number their own `seq` from 1.
 
 The no-data message is `No data found for parameter`, not the guide's `No data found for parameter(s)`.
 

@@ -1,8 +1,9 @@
 """The Bus Tracker client: the HTTP calls, and the retry loop every call shares.
 
 The rules are in docs/design/0002-bus-tracker-client.md. Every call asks by one ID parameter, up to 10
-IDs at a time: `get_vehicles` by route (`rt`), `get_predictions_by_stop` by stop (`stpid`) and
-`get_predictions_by_vehicle` by vehicle (`vid`). The caller picks whichever needs fewer calls. What
+IDs at a time: `get_vehicles` by route (`rt`), `get_predictions_by_stop` by stop (`stpid`),
+`get_predictions_by_vehicle` by vehicle (`vid`) and `get_patterns` by pattern (`pid`). For predictions
+the caller picks whichever needs fewer calls. What
 each answer means is decided in `retry.py`; this module only runs the attempts.
 
 `CTABusAPI._collect` runs the attempts with tenacity, the same for every call. Each attempt asks only
@@ -30,6 +31,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
     MalformedResponse,
     RequestRejected,
 )
+from chicago_streets.ingest.bus_tracker.patterns import PatternsResult, parse_patterns
 from chicago_streets.ingest.bus_tracker.predictions import (
     Prediction,
     PredictionKey,
@@ -41,7 +43,7 @@ from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetryS
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
 
 BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
-MAX_IDS = 10  # getvehicles takes at most 10 rt or vid, getpredictions 10 stpid or vid (guide pp.8, 25).
+MAX_IDS = 10  # At most 10 rt or vid (getvehicles), stpid or vid (getpredictions), pid (getpatterns): pp.8, 20, 25.
 KEY_FILE_VARIABLE = "CTA_BUS_TRACKER_KEY_FILE"
 TOO_MANY_REQUESTS = 429  # Retried like a 5xx; any other 4xx means our request was wrong.
 
@@ -118,6 +120,19 @@ class CTABusAPI:
             BusTrackerUnavailable: no vehicle succeeded within the attempts and the deadline.
         """
         return self._get_predictions("vid", vehicles)
+
+    def get_patterns(self, pids: tuple[str, ...]) -> PatternsResult:
+        """Up to 10 patterns by ID (a vehicle's `pid`), retrying the patterns that fail.
+
+        Raises:
+            ValueError: no pattern IDs, or more than 10.
+            DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
+            BusTrackerUnavailable: no pattern succeeded within the attempts and the deadline.
+        """
+        got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
+        return PatternsResult(
+            raw=got.raw, patterns=got.records, dropped=got.dropped, empty=got.empty, failed=got.failed
+        )
 
     def _get_predictions(self, by: PredictionKey, ids: tuple[str, ...]) -> PredictionsResult:
         """`getpredictions` asked by `by`. `unixTime=true` makes every time UTC, so no repeated-hour rule applies."""
