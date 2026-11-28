@@ -1,0 +1,67 @@
+{
+	"bustime-response": {
+		"ptr": [
+			{
+				"pid": 9001,
+				"ln": 1500.0,
+				"rtdir": "Eastbound",
+				"pt": [
+					{
+						"seq": 1,
+						"lat": 41.9,
+						"lon": -87.7,
+						"typ": "S",
+						"stpid": "9101",
+						"stpnm": "Example & First",
+						"pdist": 0.0
+					},
+					{
+						"seq": 2,
+						"lat": 41.9,
+						"lon": -87.699,
+						"typ": "W",
+						"pdist": 0.0
+					},
+					{
+						"seq": 3,
+						"lat": 41.9001,
+						"lon": -87.698,
+						"typ": "W",
+						"pdist": 0.0
+					},
+					{
+						"seq": 4,
+						"lat": 41.9001,
+						"lon": -87.697,
+						"typ": "S",
+						"stpid": "9102",
+						"stpnm": "Example & Second",
+						"pdist": 720.0
+					},
+					{
+						"seq": 5,
+						"lat": 41.9002,
+						"lon": -87.696,
+						"typ": "W",
+						"pdist": 0.0
+					},
+					{
+						"seq": 6,
+						"lat": 41.9002,
+						"lon": -87.695,
+						"typ": "S",
+						"stpid": "9103",
+						"stpnm": "Example & Third",
+						"pdist": 1500.0
+					}
+				]
+			}
+		],
+		"error": [
+			{
+				"pid": "99999999",
+				"msg": "No data found for parameter"
+			}
+		]
+	}
+}

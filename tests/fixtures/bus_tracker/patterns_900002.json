@@ -1,0 +1,91 @@
+{
+	"bustime-response": {
+		"ptr": [
+			{
+				"pid": 900002,
+				"ln": 2210.75,
+				"rtdir": "Eastbound",
+				"pt": [
+					{
+						"seq": 1,
+						"lat": 41.9,
+						"lon": -87.7,
+						"typ": "S",
+						"stpid": "9101",
+						"stpnm": "Example & First",
+						"pdist": 0.0
+					},
+					{
+						"seq": 2,
+						"lat": 41.901,
+						"lon": -87.7,
+						"typ": "W",
+						"pdist": 0.0
+					},
+					{
+						"seq": 3,
+						"lat": 41.902,
+						"lon": -87.698,
+						"typ": "S",
+						"stpid": "9201",
+						"stpnm": "Detour & First",
+						"pdist": 1105.3756
+					},
+					{
+						"seq": 4,
+						"lat": 41.9015,
+						"lon": -87.696,
+						"typ": "W",
+						"pdist": 0.0
+					},
+					{
+						"seq": 5,
+						"lat": 41.9002,
+						"lon": -87.695,
+						"typ": "S",
+						"stpid": "9103",
+						"stpnm": "Example & Third",
+						"pdist": 2210.75
+					}
+				],
+				"dtrid": "00000000-0000-4000-8000-000000000001",
+				"dtrpt": [
+					{
+						"seq": 1,
+						"lat": 41.9,
+						"lon": -87.7,
+						"typ": "S",
+						"stpid": "9101",
+						"stpnm": "Example & First",
+						"pdist": 0.0
+					},
+					{
+						"seq": 2,
+						"lat": 41.9001,
+						"lon": -87.697,
+						"typ": "S",
+						"stpid": "9102",
+						"stpnm": "Example & Second",
+						"pdist": 720.0
+					},
+					{
+						"seq": 3,
+						"lat": 41.9002,
+						"lon": -87.696,
+						"typ": "W",
+						"pdist": 0.0
+					},
+					{
+						"seq": 4,
+						"lat": 41.9002,
+						"lon": -87.695,
+						"typ": "S",
+						"stpid": "9103",
+						"stpnm": "Example & Third",
+						"pdist": 1500.0
+					}
+				]
+			}
+		]
+	}
+}

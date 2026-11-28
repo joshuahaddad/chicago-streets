@@ -1,5 +1,6 @@
 """Tests for chicago_streets.ingest.bus_tracker.client: the HTTP calls, retrying, and merging by ID."""
 
+import json
 import traceback
 from datetime import UTC, datetime
 
@@ -423,4 +424,49 @@ def test_too_many_or_no_stops_or_vehicles_is_refused_before_any_request():
         api(script, clock).get_predictions_by_stop(eleven)
     with pytest.raises(ValueError, match="vid"):
         api(script, clock).get_predictions_by_vehicle(())
+    assert script.requests == []
+
+
+# --- getpatterns: the same loop, keyed by pid ---
+
+
+def test_patterns_ask_by_pid():
+    clock = Clock()
+    script = Script(clock, recorded("patterns_9001_99999999"))
+
+    result = api(script, clock).get_patterns(("9001", "99999999"))
+
+    (request,) = script.requests
+    assert str(request.url).startswith("https://www.ctabustracker.com/bustime/api/v3/getpatterns?")
+    assert dict(request.url.params) == {"key": KEY, "pid": "9001,99999999", "format": "json", "tmres": "s"}
+    assert [p.pid for p in result.patterns] == [9001]
+    assert (result.empty, result.failed, result.dropped) == (("99999999",), (), 0)
+
+
+def test_a_pattern_with_a_malformed_point_is_asked_for_again():
+    clock = Clock()
+    good = json.loads((FIXTURES / "patterns_9001_99999999.json").read_bytes())["bustime-response"]["ptr"][0]
+    broken = json.loads(json.dumps(good))
+    del broken["pt"][3]["pdist"]  # a stop with no distance
+    script = Script(
+        clock,
+        httpx.Response(200, json={"bustime-response": {"ptr": [broken]}}),
+        httpx.Response(200, json={"bustime-response": {"ptr": [good]}}),
+    )
+
+    result = api(script, clock).get_patterns(("9001",))
+
+    assert [r.url.params["pid"] for r in script.requests] == ["9001", "9001"]
+    assert [len(p.points) for p in result.patterns] == [6]
+    assert result.dropped == 0
+
+
+def test_too_many_or_no_pids_is_refused_before_any_request():
+    clock = Clock()
+    script = Script(clock)
+
+    with pytest.raises(ValueError, match="pid"):
+        api(script, clock).get_patterns(tuple(str(n) for n in range(11)))
+    with pytest.raises(ValueError, match="pid"):
+        api(script, clock).get_patterns(())
     assert script.requests == []
