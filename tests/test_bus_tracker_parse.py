@@ -8,7 +8,7 @@ import pytest
 
 from chicago_streets.errors import ChicagoStreetsError
 from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
-from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, VehicleParse
+from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Prediction, PredictionParse, Vehicle, VehicleParse
 
 # Our own clock at the poll, in UTC. 20 November 2026 is CST, UTC-6.
 POLLED_AT = datetime(2026, 11, 20, 14, 16, 0)
@@ -162,13 +162,13 @@ def test_error_entries_come_back_beside_the_vehicles():
     result = VehicleParse.from_body(body(vehicle(rt="22"), errors=[no_data]), polled_at=POLLED_AT)
 
     assert [v.rt for v in result.vehicles] == ["22"]
-    assert result.errors == (ErrorEntry(msg="No data found for parameter(s)", rt="8", vid=None),)
+    assert result.errors == (ErrorEntry(msg="No data found for parameter(s)", rt="8", stpid=None, vid=None),)
 
 
 def test_an_error_about_the_whole_request_names_no_route():
     result = VehicleParse.from_body(body(errors=[{"msg": "Invalid API access key supplied"}]), polled_at=POLLED_AT)
 
-    assert result.errors == (ErrorEntry(msg="Invalid API access key supplied", rt=None, vid=None),)
+    assert result.errors == (ErrorEntry(msg="Invalid API access key supplied", rt=None, stpid=None, vid=None),)
     assert result.vehicles == ()
 
 
@@ -229,3 +229,169 @@ def test_a_recorded_multi_route_call_mixes_vehicles_and_route_errors():
         ("1", "No data found for parameter"),
         ("888", "No data found for parameter"),
     }
+
+
+# --- getpredictions ---
+
+
+def prediction(**overrides):
+    """One prediction as CTA sends it with unixTime=true: times as millisecond strings, as recorded 2026-11-28."""
+    record = {
+        "tmstmp": "1795891271000",  # 2026-11-28 18:41:11 UTC
+        "typ": "A",
+        "stpnm": "Example & First",
+        "stpid": "9101",
+        "vid": "9001",
+        "dstp": 300,
+        "rt": "22",
+        "rtdd": "22",
+        "rtdir": "Southbound",
+        "des": "Example Terminal",
+        "prdtm": "1795891310000",  # 2026-11-28 18:41:50 UTC
+        "tablockid": "22 -901",
+        "tatripid": "100001",
+        "origtatripno": "200001",
+        "dly": False,
+        "dyn": 0,
+        "prdctdn": "DUE",
+        "zone": "",
+        "psgld": "",
+        "stst": 40001,
+        "stsd": "2026-11-28",
+        "flagstop": 0,
+    }
+    record.update(overrides)
+    return {k: (None if v is JSON_NULL else v) for k, v in record.items() if v is not None}
+
+
+def prediction_body(*predictions, errors=()):
+    response = {}
+    if predictions:
+        response["prd"] = list(predictions)
+    if errors:
+        response["error"] = list(errors)
+    return json.dumps({"bustime-response": response}).encode()
+
+
+def test_a_well_formed_prediction_parses_into_our_types():
+    result = PredictionParse.from_body(prediction_body(prediction()), by="stpid")
+
+    assert result.predictions == (
+        Prediction(
+            tmstmp=datetime(2026, 11, 28, 18, 41, 11),
+            typ="A",
+            stpnm="Example & First",
+            stpid="9101",
+            vid="9001",
+            dstp=300,
+            rt="22",
+            rtdd="22",
+            rtdir="Southbound",
+            des="Example Terminal",
+            prdtm=datetime(2026, 11, 28, 18, 41, 50),
+            tablockid="22 -901",
+            tatripid="100001",
+            origtatripno="200001",
+            dly=False,
+            dyn=0,
+            prdctdn="DUE",
+            zone=None,
+            psgld=None,
+            gtfsseq=None,
+            nbus=None,
+            stst=40001,
+            stsd=date(2026, 11, 28),
+            flagstop=0,
+        ),
+    )
+    assert result.dropped_ids == ()
+    assert result.errors == ()
+
+
+def test_prediction_times_keep_their_milliseconds_as_naive_utc():
+    (parsed,) = PredictionParse.from_body(prediction_body(prediction(prdtm="1795891310250")), by="stpid").predictions
+
+    assert parsed.prdtm == datetime(2026, 11, 28, 18, 41, 50, 250000)
+    assert parsed.prdtm.tzinfo is None
+
+
+def test_a_passenger_load_of_n_a_is_none_as_for_vehicles():
+    (parsed,) = PredictionParse.from_body(prediction_body(prediction(psgld="N/A")), by="stpid").predictions
+
+    assert parsed.psgld is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"prdtm": None}, id="a required field missing"),
+        pytest.param({"prdtm": "20261128 12:41:50"}, id="a local time, not unix milliseconds"),
+        pytest.param({"dstp": "far"}, id="a number that won't convert"),
+        pytest.param({"dly": "false"}, id="a dly that isn't a boolean"),
+        pytest.param({"prdctdn": JSON_NULL}, id="a JSON null in a text field"),
+    ],
+)
+@pytest.mark.parametrize("by", ["stpid", "vid"])
+def test_a_malformed_prediction_is_dropped_under_the_id_the_call_asked_by(bad, by):
+    records = prediction_body(prediction(), prediction(stpid="9102", vid="9002", **bad), prediction())
+    result = PredictionParse.from_body(records, by=by)
+
+    assert len(result.predictions) == 2
+    assert result.dropped_ids == ({"stpid": "9102", "vid": "9002"}[by],)
+
+
+def test_a_dropped_prediction_whose_id_cant_be_read_names_none():
+    result = PredictionParse.from_body(prediction_body(prediction(stpid=JSON_NULL, prdtm=None)), by="stpid")
+
+    assert result.dropped_ids == (None,)
+
+
+def test_error_entries_name_the_stop_or_vehicle_they_are_about():
+    errors = [
+        {"stpid": "999999", "msg": "No data found for parameter"},
+        {"vid": "99999", "msg": "No data found for parameter"},
+    ]
+    result = PredictionParse.from_body(prediction_body(errors=errors), by="stpid")
+
+    assert result.errors == (
+        ErrorEntry(msg="No data found for parameter", rt=None, stpid="999999", vid=None),
+        ErrorEntry(msg="No data found for parameter", rt=None, stpid=None, vid="99999"),
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b"<html>502 Bad Gateway</html>", id="not JSON"),
+        pytest.param(prediction_body(errors=[{"stpid": "9101"}]), id="an error entry with no msg"),
+    ],
+)
+def test_a_predictions_body_that_isnt_a_bus_tracker_response_is_malformed(raw):
+    with pytest.raises(MalformedResponse):
+        PredictionParse.from_body(raw, by="stpid")
+
+
+def recorded_predictions(name, by):
+    return PredictionParse.from_body((FIXTURES / f"{name}.json").read_bytes(), by=by)
+
+
+def test_a_recorded_stop_call_mixes_predictions_and_a_missing_stop():
+    result = recorded_predictions("predictions_9101_999999", by="stpid")
+
+    assert [(p.stpid, p.prdctdn) for p in result.predictions] == [("9101", "DUE"), ("9101", "11")]
+    assert {(p.psgld, p.zone, p.gtfsseq, p.nbus) for p in result.predictions} == {(None, None, None, None)}
+    assert [(e.stpid, e.msg) for e in result.errors] == [("999999", "No data found for parameter")]
+
+
+def test_a_recorded_vehicle_call_has_a_prediction_for_each_coming_stop():
+    result = recorded_predictions("predictions_vid_9001_99999", by="vid")
+
+    assert [p.stpid for p in result.predictions] == ["9101", "9102", "9103"]
+    assert [(e.vid, e.msg) for e in result.errors] == [("99999", "No data found for parameter")]
+
+
+def test_a_recorded_missing_stop_has_only_its_error():
+    result = recorded_predictions("predictions_999999", by="stpid")
+
+    assert (result.predictions, result.dropped_ids) == ((), ())
+    assert [(e.stpid, e.msg) for e in result.errors] == [("999999", "No data found for parameter")]

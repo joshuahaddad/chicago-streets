@@ -68,7 +68,10 @@ def test_each_route_is_done_empty_or_pending():
         bus("1", "22"),
         bus("2", "36"),
         dropped=["36"],
-        errors=[ErrorEntry(msg=NO_DATA, rt="8", vid=None), ErrorEntry(msg=SERVER_ERROR, rt="9", vid=None)],
+        errors=[
+            ErrorEntry(msg=NO_DATA, rt="8", stpid=None, vid=None),
+            ErrorEntry(msg=SERVER_ERROR, rt="9", stpid=None, vid=None),
+        ],
     )
 
     assert classify(attempt, requested=("22", "36", "8", "9")) == {
@@ -80,7 +83,7 @@ def test_each_route_is_done_empty_or_pending():
 
 
 def test_a_server_error_naming_no_route_leaves_every_route_pending():
-    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, rt=None, vid=None)])
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, rt=None, stpid=None, vid=None)])
 
     outcome = classify(attempt, requested=("22", "36"))
 
@@ -107,7 +110,7 @@ def test_a_dropped_record_with_no_route_leaves_every_route_pending():
     ],
 )
 def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
-    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, rt=None, vid=None)])
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, rt=None, stpid=None, vid=None)])
 
     with pytest.raises(raised):
         classify(attempt, requested=("22",))
@@ -115,9 +118,8 @@ def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
 
 def test_request_rejected_carries_the_message_so_it_can_be_added():
     with pytest.raises(RequestRejected, match="A message nobody has seen before"):
-        classify(
-            parsed(errors=[ErrorEntry(msg="A message nobody has seen before", rt="22", vid=None)]), requested=("22",)
-        )
+        unknown = ErrorEntry(msg="A message nobody has seen before", rt="22", stpid=None, vid=None)
+        classify(parsed(errors=[unknown]), requested=("22",))
 
 
 # --- The client: httpx with a scripted transport, a fake clock, and no real sleeping. ---

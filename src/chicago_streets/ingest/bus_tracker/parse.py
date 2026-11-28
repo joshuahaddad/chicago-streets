@@ -7,13 +7,17 @@ and our own poll time. The rules are in docs/design/0002-bus-tracker-client.md:
 - A field the schema marks optional is `None` when absent, and so is `spd`, which CTA never sends.
   A documented intentional null (`psgld` "N/A", a blank `zone`) is `None`. A missing `dly` means
   not delayed.
-- `tmstmp` is Chicago local time with no offset; it becomes timezone-naive UTC.
+- `getvehicles` times are Chicago local time with no offset; they become timezone-naive UTC.
+- `getpredictions` is called with `unixTime=true`, so its times are UTC milliseconds, sent as strings.
+  They are read directly, so a future `prdtm` needs no rule for the repeated hour. Where CTA's
+  predictions differ from the guide, the parser follows what CTA sends: `psgld` is blank, not "N/A",
+  `prdctdn` is text (minutes, or "DUE"), and `gtfsseq` and `nbus` are not sent.
 """
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
-from typing import Any, cast
+from datetime import UTC, date, datetime, timedelta
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
@@ -21,6 +25,9 @@ from chicago_streets.ingest.utils import optional_int, text
 
 CHICAGO = ZoneInfo("America/Chicago")
 TIMESTAMP_FORMAT = "%Y%m%d %H:%M:%S"  # Every call passes tmres=s.
+UNIX_EPOCH = datetime(1970, 1, 1)
+
+PredictionKey = Literal["stpid", "vid"]
 
 
 def to_utc(local: str, *, polled_at: datetime) -> datetime:
@@ -35,6 +42,19 @@ def to_utc(local: str, *, polled_at: datetime) -> datetime:
     # fold=0 is the first reading of a repeated time (and the pre-jump offset for a skipped one); fold=1 the second.
     first, second = (naive.replace(tzinfo=CHICAGO, fold=fold).astimezone(UTC).replace(tzinfo=None) for fold in (0, 1))
     return second if first < second <= polled_at else first
+
+
+def from_unix_ms(value: str) -> datetime:
+    """A Bus Tracker `unixTime` value (milliseconds since the epoch, as a string) as timezone-naive UTC.
+
+    Added as a timedelta, not via float seconds, so the milliseconds are exact.
+    """
+    return UNIX_EPOCH + timedelta(milliseconds=int(value))
+
+
+def blank_or_na(value: str) -> str | None:
+    """`psgld`: CTA sends "" for predictions and "N/A" for vehicles when the load is unknown."""
+    return None if value in ("", "N/A") else value
 
 
 def delayed(record: dict[str, Any]) -> bool:
@@ -56,12 +76,12 @@ def bustime_response(body: bytes) -> dict[str, Any]:
     return response
 
 
-def dropped_route(record: object) -> str | None:
-    """The route of a malformed record, if it can be read: a record that isn't an object, or has no `rt`, has none."""
+def dropped_id(record: object, field: str) -> str | None:
+    """The ID a malformed record is about, if it can be read: none for a non-object, or one without `field`."""
     if not isinstance(record, dict):
         return None
-    rt = cast(dict[str, Any], record).get("rt")
-    return None if rt is None else str(rt)
+    value = cast(dict[str, Any], record).get(field)
+    return None if value is None else str(value)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -102,7 +122,6 @@ class Vehicle:
         Raises:
             KeyError, ValueError or TypeError: a required field is missing or malformed.
         """
-        psgld = text(record, "psgld")
         return cls(
             vid=text(record, "vid"),
             tmstmp=to_utc(record["tmstmp"], polled_at=polled_at),
@@ -120,7 +139,7 @@ class Vehicle:
             origtatripno=text(record, "origtatripno"),
             zone=record["zone"] or None,
             mode=int(record["mode"]),
-            psgld=None if psgld == "N/A" else psgld,
+            psgld=blank_or_na(text(record, "psgld")),
             stopid=record.get("stopid"),
             stopstatus=optional_int(record, "stopstatus"),
             timepointid=optional_int(record, "timepointid"),
@@ -135,16 +154,17 @@ class Vehicle:
 
 @dataclass(frozen=True, kw_only=True)
 class ErrorEntry:
-    """One `error` entry in a response. `rt` or `vid` names what it is about; neither means the whole request."""
+    """One `error` entry in a response. `rt`, `stpid` or `vid` names what it is about; none means the whole request."""
 
     msg: str
     rt: str | None
+    stpid: str | None
     vid: str | None
 
     @classmethod
     def from_record(cls, record: dict[str, Any]) -> "ErrorEntry":
         """One error entry. Raises KeyError or ValueError when it has no message."""
-        return cls(msg=text(record, "msg"), rt=record.get("rt"), vid=record.get("vid"))
+        return cls(msg=text(record, "msg"), rt=record.get("rt"), stpid=record.get("stpid"), vid=record.get("vid"))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -181,9 +201,119 @@ class VehicleParse:
                 vehicles.append(Vehicle.from_record(record, polled_at=polled_at))
             except (KeyError, ValueError, TypeError, AttributeError):
                 # Malformed data is never stored; the drops are what tell "all dropped" from "none sent".
-                dropped_routes.append(dropped_route(record))
-        try:
-            errors = tuple(ErrorEntry.from_record(entry) for entry in response.get("error", []))
-        except (KeyError, ValueError, TypeError, AttributeError) as error:
-            raise MalformedResponse(f"error: an entry with no msg ({type(error).__name__})") from error
-        return cls(vehicles=tuple(vehicles), dropped_routes=tuple(dropped_routes), errors=errors)
+                dropped_routes.append(dropped_id(record, "rt"))
+        return cls(vehicles=tuple(vehicles), dropped_routes=tuple(dropped_routes), errors=error_entries(response))
+
+
+def error_entries(response: dict[str, Any]) -> tuple[ErrorEntry, ...]:
+    """The `error` entries of a response.
+
+    An entry with no message makes the whole body malformed, not dropped: a dropped error could be the daily limit.
+
+    Raises:
+        MalformedResponse: an entry has no message.
+    """
+    try:
+        return tuple(ErrorEntry.from_record(entry) for entry in response.get("error", []))
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        raise MalformedResponse(f"error: an entry with no msg ({type(error).__name__})") from error
+
+
+@dataclass(frozen=True, kw_only=True)
+class Prediction:
+    """One prediction from `getpredictions`. Fields are as in the v3 guide's prediction schema (p.28).
+
+    `prdctdn` is kept although it is `prdtm` less `tmstmp` in minutes: it can rebuild either if one is lost.
+    """
+
+    tmstmp: datetime
+    typ: str
+    stpnm: str
+    stpid: str
+    vid: str
+    dstp: int
+    rt: str
+    rtdd: str
+    rtdir: str
+    des: str
+    prdtm: datetime
+    tablockid: str
+    tatripid: str
+    origtatripno: str
+    dly: bool
+    dyn: int
+    prdctdn: str
+    zone: str | None
+    psgld: str | None
+    gtfsseq: int | None  # The schema requires it, but CTA sends none (tests/fixtures/bus_tracker).
+    nbus: str | None
+    stst: int | None
+    stsd: date | None
+    flagstop: int
+
+    @classmethod
+    def from_record(cls, record: dict[str, Any]) -> "Prediction":
+        """One prediction record, from a call made with `unixTime=true`.
+
+        Raises:
+            KeyError, ValueError or TypeError: a required field is missing or malformed.
+        """
+        return cls(
+            tmstmp=from_unix_ms(record["tmstmp"]),
+            typ=text(record, "typ"),
+            stpnm=text(record, "stpnm"),
+            stpid=text(record, "stpid"),
+            vid=text(record, "vid"),
+            dstp=int(record["dstp"]),
+            rt=text(record, "rt"),
+            rtdd=text(record, "rtdd"),
+            rtdir=text(record, "rtdir"),
+            des=text(record, "des"),
+            prdtm=from_unix_ms(record["prdtm"]),
+            tablockid=text(record, "tablockid"),
+            tatripid=text(record, "tatripid"),
+            origtatripno=text(record, "origtatripno"),
+            dly=delayed(record),
+            dyn=int(record["dyn"]),
+            prdctdn=text(record, "prdctdn"),
+            zone=record["zone"] or None,
+            psgld=blank_or_na(text(record, "psgld")),
+            gtfsseq=optional_int(record, "gtfsseq"),
+            nbus=record.get("nbus"),
+            stst=optional_int(record, "stst"),
+            stsd=date.fromisoformat(record["stsd"]) if "stsd" in record else None,
+            flagstop=int(record["flagstop"]),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PredictionParse:
+    """What one `getpredictions` body holds once parsed: the predictions, the dropped records, and the errors.
+
+    `dropped_ids` has, for each malformed record that was dropped, the stop or vehicle ID the call asked
+    by (`by`), or `None` when that couldn't be read, so the client can retry those IDs.
+    """
+
+    predictions: tuple[Prediction, ...]
+    dropped_ids: tuple[str | None, ...]
+    errors: tuple[ErrorEntry, ...]
+
+    @classmethod
+    def from_body(cls, body: bytes, *, by: PredictionKey) -> "PredictionParse":
+        """The predictions in one `getpredictions` response body, with malformed records dropped and counted.
+
+        Args:
+            by: the parameter the call asked by, `stpid` or `vid`: what a dropped record is counted against.
+
+        Raises:
+            MalformedResponse: the body isn't a Bus Tracker response.
+        """
+        response = bustime_response(body)
+        predictions: list[Prediction] = []
+        dropped_ids: list[str | None] = []
+        for record in response.get("prd", []):
+            try:
+                predictions.append(Prediction.from_record(record))
+            except (KeyError, ValueError, TypeError, AttributeError):
+                dropped_ids.append(dropped_id(record, by))
+        return cls(predictions=tuple(predictions), dropped_ids=tuple(dropped_ids), errors=error_entries(response))

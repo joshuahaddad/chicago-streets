@@ -1,0 +1,10 @@
+{
+	"bustime-response": {
+		"error": [
+			{
+				"stpid": "999999",
+				"msg": "No data found for parameter"
+			}
+		]
+	}
+}
