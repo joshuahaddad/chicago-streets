@@ -38,7 +38,7 @@ The exceptions share the package's one base class.
 
 **Timestamps are to the second and stored in UTC.** Every call passes `tmres=s`, so `tmstmp` reads `YYYYMMDD HH:MM:SS` instead of to the minute (p.8). The API sends Chicago local time with no offset, and `getvehicles` has no `unixTime` option. The parser converts to UTC and stores timezone-naive UTC. When clocks go back, one local hour happens twice. A timestamp in that hour is resolved against our own poll time: take the later of its two UTC readings that isn't after the poll. This is wrong only for a bus whose last report is more than about an hour old during that hour.
 
-**Retries end before the next poll.** The worst case is every attempt timing out: N·T plus the sum of the waits between attempts, for N attempts with timeout T. That total must stay under the poll interval, or two polls for the same data overlap. The numbers are configuration. A default that fits a 30-second poll is T = 5 s with 3 attempts and waits of 1 s and 2 s, which comes to 18 s.
+**Retries end before the next poll.** The worst case is every attempt timing out: N·T plus the sum of the waits between attempts, for N attempts with timeout T. That total must stay under the poll interval, or two polls for the same data overlap. The numbers are configuration (`RetrySettings`). The defaults, for a 30-second poll, are T = 5 s, 4 attempts, waits of 1, 2 and 4 s, and a 25 s deadline: no attempt starts once the next wait would pass it, and each request's timeout is cut to the time left, so a call ends within 25 s.
 
 **The raw response is kept as well as the parsed data.** If the response format changes, every record could be dropped as malformed, and the poller would store nothing, just as at 2am when no buses run. Keeping the raw body is what lets us tell "CTA sent 300 and we dropped 300" from "CTA sent nothing", and lets us reparse later. The client returns the raw body alongside the parsed records, and #4 stores it.
 
@@ -58,25 +58,36 @@ Retrying a whole call because one record is malformed spends requests from the b
 
 ## Open questions
 
-The guide doesn't settle these. They need recorded responses:
+Still open:
 
-- Whether a nonexistent route returns the same `No data found for parameter(s)` as a route with no buses. The guide lists `Invalid parameter provided` for some calls, but not for `getvehicles`.
-- Whether a multi-route `getvehicles` call can mix vehicles and errors. The schema allows it, and the guide says so for predictions (p.46), but there's no example.
-- What a server failure looks like: an HTTP 5xx, or `Internal server error` inside a 200.
-- How long Bus Tracker keeps returning a vehicle that has stopped reporting. If stale vehicles drop out within minutes, the rule for the repeated hour is never wrong.
-
-Not documented anywhere we found:
-
+- What a server failure looks like: an HTTP 5xx, or `Internal server error` inside a 200. None was seen while recording.
 - Whether failed calls count against the daily limit. To measure, or to ask CTA.
 - Whether a `pid` ever changes its path over time. Assume it can until our own history says otherwise.
+- How long Bus Tracker keeps returning a vehicle that has stopped reporting. In every recorded poll, every vehicle's last report was at most 32 s old, which suggests stale vehicles drop out quickly, but that wasn't measured directly.
+
+Answered by responses recorded on 2026-11-28 (`tests/fixtures/bus_tracker/README.md`):
+
+- A route that doesn't exist gets the same message as a route with no buses: `No data found for parameter`, without the guide's "(s)". So do a stop, a vehicle and a pattern that don't exist. `Invalid parameter provided` was never seen.
+- One call mixes records and per-ID errors in one body, for vehicles, predictions and patterns.
+- A rejected key comes back as an error inside an HTTP 200.
+- Where CTA differs from the guide, the parser follows CTA:
+  - `spd`, `gtfsseq` and `nbus` are never sent.
+  - A prediction's `psgld` is blank, not "N/A".
+  - `prdctdn` is text, such as "DUE".
+  - A pattern's `ln` and a stop's `pdist` are floats, fractional on newer patterns.
+  - A waypoint's `pdist` is always 0.0, and is read as `None`.
+
+Settled in the build:
+
+- **What a call returns.** `VehiclesResult(raw, requests, vehicles, dropped, empty_routes, failed_routes)`, and `PredictionsResult` and `PatternsResult` with `empty` and `failed`. `requests` counts every request sent, a timeout included. If any ID got an answer, the call returns what it has, and an ID still dropping a record returns its valid records and is listed as failed. If no ID got an answer, it raises `BusTrackerUnavailable` with the raw bodies (#13, #19, #20).
+- **What isn't retried.** A message the client doesn't know, or an HTTP 4xx other than 429, raises `RequestRejected` and isn't retried. A new message is added to the client (#13).
+- **Predictions.** Predictions are fetched by stop or by vehicle (`get_predictions_by_stop`, `get_predictions_by_vehicle`), whichever needs fewer calls, with `unixTime=true`, so a future `prdtm` needs no repeated-hour rule (#16).
+- **Patterns.** A pattern is `Pattern(pid, ln, rtdir, dtrid, points, detour_points)`. One malformed point drops the whole pattern, and its `pid` is retried (#18).
+- **The retry loop.** It is tenacity's own retry, wait and stop rules, with the deadline read from our own clock (#21).
 
 For #4:
 
-- The request budget: routes per call (at most 10) × poll interval against 100,000 a day, with retries counted.
+- The request budget: routes per call (at most 10) × poll interval against 100,000 a day, with retries counted. Predictions grow with the buses on the road, not with routes: about 25 calls a poll by vehicle for 10 busy routes, about 72,000 a day at 30 s. Buses report about every 30 s. A running daily count, with a cap on retries, is to live in Redis and spend each result's `requests`.
 - Skipping routes that keep returning `No data found`, and validating the configured routes against GTFS or `getroutes` at start-up.
 - Versioned patterns keyed by (`pid`, `updated_at`), and the as-of join from a position to its pattern. `updated_at` is when we noticed a change, not when CTA made it, so positions observed in between join to the old path.
 - `route_id` is text, and a stop ID can be reassigned between GTFS feeds.
-
-To settle in the build:
-
-- The return type of `get_vehicles`: the parsed records, the raw body, and a count of dropped records, or some other shape.
