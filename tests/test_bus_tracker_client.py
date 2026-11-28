@@ -1,0 +1,104 @@
+"""Tests for chicago_streets.ingest.bus_tracker.client: classifying attempts, retrying, and merging routes."""
+
+from datetime import date, datetime
+
+import pytest
+
+from chicago_streets.ingest.bus_tracker.client import RouteResult, classify
+from chicago_streets.ingest.bus_tracker.errors import DailyLimitExceeded, KeyRejected, RequestRejected
+from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, VehicleParse
+
+NO_DATA = "No data found for parameter(s)"
+SERVER_ERROR = "Internal server error - Unable to complete request at this time"
+
+
+def bus(vid, rt):
+    return Vehicle(
+        vid=vid,
+        tmstmp=datetime(2026, 11, 20, 14, 15, 30),
+        lat=41.88,
+        lon=-87.63,
+        hdg=358,
+        pid=5432,
+        rt=rt,
+        des="Howard",
+        pdist=12400,
+        dly=False,
+        spd=14,
+        tatripid="1001",
+        tablockid="22 -701",
+        origtatripno="260001",
+        zone=None,
+        mode=1,
+        psgld=None,
+        stopid=None,
+        stopstatus=None,
+        timepointid=None,
+        sequence=None,
+        gtfsseq=None,
+        srvtmstmp=None,
+        blk=None,
+        stst=None,
+        stsd=date(2026, 11, 20),
+    )
+
+
+def parsed(*vehicles, dropped=(), errors=()):
+    return VehicleParse(vehicles=vehicles, dropped_routes=tuple(dropped), errors=tuple(errors))
+
+
+def test_each_route_is_done_empty_or_pending():
+    attempt = parsed(
+        bus("1", "22"),
+        bus("2", "36"),
+        dropped=["36"],
+        errors=[ErrorEntry(msg=NO_DATA, rt="8", vid=None), ErrorEntry(msg=SERVER_ERROR, rt="9", vid=None)],
+    )
+
+    assert classify(attempt, requested=("22", "36", "8", "9")) == {
+        "22": RouteResult(status="done", vehicles=(bus("1", "22"),), dropped=0),
+        "36": RouteResult(status="pending", vehicles=(bus("2", "36"),), dropped=1),
+        "8": RouteResult(status="empty", vehicles=(), dropped=0),
+        "9": RouteResult(status="pending", vehicles=(), dropped=0),
+    }
+
+
+def test_a_server_error_naming_no_route_leaves_every_route_pending():
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, rt=None, vid=None)])
+
+    outcome = classify(attempt, requested=("22", "36"))
+
+    assert {rt: r.status for rt, r in outcome.items()} == {"22": "pending", "36": "pending"}
+    assert outcome["22"].vehicles == (bus("1", "22"),)
+
+
+def test_a_dropped_record_with_no_route_leaves_every_route_pending():
+    outcome = classify(parsed(bus("1", "22"), dropped=[None]), requested=("22", "36"))
+
+    assert {rt: r.status for rt, r in outcome.items()} == {"22": "pending", "36": "pending"}
+
+
+@pytest.mark.parametrize(
+    ("msg", "raised"),
+    [
+        ("Transaction limit for current day has been exceeded.", DailyLimitExceeded),
+        ("Invalid API access key supplied", KeyRejected),
+        ("No API access key supplied", KeyRejected),
+        ("No API access permitted", KeyRejected),
+        ("Invalid parameter provided", RequestRejected),
+        ("Maximum number of rt identifiers exceeded", RequestRejected),
+        ("A message nobody has seen before", RequestRejected),
+    ],
+)
+def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, rt=None, vid=None)])
+
+    with pytest.raises(raised):
+        classify(attempt, requested=("22",))
+
+
+def test_request_rejected_carries_the_message_so_it_can_be_added():
+    with pytest.raises(RequestRejected, match="A message nobody has seen before"):
+        classify(
+            parsed(errors=[ErrorEntry(msg="A message nobody has seen before", rt="22", vid=None)]), requested=("22",)
+        )
