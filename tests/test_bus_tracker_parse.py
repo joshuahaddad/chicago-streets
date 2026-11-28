@@ -7,7 +7,7 @@ import pytest
 
 from chicago_streets.errors import ChicagoStreetsError
 from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
-from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, parse_vehicles
+from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, VehicleParse
 
 # Our own clock at the poll, in UTC. 20 November 2026 is CST, UTC-6.
 POLLED_AT = datetime(2026, 11, 20, 14, 16, 0)
@@ -53,7 +53,7 @@ def body(*vehicles, errors=()):
 
 
 def test_a_well_formed_vehicle_parses_into_our_types():
-    result = parse_vehicles(body(vehicle()), polled_at=POLLED_AT)
+    result = VehicleParse.from_body(body(vehicle()), polled_at=POLLED_AT)
 
     assert result.vehicles == (
         Vehicle(
@@ -89,7 +89,7 @@ def test_a_well_formed_vehicle_parses_into_our_types():
 
 
 def tmstmp_at(local, polled_at):
-    (parsed,) = parse_vehicles(body(vehicle(tmstmp=local)), polled_at=polled_at).vehicles
+    (parsed,) = VehicleParse.from_body(body(vehicle(tmstmp=local)), polled_at=polled_at).vehicles
     return parsed.tmstmp
 
 
@@ -126,7 +126,9 @@ def test_a_time_skipped_in_march_is_read_as_standard_time():
     ],
 )
 def test_a_malformed_vehicle_is_dropped_and_counted_and_the_rest_kept(bad):
-    result = parse_vehicles(body(vehicle(vid="1"), vehicle(vid="2", **bad), vehicle(vid="3")), polled_at=POLLED_AT)
+    result = VehicleParse.from_body(
+        body(vehicle(vid="1"), vehicle(vid="2", **bad), vehicle(vid="3")), polled_at=POLLED_AT
+    )
 
     assert [v.vid for v in result.vehicles] == ["1", "3"]
     assert result.dropped == 1
@@ -134,15 +136,15 @@ def test_a_malformed_vehicle_is_dropped_and_counted_and_the_rest_kept(bad):
 
 def test_every_vehicle_dropped_is_told_apart_from_none_sent():
     # A format change drops everything; at 2am nothing is sent. Only `dropped` tells them apart.
-    all_bad = parse_vehicles(body(vehicle(tmstmp="bad"), vehicle(tmstmp="bad")), polled_at=POLLED_AT)
-    none_sent = parse_vehicles(body(), polled_at=POLLED_AT)
+    all_bad = VehicleParse.from_body(body(vehicle(tmstmp="bad"), vehicle(tmstmp="bad")), polled_at=POLLED_AT)
+    none_sent = VehicleParse.from_body(body(), polled_at=POLLED_AT)
 
     assert (all_bad.vehicles, all_bad.dropped) == ((), 2)
     assert (none_sent.vehicles, none_sent.dropped) == ((), 0)
 
 
 def test_intentional_nulls_and_a_missing_dly():
-    result = parse_vehicles(body(vehicle(psgld="N/A", dly=None)), polled_at=POLLED_AT)
+    result = VehicleParse.from_body(body(vehicle(psgld="N/A", dly=None)), polled_at=POLLED_AT)
 
     (parsed,) = result.vehicles
     assert parsed.psgld is None
@@ -151,14 +153,14 @@ def test_intentional_nulls_and_a_missing_dly():
 
 def test_error_entries_come_back_beside_the_vehicles():
     no_data = {"rt": "8", "msg": "No data found for parameter(s)"}
-    result = parse_vehicles(body(vehicle(rt="22"), errors=[no_data]), polled_at=POLLED_AT)
+    result = VehicleParse.from_body(body(vehicle(rt="22"), errors=[no_data]), polled_at=POLLED_AT)
 
     assert [v.rt for v in result.vehicles] == ["22"]
     assert result.errors == (ErrorEntry(msg="No data found for parameter(s)", rt="8", vid=None),)
 
 
 def test_an_error_about_the_whole_request_names_no_route():
-    result = parse_vehicles(body(errors=[{"msg": "Invalid API access key supplied"}]), polled_at=POLLED_AT)
+    result = VehicleParse.from_body(body(errors=[{"msg": "Invalid API access key supplied"}]), polled_at=POLLED_AT)
 
     assert result.errors == (ErrorEntry(msg="Invalid API access key supplied", rt=None, vid=None),)
     assert result.vehicles == ()
@@ -175,7 +177,7 @@ def test_an_error_about_the_whole_request_names_no_route():
 )
 def test_a_body_that_isnt_a_bus_tracker_response_is_malformed(raw):
     with pytest.raises(MalformedResponse):
-        parse_vehicles(raw, polled_at=POLLED_AT)
+        VehicleParse.from_body(raw, polled_at=POLLED_AT)
 
 
 def test_malformed_response_shares_the_package_base_class():
