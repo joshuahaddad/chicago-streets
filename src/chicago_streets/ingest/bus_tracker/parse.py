@@ -15,6 +15,8 @@ from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
+
 CHICAGO = ZoneInfo("America/Chicago")
 TIMESTAMP_FORMAT = "%Y%m%d %H:%M:%S"  # Every call passes tmres=s.
 
@@ -52,11 +54,24 @@ class Vehicle:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ErrorEntry:
+    """One `error` entry in a response. `rt` or `vid` names what it is about; neither means the whole request."""
+
+    msg: str
+    rt: str | None
+    vid: str | None
+
+
+@dataclass(frozen=True, kw_only=True)
 class VehicleParse:
-    """What one `getvehicles` body holds once parsed: the vehicles, and how many records were dropped."""
+    """What one `getvehicles` body holds once parsed: the vehicles, how many records were dropped, and the errors.
+
+    The errors are reported as sent. What each one means (empty, retry, raise) is the client's decision.
+    """
 
     vehicles: tuple[Vehicle, ...]
     dropped: int
+    errors: tuple[ErrorEntry, ...]
 
 
 def to_utc(local: str, *, polled_at: datetime) -> datetime:
@@ -131,13 +146,38 @@ def parse_vehicle(record: dict[str, Any], *, polled_at: datetime) -> Vehicle:
     )
 
 
+def bustime_response(body: bytes) -> dict[str, Any]:
+    """The `bustime-response` object of a body. Raises MalformedResponse when there isn't one."""
+    try:
+        response = json.loads(body)["bustime-response"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise MalformedResponse(f"body: not a bus tracker response ({type(error).__name__})") from error
+    if not isinstance(response, dict):
+        raise MalformedResponse("bustime-response: not an object")
+    return response
+
+
+def parse_errors(response: dict[str, Any]) -> tuple[ErrorEntry, ...]:
+    """The `error` entries. One without a message makes the whole body malformed: we can't tell what it reports."""
+    try:
+        return tuple(
+            ErrorEntry(msg=text(entry, "msg"), rt=entry.get("rt"), vid=entry.get("vid"))
+            for entry in response.get("error", [])
+        )
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        raise MalformedResponse(f"error: an entry with no msg ({type(error).__name__})") from error
+
+
 def parse_vehicles(body: bytes, *, polled_at: datetime) -> VehicleParse:
     """The vehicles in one `getvehicles` response body, with malformed records dropped and counted.
 
     Args:
         polled_at: our own clock at the poll, timezone-naive UTC.
+
+    Raises:
+        MalformedResponse: the body isn't a Bus Tracker response.
     """
-    response = json.loads(body)["bustime-response"]
+    response = bustime_response(body)
     vehicles: list[Vehicle] = []
     dropped = 0
     for record in response.get("vehicle", []):
@@ -146,4 +186,4 @@ def parse_vehicles(body: bytes, *, polled_at: datetime) -> VehicleParse:
         except (KeyError, ValueError, TypeError):
             # Malformed data is never stored; the count is what tells "all dropped" from "none sent".
             dropped += 1
-    return VehicleParse(vehicles=tuple(vehicles), dropped=dropped)
+    return VehicleParse(vehicles=tuple(vehicles), dropped=dropped, errors=parse_errors(response))

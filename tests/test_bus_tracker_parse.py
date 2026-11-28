@@ -5,7 +5,9 @@ from datetime import date, datetime
 
 import pytest
 
-from chicago_streets.ingest.bus_tracker.parse import Vehicle, parse_vehicles
+from chicago_streets.errors import ChicagoStreetsError
+from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
+from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, parse_vehicles
 
 # Our own clock at the poll, in UTC. 20 November 2026 is CST, UTC-6.
 POLLED_AT = datetime(2026, 11, 20, 14, 16, 0)
@@ -145,3 +147,35 @@ def test_intentional_nulls_and_a_missing_dly():
     (parsed,) = result.vehicles
     assert parsed.psgld is None
     assert parsed.dly is False
+
+
+def test_error_entries_come_back_beside_the_vehicles():
+    no_data = {"rt": "8", "msg": "No data found for parameter(s)"}
+    result = parse_vehicles(body(vehicle(rt="22"), errors=[no_data]), polled_at=POLLED_AT)
+
+    assert [v.rt for v in result.vehicles] == ["22"]
+    assert result.errors == (ErrorEntry(msg="No data found for parameter(s)", rt="8", vid=None),)
+
+
+def test_an_error_about_the_whole_request_names_no_route():
+    result = parse_vehicles(body(errors=[{"msg": "Invalid API access key supplied"}]), polled_at=POLLED_AT)
+
+    assert result.errors == (ErrorEntry(msg="Invalid API access key supplied", rt=None, vid=None),)
+    assert result.vehicles == ()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b"<html>502 Bad Gateway</html>", id="not JSON"),
+        pytest.param(b'{"something-else": {}}', id="no bustime-response"),
+        pytest.param(body(errors=[{"rt": "8"}]), id="an error entry with no msg"),
+    ],
+)
+def test_a_body_that_isnt_a_bus_tracker_response_is_malformed(raw):
+    with pytest.raises(MalformedResponse):
+        parse_vehicles(raw, polled_at=POLLED_AT)
+
+
+def test_malformed_response_shares_the_package_base_class():
+    assert issubclass(MalformedResponse, ChicagoStreetsError)
