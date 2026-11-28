@@ -54,6 +54,6 @@ then uses exactly four H2 sections in this order.
 - [Predictions by stop or by vehicle](./predictions.md): one call returns predictions for the stops or vehicles that have them, and an empty result for IDs that don't exist, with times in UTC from CTA's unix milliseconds.
 
 Not drivable live: malformed records and server errors. CTA's live data is well formed, so `dropped` is
-0 and `failed_routes` and `failed` are empty on a healthy day; their handling is proven by the unit tests in
-`tests/test_bus_tracker_client.py` and `tests/test_bus_tracker_parse.py`. A live run proves only that
-nothing is dropped or failed on real data.
+0 and `failed_routes` and `failed` are empty on a healthy day; their handling is proven by the unit
+tests in `tests/test_bus_tracker_client.py`, `tests/test_bus_tracker_retry.py` and
+`tests/test_bus_tracker_response.py`. A live run proves only that nothing is dropped or failed on real data.

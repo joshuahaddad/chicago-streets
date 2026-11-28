@@ -7,7 +7,8 @@ description: Prove chicago-streets' CTA Bus Tracker client works against the liv
 
 chicago-streets (this repo) is a CTA (Chicago Transit Authority) bus-arrival service in the making. The
 only user-facing surface at this commit is a library, `CTABusAPI` in
-`src/chicago_streets/ingest/bus_tracker/client.py`, with three calls to the live Bus Tracker v3 API:
+`src/chicago_streets/ingest/bus_tracker/client.py` (its records and result types are in `vehicles.py` and
+`predictions.py` beside it), with three calls to the live Bus Tracker v3 API:
 
 - `get_vehicles(routes)` returns `VehiclesResult(raw, vehicles, dropped, empty_routes, failed_routes)`.
 - `get_predictions_by_stop(stops)` and `get_predictions_by_vehicle(vids)` return

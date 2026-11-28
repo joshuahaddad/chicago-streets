@@ -38,9 +38,12 @@ from zoneinfo import ZoneInfo
 import httpx
 
 import chicago_streets
-from chicago_streets.ingest.bus_tracker.client import KEY_FILE_VARIABLE, CTABusAPI, RetrySettings, read_key, utc_now
+from chicago_streets.ingest.bus_tracker.client import KEY_FILE_VARIABLE, CTABusAPI, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import BusTrackerError
-from chicago_streets.ingest.bus_tracker.parse import TIMESTAMP_FORMAT, Prediction, Vehicle, from_unix_ms
+from chicago_streets.ingest.bus_tracker.fields import TIMESTAMP_FORMAT, from_unix_ms
+from chicago_streets.ingest.bus_tracker.predictions import Prediction
+from chicago_streets.ingest.bus_tracker.retry import RetrySettings
+from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
 
 EVIDENCE_VARIABLE = "VERIFY_EVIDENCE_ROOT"
 CHICAGO = ZoneInfo("America/Chicago")
