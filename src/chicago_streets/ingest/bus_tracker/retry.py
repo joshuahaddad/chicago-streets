@@ -107,11 +107,13 @@ class RetrySettings:
 class Collected[R]:
     """What the retry loop gathered for one call: the bodies, the records, and each ID's final status.
 
-    `raw` holds every body received, one per attempt that got an answer. `failed` are the IDs still
-    pending when attempts ran out; their records that did parse are in `records`.
+    `raw` holds every body received, one per attempt that got an answer. `requests` counts every request
+    sent, a timeout included, for the poller's daily budget. `failed` are the IDs still pending when
+    attempts ran out; their records that did parse are in `records`.
     """
 
     raw: tuple[bytes, ...]
+    requests: int
     records: tuple[R, ...]
     dropped: int
     empty: tuple[str, ...]

@@ -260,6 +260,9 @@ def vehicles(args: argparse.Namespace) -> bool:
         checks |= timestamp_checks(result.vehicles, raw_records(traffic), polled_at)
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
+    if outcome == "returned":
+        # The client's own count, which the poller will spend from the budget, against the hook's.
+        checks["requests_counted_by_client_match_sent"] = result.requests == traffic.requests
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
@@ -333,6 +336,9 @@ def predictions(args: argparse.Namespace) -> bool:
         checks |= prediction_time_checks(result.predictions, raw, polled_at)
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
+    if outcome == "returned":
+        # The client's own count, which the poller will spend from the budget, against the hook's.
+        checks["requests_counted_by_client_match_sent"] = result.requests == traffic.requests
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
@@ -401,6 +407,9 @@ def patterns(args: argparse.Namespace) -> bool:
             checks |= pattern_checks(result.patterns, raw)
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
+    if outcome == "returned":
+        # The client's own count, which the poller will spend from the budget, against the hook's.
+        checks["requests_counted_by_client_match_sent"] = result.requests == traffic.requests
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 

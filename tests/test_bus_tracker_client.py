@@ -110,7 +110,7 @@ def test_a_call_that_works_first_time_asks_once_with_every_parameter():
     assert dict(request.url.params) == {"key": KEY, "rt": "22,36", "format": "json", "tmres": "s"}
     assert [v.vid for v in result.vehicles] == ["1", "2"]
     assert (result.empty_routes, result.failed_routes, result.dropped) == ((), (), 0)
-    assert len(result.raw) == 1
+    assert (len(result.raw), result.requests) == (1, 1)
 
 
 def test_only_pending_routes_are_asked_again_and_the_results_merge():
@@ -126,7 +126,7 @@ def test_only_pending_routes_are_asked_again_and_the_results_merge():
     assert script.routes_asked() == ["22,36,8", "36"]
     assert sorted(v.vid for v in result.vehicles) == ["1", "2"]
     assert (result.empty_routes, result.failed_routes) == (("8",), ())
-    assert len(result.raw) == 2
+    assert (len(result.raw), result.requests) == (2, 2)
 
 
 def test_a_retried_route_replaces_its_earlier_vehicles_rather_than_duplicating_them():
@@ -149,6 +149,16 @@ def test_the_waits_follow_the_schedule():
     api(script, clock, deadline=60.0).get_vehicles(("22",))
 
     assert clock.slept == [1.0, 2.0, 4.0]
+
+
+def test_every_request_sent_is_counted_timeouts_included():
+    # The poller counts these against the daily budget; raw holds only the attempts that got a body.
+    clock = Clock()
+    script = Script(clock, httpx.ReadTimeout("timed out"), httpx.Response(503), answer(("1", "22")))
+
+    result = api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert (result.requests, len(result.raw)) == (3, 2)
 
 
 def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_returned():
@@ -384,7 +394,7 @@ def test_predictions_by_stop_ask_by_stpid_in_unix_time():
     }
     assert [(p.stpid, p.prdctdn) for p in result.predictions] == [("9101", "DUE"), ("9101", "11")]
     assert (result.empty, result.failed, result.dropped) == (("999999",), (), 0)
-    assert len(result.raw) == 1
+    assert (len(result.raw), result.requests) == (1, 1)
 
 
 def test_predictions_by_vehicle_ask_by_vid():
@@ -463,7 +473,7 @@ def test_patterns_ask_by_pid():
     assert str(request.url).startswith("https://www.ctabustracker.com/bustime/api/v3/getpatterns?")
     assert dict(request.url.params) == {"key": KEY, "pid": "9001,99999999", "format": "json", "tmres": "s"}
     assert [p.pid for p in result.patterns] == [9001]
-    assert (result.empty, result.failed, result.dropped) == (("99999999",), (), 0)
+    assert (result.empty, result.failed, result.dropped, result.requests) == (("99999999",), (), 0, 1)
 
 
 def test_a_pattern_with_a_malformed_point_is_asked_for_again():
