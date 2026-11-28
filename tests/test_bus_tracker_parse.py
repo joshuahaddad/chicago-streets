@@ -85,7 +85,7 @@ def test_a_well_formed_vehicle_parses_into_our_types():
             stsd=date(2026, 11, 20),
         ),
     )
-    assert result.dropped == 0
+    assert result.dropped_routes == ()
 
 
 def tmstmp_at(local, polled_at):
@@ -126,21 +126,26 @@ def test_a_time_skipped_in_march_is_read_as_standard_time():
     ],
 )
 def test_a_malformed_vehicle_is_dropped_and_counted_and_the_rest_kept(bad):
-    result = VehicleParse.from_body(
-        body(vehicle(vid="1"), vehicle(vid="2", **bad), vehicle(vid="3")), polled_at=POLLED_AT
-    )
+    records = body(vehicle(vid="1"), vehicle(vid="2", rt="36", **bad), vehicle(vid="3"))
+    result = VehicleParse.from_body(records, polled_at=POLLED_AT)
 
     assert [v.vid for v in result.vehicles] == ["1", "3"]
-    assert result.dropped == 1
+    assert result.dropped_routes == ("36",)
 
 
 def test_every_vehicle_dropped_is_told_apart_from_none_sent():
-    # A format change drops everything; at 2am nothing is sent. Only `dropped` tells them apart.
+    # A format change drops everything; at 2am nothing is sent. Only `dropped_routes` tells them apart.
     all_bad = VehicleParse.from_body(body(vehicle(tmstmp="bad"), vehicle(tmstmp="bad")), polled_at=POLLED_AT)
     none_sent = VehicleParse.from_body(body(), polled_at=POLLED_AT)
 
-    assert (all_bad.vehicles, all_bad.dropped) == ((), 2)
-    assert (none_sent.vehicles, none_sent.dropped) == ((), 0)
+    assert (all_bad.vehicles, all_bad.dropped_routes) == ((), ("22", "22"))
+    assert (none_sent.vehicles, none_sent.dropped_routes) == ((), ())
+
+
+def test_a_dropped_record_whose_route_cant_be_read_names_no_route():
+    result = VehicleParse.from_body(body(vehicle(rt=JSON_NULL)), polled_at=POLLED_AT)
+
+    assert result.dropped_routes == (None,)
 
 
 def test_intentional_nulls_and_a_missing_dly():
@@ -182,3 +187,9 @@ def test_a_body_that_isnt_a_bus_tracker_response_is_malformed(raw):
 
 def test_malformed_response_shares_the_package_base_class():
     assert issubclass(MalformedResponse, ChicagoStreetsError)
+
+
+def test_a_vehicle_entry_that_isnt_an_object_is_dropped_with_no_route():
+    raw = json.dumps({"bustime-response": {"vehicle": ["not a vehicle"]}}).encode()
+
+    assert VehicleParse.from_body(raw, polled_at=POLLED_AT).dropped_routes == (None,)

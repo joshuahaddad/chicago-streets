@@ -12,7 +12,7 @@ and our own poll time. The rules are in docs/design/0002-bus-tracker-client.md:
 import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
@@ -53,6 +53,14 @@ def bustime_response(body: bytes) -> dict[str, Any]:
     if not isinstance(response, dict):
         raise MalformedResponse("bustime-response: not an object")
     return response
+
+
+def dropped_route(record: object) -> str | None:
+    """The route of a malformed record, if it can be read: a record that isn't an object, or has no `rt`, has none."""
+    if not isinstance(record, dict):
+        return None
+    rt = cast(dict[str, Any], record).get("rt")
+    return None if rt is None else str(rt)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -140,13 +148,15 @@ class ErrorEntry:
 
 @dataclass(frozen=True, kw_only=True)
 class VehicleParse:
-    """What one `getvehicles` body holds once parsed: the vehicles, how many records were dropped, and the errors.
+    """What one `getvehicles` body holds once parsed: the vehicles, the dropped records, and the errors.
 
-    The errors are reported as sent. What each one means (empty, retry, raise) is the client's decision.
+    `dropped_routes` has the `rt` of each malformed record that was dropped, or `None` when even its
+    `rt` couldn't be read, so the client can retry those routes. The errors are reported as sent: what
+    each one means (empty, retry, raise) is the client's decision.
     """
 
     vehicles: tuple[Vehicle, ...]
-    dropped: int
+    dropped_routes: tuple[str | None, ...]
     errors: tuple[ErrorEntry, ...]
 
     @classmethod
@@ -164,15 +174,15 @@ class VehicleParse:
         """
         response = bustime_response(body)
         vehicles: list[Vehicle] = []
-        dropped = 0
+        dropped_routes: list[str | None] = []
         for record in response.get("vehicle", []):
             try:
                 vehicles.append(Vehicle.from_record(record, polled_at=polled_at))
-            except (KeyError, ValueError, TypeError):
-                # Malformed data is never stored; the count is what tells "all dropped" from "none sent".
-                dropped += 1
+            except (KeyError, ValueError, TypeError, AttributeError):
+                # Malformed data is never stored; the drops are what tell "all dropped" from "none sent".
+                dropped_routes.append(dropped_route(record))
         try:
             errors = tuple(ErrorEntry.from_record(entry) for entry in response.get("error", []))
         except (KeyError, ValueError, TypeError, AttributeError) as error:
             raise MalformedResponse(f"error: an entry with no msg ({type(error).__name__})") from error
-        return cls(vehicles=tuple(vehicles), dropped=dropped, errors=errors)
+        return cls(vehicles=tuple(vehicles), dropped_routes=tuple(dropped_routes), errors=errors)
