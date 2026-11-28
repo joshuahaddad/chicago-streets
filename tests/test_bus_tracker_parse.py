@@ -1,0 +1,147 @@
+"""Tests for chicago_streets.ingest.bus_tracker.parse: Bus Tracker JSON into typed records."""
+
+import json
+from datetime import date, datetime
+
+import pytest
+
+from chicago_streets.ingest.bus_tracker.parse import Vehicle, parse_vehicles
+
+# Our own clock at the poll, in UTC. 20 November 2026 is CST, UTC-6.
+POLLED_AT = datetime(2026, 11, 20, 14, 16, 0)
+
+# An override of None removes a field; JSON_NULL sends it as a JSON null.
+JSON_NULL = object()
+
+
+def vehicle(**overrides):
+    """One vehicle as the v3 JSON sends it (types as in the guide's example, p.12), with fields overridden."""
+    record = {
+        "vid": "8123",
+        "tmstmp": "20261120 08:15:30",
+        "lat": "41.88",
+        "lon": "-87.63",
+        "hdg": "358",
+        "pid": 5432,
+        "rt": "22",
+        "des": "Howard",
+        "pdist": 12400,
+        "dly": False,
+        "spd": 14,
+        "tatripid": "1001",
+        "tablockid": "22 -701",
+        "origtatripno": "260001",
+        "zone": "",
+        "mode": 1,
+        "psgld": "HALF_EMPTY",
+        "stst": 29700,
+        "stsd": "2026-11-20",
+    }
+    record.update(overrides)
+    return {k: (None if v is JSON_NULL else v) for k, v in record.items() if v is not None}
+
+
+def body(*vehicles, errors=()):
+    response = {}
+    if vehicles:
+        response["vehicle"] = list(vehicles)
+    if errors:
+        response["error"] = list(errors)
+    return json.dumps({"bustime-response": response}).encode()
+
+
+def test_a_well_formed_vehicle_parses_into_our_types():
+    result = parse_vehicles(body(vehicle()), polled_at=POLLED_AT)
+
+    assert result.vehicles == (
+        Vehicle(
+            vid="8123",
+            tmstmp=datetime(2026, 11, 20, 14, 15, 30),
+            lat=41.88,
+            lon=-87.63,
+            hdg=358,
+            pid=5432,
+            rt="22",
+            des="Howard",
+            pdist=12400,
+            dly=False,
+            spd=14,
+            tatripid="1001",
+            tablockid="22 -701",
+            origtatripno="260001",
+            zone=None,
+            mode=1,
+            psgld="HALF_EMPTY",
+            stopid=None,
+            stopstatus=None,
+            timepointid=None,
+            sequence=None,
+            gtfsseq=None,
+            srvtmstmp=None,
+            blk=None,
+            stst=29700,
+            stsd=date(2026, 11, 20),
+        ),
+    )
+    assert result.dropped == 0
+
+
+def tmstmp_at(local, polled_at):
+    (parsed,) = parse_vehicles(body(vehicle(tmstmp=local)), polled_at=polled_at).vehicles
+    return parsed.tmstmp
+
+
+# 1 November 2026: clocks go back at 2:00 CDT, so 1:00-1:59 local happens twice.
+# 01:30:15 is 06:30:15 UTC the first time (CDT) and 07:30:15 UTC the second (CST).
+
+
+def test_a_repeated_hour_takes_the_later_reading_not_after_the_poll():
+    assert tmstmp_at("20261101 01:30:15", datetime(2026, 11, 1, 7, 30, 40)) == datetime(2026, 11, 1, 7, 30, 15)
+
+
+def test_a_repeated_hour_takes_the_first_reading_when_the_second_is_after_the_poll():
+    assert tmstmp_at("20261101 01:30:15", datetime(2026, 11, 1, 7, 0, 0)) == datetime(2026, 11, 1, 6, 30, 15)
+
+
+def test_a_repeated_hour_takes_the_first_reading_when_both_are_after_the_poll():
+    assert tmstmp_at("20261101 01:30:15", datetime(2026, 11, 1, 6, 0, 0)) == datetime(2026, 11, 1, 6, 30, 15)
+
+
+def test_a_time_skipped_in_march_is_read_as_standard_time():
+    # 14 March 2027: clocks jump from 2:00 CST to 3:00 CDT, so 02:30 local never happens.
+    # Read as CST (a clock that hadn't switched yet), it is 08:30 UTC.
+    assert tmstmp_at("20270314 02:30:00", datetime(2027, 3, 14, 8, 31, 0)) == datetime(2027, 3, 14, 8, 30, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"lat": None}, id="a required field missing"),
+        pytest.param({"lat": "north"}, id="a number that won't convert"),
+        pytest.param({"tmstmp": "2026-11-20T08:15:30"}, id="a timestamp in another format"),
+        pytest.param({"dly": "false"}, id="a dly that isn't a boolean"),
+        pytest.param({"des": JSON_NULL}, id="a JSON null in a text field"),
+    ],
+)
+def test_a_malformed_vehicle_is_dropped_and_counted_and_the_rest_kept(bad):
+    result = parse_vehicles(body(vehicle(vid="1"), vehicle(vid="2", **bad), vehicle(vid="3")), polled_at=POLLED_AT)
+
+    assert [v.vid for v in result.vehicles] == ["1", "3"]
+    assert result.dropped == 1
+
+
+def test_every_vehicle_dropped_is_told_apart_from_none_sent():
+    # A format change drops everything; at 2am nothing is sent. Only `dropped` tells them apart.
+    all_bad = parse_vehicles(body(vehicle(tmstmp="bad"), vehicle(tmstmp="bad")), polled_at=POLLED_AT)
+    none_sent = parse_vehicles(body(), polled_at=POLLED_AT)
+
+    assert (all_bad.vehicles, all_bad.dropped) == ((), 2)
+    assert (none_sent.vehicles, none_sent.dropped) == ((), 0)
+
+
+def test_intentional_nulls_and_a_missing_dly():
+    result = parse_vehicles(body(vehicle(psgld="N/A", dly=None)), polled_at=POLLED_AT)
+
+    (parsed,) = result.vehicles
+    assert parsed.psgld is None
+    assert parsed.dly is False
