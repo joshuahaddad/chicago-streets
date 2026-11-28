@@ -1,18 +1,19 @@
 ---
 name: verify-chicago-streets
-description: Prove chicago-streets' CTA Bus Tracker client works against the live CTA Bus Tracker v3 API, the way its caller (the poller) uses it. The surface today is a Python library, `CTABusAPI.get_vehicles`, `get_predictions_by_stop` and `get_predictions_by_vehicle`; there is no server yet. Use to confirm a change to the client or parser behaves on real CTA responses (not only on the made-up fixtures), to check the API key and network before a live run, or when a live call fails and you need evidence of what CTA sent.
+description: Prove chicago-streets' CTA Bus Tracker client works against the live CTA Bus Tracker v3 API, the way its caller (the poller) uses it. The surface today is a Python library, `CTABusAPI.get_vehicles`, `get_predictions_by_stop`, `get_predictions_by_vehicle` and `get_patterns`; there is no server yet. Use to confirm a change to the client or parser behaves on real CTA responses (not only on the made-up fixtures), to check the API key and network before a live run, or when a live call fails and you need evidence of what CTA sent.
 ---
 
 # Verify chicago-streets
 
 chicago-streets (this repo) is a CTA (Chicago Transit Authority) bus-arrival service in the making. The
 only user-facing surface at this commit is a library, `CTABusAPI` in
-`src/chicago_streets/ingest/bus_tracker/client.py` (its records and result types are in `vehicles.py` and
-`predictions.py` beside it), with three calls to the live Bus Tracker v3 API:
+`src/chicago_streets/ingest/bus_tracker/client.py` (its records and result types are in `vehicles.py`,
+`predictions.py` and `patterns.py` beside it), with four calls to the live Bus Tracker v3 API:
 
 - `get_vehicles(routes)` returns `VehiclesResult(raw, vehicles, dropped, empty_routes, failed_routes)`.
 - `get_predictions_by_stop(stops)` and `get_predictions_by_vehicle(vids)` return
   `PredictionsResult(raw, predictions, dropped, empty, failed)`.
+- `get_patterns(pids)` returns `PatternsResult(raw, patterns, dropped, empty, failed)`.
 
 Each takes up to 10 IDs and shares one retry loop. Each raises `DailyLimitExceeded`, `KeyRejected`,
 `RequestRejected` or `BusTrackerUnavailable`. Its rules are in
@@ -29,7 +30,6 @@ The feature map is [`features/README.md`](features/README.md). Read it, then the
 Add each to the map (with `/maintain-verification-skill`) when it lands, and change Launch, Doctor and
 Drive to match:
 
-- `CTABusAPI.get_patterns(pids)`: in the design note, not in the code.
 - The poller (issue #4): the client's caller. It will own the schedule, the request budget and storage
   (Postgres, Redis). Once it exists, the poller becomes the user path and this helper a lower-level check.
 - The FastAPI service (part S3): bus arrivals over HTTP. It will need a real Launch with a port,
@@ -104,6 +104,7 @@ map and an overall `ok`, prints `evidence: <dir>`, and exits 0 only when every c
 | `verify.py vehicles --expect-vehicles R,.. --expect-empty R,..` | One `get_vehicles` call for all the routes named, checked against what each should return | 1 (up to 4) |
 | `verify.py pick-stops --route R [--date YYYY-MM-DD]` | From the same feed, five stops from the middle of one of route R's trips that day, and `never_a_stop` (`999999`, checked against `stops.txt`) | 0 |
 | `verify.py predictions --by stpid\|vid --expect-predictions ID,.. --expect-empty ID,..` | One `get_predictions_by_stop` or `get_predictions_by_vehicle` call for all the IDs named, checked against what each should return | 1 (up to 4) |
+| `verify.py patterns --expect-patterns PID,.. --expect-empty PID,..` | One `get_patterns` call for all the pattern IDs named, checked against what each should return and point by point against the raw body | 1 (up to 4) |
 | `verify.py bad-key [--route R]` | One `get_vehicles` call with an obviously made-up key, read through `read_key` | 0 |
 
 Prefix each with `uv run --no-sync .claude/skills/verify-chicago-streets/scripts/`. Pick routes with

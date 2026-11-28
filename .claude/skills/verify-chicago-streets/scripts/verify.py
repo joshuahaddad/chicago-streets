@@ -7,6 +7,7 @@ the repo root with `uv run --no-sync`. Subcommands:
 - `doctor`: read-only checks of the env, the package and the key file, then one live call (`--offline` skips it).
 - `vehicles`: one `CTABusAPI.get_vehicles` call, checked against the routes expected to have vehicles or none.
 - `predictions`: one `get_predictions_by_stop` or `get_predictions_by_vehicle` call, checked the same way.
+- `patterns`: one `get_patterns` call for pattern IDs a `vehicles` run saw, checked the same way.
 - `bad-key`: one `get_vehicles` call with a made-up key, which CTA must refuse with `KeyRejected`.
 - `pick-routes`: from CTA's GTFS feed, the busiest bus routes and the routes with no service on a service day.
 - `pick-stops`: from the same feed, the stops of one of a route's trips on a service day, and a stop ID that isn't one.
@@ -41,6 +42,7 @@ import chicago_streets
 from chicago_streets.ingest.bus_tracker.client import KEY_FILE_VARIABLE, CTABusAPI, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import BusTrackerError
 from chicago_streets.ingest.bus_tracker.fields import TIMESTAMP_FORMAT, from_unix_ms
+from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.predictions import Prediction
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
@@ -220,6 +222,7 @@ def vehicles_summary(result: Any, traffic: Traffic, polled_at: datetime) -> dict
     return {
         "attempts_with_a_body": len(result.raw),
         "vehicles_per_route": dict(per_route),
+        "pids_seen": sorted({str(v.pid) for v in result.vehicles}),
         "empty_routes": list(result.empty_routes),
         "failed_routes": list(result.failed_routes),
         "dropped": result.dropped,
@@ -328,6 +331,74 @@ def predictions(args: argparse.Namespace) -> bool:
         if len(traffic.bodies) == 1:
             checks["records_sent_equal_kept_plus_dropped"] = len(raw[0]) == len(result.predictions) + result.dropped
         checks |= prediction_time_checks(result.predictions, raw, polled_at)
+    elif isinstance(result, BusTrackerError):
+        summary["message"] = str(result)
+    summary |= {"http_requests": traffic.requests, "checks": checks}
+    return write_evidence(run_dir, summary, traffic, (key,))
+
+
+def pattern_checks(patterns: tuple[Pattern, ...], raw: list[list[dict[str, Any]]]) -> dict[str, bool]:
+    """Whether each pattern kept every point CTA sent, in order, with stops measured and waypoints not."""
+    sent = {r.get("pid"): r for body in raw for r in body}
+    paths = [path for p in patterns for path in (p.points, p.detour_points) if path]
+    stop_distances = [[pt.pdist for pt in path if pt.typ == "S"] for path in paths]
+    return {
+        "every_point_kept": all(
+            len(p.points) == len(sent[p.pid]["pt"]) and len(p.detour_points) == len(sent[p.pid].get("dtrpt", []))
+            for p in patterns
+        ),
+        "points_in_seq_order": all([pt.seq for pt in path] == sorted(pt.seq for pt in path) for path in paths),
+        "stops_have_id_name_and_distance": all(
+            pt.stpid and pt.stpnm and isinstance(pt.pdist, float) for path in paths for pt in path if pt.typ == "S"
+        ),
+        "waypoints_have_no_distance": all(
+            (pt.stpid, pt.stpnm, pt.pdist) == (None, None, None) for path in paths for pt in path if pt.typ == "W"
+        ),
+        "stop_distances_never_decrease": all(d == sorted(d) for d in stop_distances),
+    }
+
+
+def patterns(args: argparse.Namespace) -> bool:
+    ids = tuple(dict.fromkeys(args.expect_patterns + args.expect_empty))
+    run_dir = new_run_dir("patterns")
+    key = read_key(dict(os.environ))
+    traffic = Traffic()
+    api = client(key, traffic)
+    result, outcome = call(lambda: api.get_patterns(ids))
+    summary: dict[str, Any] = {"subcommand": "patterns", "ids": list(ids), "outcome": outcome}
+    checks = {"returned": outcome == "returned"}
+    if outcome == "returned":
+        raw = raw_records(traffic, "ptr")
+        summary |= {
+            "query_sent_without_key": traffic.params,
+            "attempts_with_a_body": len(result.raw),
+            "patterns": [
+                {
+                    "pid": p.pid,
+                    "ln": p.ln,
+                    "rtdir": p.rtdir,
+                    "dtrid": p.dtrid,
+                    "points": len(p.points),
+                    "stops": sum(pt.typ == "S" for pt in p.points),
+                    "detour_points": len(p.detour_points),
+                }
+                for p in result.patterns
+            ],
+            "empty": list(result.empty),
+            "failed": list(result.failed),
+            "dropped": result.dropped,
+            "raw_ptr_records_per_attempt": [len(body) for body in raw],
+        }
+        returned = {str(p.pid) for p in result.patterns}
+        for pid in args.expect_patterns:
+            checks[f"pid_{pid}_has_pattern"] = pid in returned
+        for pid in args.expect_empty:
+            checks[f"pid_{pid}_empty"] = pid in result.empty
+        checks["no_failed"] = not result.failed
+        checks["empty_as_expected"] = set(result.empty) == set(args.expect_empty)
+        if len(traffic.bodies) == 1:
+            checks["records_sent_equal_kept_plus_dropped"] = len(raw[0]) == len(result.patterns) + result.dropped
+            checks |= pattern_checks(result.patterns, raw)
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
     summary |= {"http_requests": traffic.requests, "checks": checks}
@@ -470,6 +541,10 @@ def main() -> None:
     sub.add_argument("--expect-predictions", type=routes_arg, default=[], help="IDs that must return predictions")
     sub.add_argument("--expect-empty", type=routes_arg, default=[], help="IDs that must come back No data found")
     sub.set_defaults(run=predictions)
+    sub = commands.add_parser("patterns", help="one get_patterns call, checked against expectations")
+    sub.add_argument("--expect-patterns", type=routes_arg, default=[], help="pids that must return a pattern")
+    sub.add_argument("--expect-empty", type=routes_arg, default=[], help="pids that must come back No data found")
+    sub.set_defaults(run=patterns)
     sub = commands.add_parser("bad-key", help="one call with a made-up key")
     sub.add_argument("--route", default=DOCTOR_ROUTE)
     sub.set_defaults(run=bad_key)
@@ -485,6 +560,8 @@ def main() -> None:
         parser.error("vehicles: give --expect-vehicles, --expect-empty, or both")
     if args.run is predictions and not args.expect_predictions + args.expect_empty:
         parser.error("predictions: give --expect-predictions, --expect-empty, or both")
+    if args.run is patterns and not args.expect_patterns + args.expect_empty:
+        parser.error("patterns: give --expect-patterns, --expect-empty, or both")
     sys.exit(0 if args.run(args) else 1)
 
 
