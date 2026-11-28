@@ -151,6 +151,18 @@ def test_the_waits_follow_the_schedule():
     assert clock.slept == [1.0, 2.0, 4.0]
 
 
+def test_a_throttled_call_backs_off_before_asking_again():
+    clock = Clock()
+    throttled = httpx.Response(429)
+    script = Script(clock, throttled, throttled, answer(("1", "22")))
+
+    result = api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert clock.slept == [1.0, 2.0]
+    assert [v.vid for v in result.vehicles] == ["1"]
+    assert result.requests == 3
+
+
 def test_every_request_sent_is_counted_timeouts_included():
     # The poller counts these against the daily budget; raw holds only the attempts that got a body.
     clock = Clock()
