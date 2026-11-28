@@ -11,7 +11,8 @@ for the IDs still pending, and an ID keeps the result of the latest attempt that
 timeout, a transport error, an HTTP 5xx or 429, or a malformed body leaves every ID asked for pending.
 Attempts stop at the end of the wait schedule, or when the next wait would pass the deadline; each
 attempt's timeout is cut to the time left. The call returns what it has, listing the IDs still
-failing, unless no ID succeeded, when it raises `BusTrackerUnavailable`.
+failing with the records of theirs that did parse, unless no ID got any answer (`retry.answered`),
+when it raises `BusTrackerUnavailable`.
 
 The URL carries the key, and httpx puts the URL in its exception messages, so httpx's exceptions are
 never passed on: retryable ones become a retry, and what is raised is the client's own exception.
@@ -39,7 +40,7 @@ from chicago_streets.ingest.bus_tracker.predictions import (
     parse_predictions,
 )
 from chicago_streets.ingest.bus_tracker.response import Parsed
-from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetrySettings, classify, pending_ids
+from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetrySettings, answered, classify, pending_ids
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
 
 BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
@@ -90,7 +91,7 @@ class CTABusAPI:
         Raises:
             ValueError: no routes, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
-            BusTrackerUnavailable: no route succeeded within the attempts and the deadline.
+            BusTrackerUnavailable: no route got any answer within the attempts and the deadline.
         """
 
         def parse(body: bytes) -> Parsed[Vehicle]:
@@ -107,7 +108,7 @@ class CTABusAPI:
         Raises:
             ValueError: no stops, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
-            BusTrackerUnavailable: no stop succeeded within the attempts and the deadline.
+            BusTrackerUnavailable: no stop got any answer within the attempts and the deadline.
         """
         return self._get_predictions("stpid", stops)
 
@@ -117,7 +118,7 @@ class CTABusAPI:
         Raises:
             ValueError: no vehicles, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
-            BusTrackerUnavailable: no vehicle succeeded within the attempts and the deadline.
+            BusTrackerUnavailable: no vehicle got any answer within the attempts and the deadline.
         """
         return self._get_predictions("vid", vehicles)
 
@@ -127,7 +128,7 @@ class CTABusAPI:
         Raises:
             ValueError: no pattern IDs, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
-            BusTrackerUnavailable: no pattern succeeded within the attempts and the deadline.
+            BusTrackerUnavailable: no pattern got any answer within the attempts and the deadline.
         """
         got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
         return PatternsResult(
@@ -163,7 +164,7 @@ class CTABusAPI:
         Raises:
             ValueError: no IDs, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
-            BusTrackerUnavailable: no ID succeeded within the attempts and the deadline.
+            BusTrackerUnavailable: no ID got any answer within the attempts and the deadline.
         """
         if not 0 < len(ids) <= MAX_IDS:
             raise ValueError(f"{param}: {len(ids)} given, 1 to {MAX_IDS} allowed")
@@ -205,7 +206,7 @@ class CTABusAPI:
             retrying(attempt)
         except RetryError:
             attempts = retrying.statistics.get("attempt_number", len(waits))
-            if not any(r.status in ("done", "empty") for r in results.values()):
+            if not any(answered(r) for r in results.values()):
                 # from None: the context would hold httpx's exception, whose message has the URL and the key.
                 raise BusTrackerUnavailable(param=param, ids=ids, attempts=attempts, raw=tuple(raw)) from None
         return Collected(

@@ -31,9 +31,10 @@ class RequestRejected(BusTrackerError):
 
 
 class BusTrackerUnavailable(BusTrackerError):
-    """No requested route, stop or vehicle succeeded within the attempts and the deadline.
+    """No requested route, stop, vehicle or pattern got any answer within the attempts and the deadline.
 
-    `param` is what the call asked by (`rt`, `stpid` or `vid`), and `ids` the values asked for. Carries
+    No answer means no records that parsed and no empty answer (`retry.answered`). `param` is what the
+    call asked by (`rt`, `stpid`, `vid` or `pid`), and `ids` the values asked for. Carries
     the raw bodies received, if any, so they can still be stored. Never the URL, which holds the key.
     """
 

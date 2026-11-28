@@ -7,7 +7,7 @@ from conftest import NO_DATA, SERVER_ERROR
 
 from chicago_streets.ingest.bus_tracker.errors import DailyLimitExceeded, KeyRejected, RequestRejected
 from chicago_streets.ingest.bus_tracker.response import ErrorEntry, Parsed
-from chicago_streets.ingest.bus_tracker.retry import IdResult, classify
+from chicago_streets.ingest.bus_tracker.retry import IdResult, answered, classify
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
 
 
@@ -103,3 +103,16 @@ def test_request_rejected_carries_the_message_so_it_can_be_added():
     with pytest.raises(RequestRejected, match="A message nobody has seen before"):
         unknown = ErrorEntry(msg="A message nobody has seen before", about="22")
         classify(parsed(errors=[unknown]), requested=("22",))
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        pytest.param(IdResult(status="done", records=(bus("1", "22"),), dropped=0), True, id="done"),
+        pytest.param(IdResult(status="empty", records=(), dropped=0), True, id="empty"),
+        pytest.param(IdResult(status="pending", records=(bus("1", "22"),), dropped=1), True, id="pending with records"),
+        pytest.param(IdResult(status="pending", records=(), dropped=0), False, id="pending with nothing"),
+    ],
+)
+def test_an_id_is_answered_unless_it_is_pending_with_no_records(result, expected):
+    assert answered(result) is expected

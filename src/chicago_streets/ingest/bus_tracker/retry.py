@@ -74,6 +74,15 @@ def classify[R](attempt: Parsed[R], *, requested: tuple[str, ...]) -> dict[str, 
     return results
 
 
+def answered[R](result: IdResult[R]) -> bool:
+    """Whether an ID got any answer: done, empty, or still pending but with records that parsed.
+
+    A route that keeps sending one malformed record still returns its valid ones (design note 0002);
+    an ID with neither records nor an empty answer, such as one that only ever met server errors, has none.
+    """
+    return result.status != "pending" or bool(result.records)
+
+
 def pending_ids[R](ids: tuple[str, ...], results: Mapping[str, IdResult[R]]) -> tuple[str, ...]:
     """The IDs, in the order asked, that no attempt has asked for yet or whose latest result is pending."""
     return tuple(key for key in ids if key not in results or results[key].status == "pending")
