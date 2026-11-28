@@ -121,7 +121,7 @@ def test_request_rejected_carries_the_message_so_it_can_be_added():
 
 # --- The client: httpx with a scripted transport, a fake clock, and no real sleeping. ---
 
-KEY = "test-key-0123456789abcdef"
+KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
 
 
 def vehicle_json(vid, rt):
