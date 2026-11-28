@@ -31,13 +31,15 @@ class RequestRejected(BusTrackerError):
 
 
 class BusTrackerUnavailable(BusTrackerError):
-    """No requested route succeeded within the attempts and the deadline.
+    """No requested route, stop or vehicle succeeded within the attempts and the deadline.
 
-    Carries the raw bodies received, if any, so they can still be stored. Never the URL, which holds the key.
+    `param` is what the call asked by (`rt`, `stpid` or `vid`), and `ids` the values asked for. Carries
+    the raw bodies received, if any, so they can still be stored. Never the URL, which holds the key.
     """
 
-    def __init__(self, *, routes: tuple[str, ...], attempts: int, raw: tuple[bytes, ...]) -> None:
-        super().__init__(f"routes: no answer for {', '.join(routes)} after {attempts} attempts")
-        self.routes = routes
+    def __init__(self, *, param: str, ids: tuple[str, ...], attempts: int, raw: tuple[bytes, ...]) -> None:
+        super().__init__(f"{param}: no answer for {', '.join(ids)} after {attempts} attempts")
+        self.param = param
+        self.ids = ids
         self.attempts = attempts
         self.raw = raw

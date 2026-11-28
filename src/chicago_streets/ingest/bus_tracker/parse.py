@@ -1,7 +1,10 @@
 """Bus Tracker JSON into typed records.
 
-Frozen records, each built from CTA's JSON by a classmethod, with no I/O: they take a response body
-and our own poll time. The rules are in docs/design/0002-bus-tracker-client.md:
+Frozen records, each built from CTA's JSON by a classmethod, with no I/O. `Parsed.from_body` reads one
+response body the same way for every call: it keeps the records that parse, drops and counts the
+rest, and reads each record and error against the one ID the call asked by (`rt`, `stpid` or `vid`).
+`parse_vehicles` and `parse_predictions` name the list and the ID for their call. The rules are in
+docs/design/0002-bus-tracker-client.md:
 
 - Types are converted from the JSON's: `lat`, `lon` and `hdg` arrive as strings.
 - A field the schema marks optional is `None` when absent, and so is `spd`, which CTA never sends.
@@ -15,6 +18,7 @@ and our own poll time. The rules are in docs/design/0002-bus-tracker-client.md:
 """
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, cast
@@ -76,8 +80,8 @@ def bustime_response(body: bytes) -> dict[str, Any]:
     return response
 
 
-def dropped_id(record: object, field: str) -> str | None:
-    """The ID a malformed record is about, if it can be read: none for a non-object, or one without `field`."""
+def field_id(record: object, field: str) -> str | None:
+    """The ID a record names in `field`, as text: `None` for a record that isn't an object, or lacks the field."""
     if not isinstance(record, dict):
         return None
     value = cast(dict[str, Any], record).get(field)
@@ -154,69 +158,15 @@ class Vehicle:
 
 @dataclass(frozen=True, kw_only=True)
 class ErrorEntry:
-    """One `error` entry in a response. `rt`, `stpid` or `vid` names what it is about; none means the whole request."""
+    """One `error` entry in a response. `about` is the ID it names, `None` when it is about the whole request."""
 
     msg: str
-    rt: str | None
-    stpid: str | None
-    vid: str | None
+    about: str | None
 
     @classmethod
-    def from_record(cls, record: dict[str, Any]) -> "ErrorEntry":
-        """One error entry. Raises KeyError or ValueError when it has no message."""
-        return cls(msg=text(record, "msg"), rt=record.get("rt"), stpid=record.get("stpid"), vid=record.get("vid"))
-
-
-@dataclass(frozen=True, kw_only=True)
-class VehicleParse:
-    """What one `getvehicles` body holds once parsed: the vehicles, the dropped records, and the errors.
-
-    `dropped_routes` has the `rt` of each malformed record that was dropped, or `None` when even its
-    `rt` couldn't be read, so the client can retry those routes. The errors are reported as sent: what
-    each one means (empty, retry, raise) is the client's decision.
-    """
-
-    vehicles: tuple[Vehicle, ...]
-    dropped_routes: tuple[str | None, ...]
-    errors: tuple[ErrorEntry, ...]
-
-    @classmethod
-    def from_body(cls, body: bytes, *, polled_at: datetime) -> "VehicleParse":
-        """The vehicles in one `getvehicles` response body, with malformed records dropped and counted.
-
-        An error entry with no message makes the whole body malformed, not dropped: a dropped error
-        could be the daily limit.
-
-        Args:
-            polled_at: our own clock at the poll, timezone-naive UTC.
-
-        Raises:
-            MalformedResponse: the body isn't a Bus Tracker response.
-        """
-        response = bustime_response(body)
-        vehicles: list[Vehicle] = []
-        dropped_routes: list[str | None] = []
-        for record in response.get("vehicle", []):
-            try:
-                vehicles.append(Vehicle.from_record(record, polled_at=polled_at))
-            except (KeyError, ValueError, TypeError, AttributeError):
-                # Malformed data is never stored; the drops are what tell "all dropped" from "none sent".
-                dropped_routes.append(dropped_id(record, "rt"))
-        return cls(vehicles=tuple(vehicles), dropped_routes=tuple(dropped_routes), errors=error_entries(response))
-
-
-def error_entries(response: dict[str, Any]) -> tuple[ErrorEntry, ...]:
-    """The `error` entries of a response.
-
-    An entry with no message makes the whole body malformed, not dropped: a dropped error could be the daily limit.
-
-    Raises:
-        MalformedResponse: an entry has no message.
-    """
-    try:
-        return tuple(ErrorEntry.from_record(entry) for entry in response.get("error", []))
-    except (KeyError, ValueError, TypeError, AttributeError) as error:
-        raise MalformedResponse(f"error: an entry with no msg ({type(error).__name__})") from error
+    def from_record(cls, record: dict[str, Any], *, by: str) -> "ErrorEntry":
+        """One error entry, about the ID in field `by`. Raises KeyError or ValueError when it has no message."""
+        return cls(msg=text(record, "msg"), about=field_id(record, by))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -287,33 +237,72 @@ class Prediction:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PredictionParse:
-    """What one `getpredictions` body holds once parsed: the predictions, the dropped records, and the errors.
+class Parsed[R]:
+    """What one response body holds once parsed: the records kept, the IDs they count under, the drops, the errors.
 
-    `dropped_ids` has, for each malformed record that was dropped, the stop or vehicle ID the call asked
-    by (`by`), or `None` when that couldn't be read, so the client can retry those IDs.
+    Each call asks by one ID field (`by`): `ids[i]` is that field of `records[i]`, `dropped_ids` has it for
+    each malformed record dropped, or `None` when even that couldn't be read, and each error's `about`
+    is read from it. The errors are reported as sent: what each one means (empty, retry, raise) is the
+    client's decision.
     """
 
-    predictions: tuple[Prediction, ...]
+    records: tuple[R, ...]
+    ids: tuple[str, ...]
     dropped_ids: tuple[str | None, ...]
     errors: tuple[ErrorEntry, ...]
 
     @classmethod
-    def from_body(cls, body: bytes, *, by: PredictionKey) -> "PredictionParse":
-        """The predictions in one `getpredictions` response body, with malformed records dropped and counted.
+    def from_body(cls, body: bytes, *, entries: str, by: str, parse: Callable[[dict[str, Any]], R]) -> "Parsed[R]":
+        """The records in one response body, with malformed records dropped and counted.
+
+        An error entry with no message makes the whole body malformed, not dropped: a dropped error
+        could be the daily limit.
 
         Args:
-            by: the parameter the call asked by, `stpid` or `vid`: what a dropped record is counted against.
+            entries: the list of records in `bustime-response`, such as `vehicle` or `prd`.
+            by: the ID field the call asked by.
+            parse: one record's `from_record`.
 
         Raises:
-            MalformedResponse: the body isn't a Bus Tracker response.
+            MalformedResponse: the body isn't a Bus Tracker response, or an error entry has no message.
         """
         response = bustime_response(body)
-        predictions: list[Prediction] = []
+        records: list[R] = []
+        ids: list[str] = []
         dropped_ids: list[str | None] = []
-        for record in response.get("prd", []):
+        for record in response.get(entries, []):
             try:
-                predictions.append(Prediction.from_record(record))
+                records.append(parse(record))
             except (KeyError, ValueError, TypeError, AttributeError):
-                dropped_ids.append(dropped_id(record, by))
-        return cls(predictions=tuple(predictions), dropped_ids=tuple(dropped_ids), errors=error_entries(response))
+                # Malformed data is never stored; the drops are what tell "all dropped" from "none sent".
+                dropped_ids.append(field_id(record, by))
+            else:
+                ids.append(str(record[by]))  # Present: every record type requires its call's ID field.
+        try:
+            errors = tuple(ErrorEntry.from_record(entry, by=by) for entry in response.get("error", []))
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
+            raise MalformedResponse(f"error: an entry with no msg ({type(error).__name__})") from error
+        return cls(records=tuple(records), ids=tuple(ids), dropped_ids=tuple(dropped_ids), errors=errors)
+
+
+def parse_vehicles(body: bytes, *, polled_at: datetime) -> Parsed[Vehicle]:
+    """A `getvehicles` body, asked by route.
+
+    Args:
+        polled_at: our own clock at the poll, timezone-naive UTC, for the repeated hour.
+
+    Raises:
+        MalformedResponse: the body isn't a Bus Tracker response.
+    """
+    return Parsed.from_body(
+        body, entries="vehicle", by="rt", parse=lambda record: Vehicle.from_record(record, polled_at=polled_at)
+    )
+
+
+def parse_predictions(body: bytes, *, by: PredictionKey) -> Parsed[Prediction]:
+    """A `getpredictions` body, asked by stop (`stpid`) or by vehicle (`vid`), fetched with `unixTime=true`.
+
+    Raises:
+        MalformedResponse: the body isn't a Bus Tracker response.
+    """
+    return Parsed.from_body(body, entries="prd", by=by, parse=Prediction.from_record)

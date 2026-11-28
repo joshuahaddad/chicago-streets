@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.bus_tracker.client: classifying attempts, retrying, and merging routes."""
+"""Tests for chicago_streets.ingest.bus_tracker.client: classifying attempts, retrying, and merging by ID."""
 
 import traceback
 from datetime import UTC, date, datetime
@@ -9,8 +9,8 @@ import pytest
 
 from chicago_streets.ingest.bus_tracker.client import (
     CTABusAPI,
+    IdResult,
     RetrySettings,
-    RouteResult,
     classify,
     read_key,
     utc_now,
@@ -22,7 +22,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
     KeyRejected,
     RequestRejected,
 )
-from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, VehicleParse
+from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Parsed, Vehicle
 
 NO_DATA = "No data found for parameter"  # As CTA sends it; the guide prints "parameter(s)".
 SERVER_ERROR = "Internal server error - Unable to complete request at this time"
@@ -60,7 +60,7 @@ def bus(vid, rt):
 
 
 def parsed(*vehicles, dropped=(), errors=()):
-    return VehicleParse(vehicles=vehicles, dropped_routes=tuple(dropped), errors=tuple(errors))
+    return Parsed(records=vehicles, ids=tuple(v.rt for v in vehicles), dropped_ids=tuple(dropped), errors=tuple(errors))
 
 
 def test_each_route_is_done_empty_or_pending():
@@ -69,26 +69,26 @@ def test_each_route_is_done_empty_or_pending():
         bus("2", "36"),
         dropped=["36"],
         errors=[
-            ErrorEntry(msg=NO_DATA, rt="8", stpid=None, vid=None),
-            ErrorEntry(msg=SERVER_ERROR, rt="9", stpid=None, vid=None),
+            ErrorEntry(msg=NO_DATA, about="8"),
+            ErrorEntry(msg=SERVER_ERROR, about="9"),
         ],
     )
 
     assert classify(attempt, requested=("22", "36", "8", "9")) == {
-        "22": RouteResult(status="done", vehicles=(bus("1", "22"),), dropped=0),
-        "36": RouteResult(status="pending", vehicles=(bus("2", "36"),), dropped=1),
-        "8": RouteResult(status="empty", vehicles=(), dropped=0),
-        "9": RouteResult(status="pending", vehicles=(), dropped=0),
+        "22": IdResult(status="done", records=(bus("1", "22"),), dropped=0),
+        "36": IdResult(status="pending", records=(bus("2", "36"),), dropped=1),
+        "8": IdResult(status="empty", records=(), dropped=0),
+        "9": IdResult(status="pending", records=(), dropped=0),
     }
 
 
 def test_a_server_error_naming_no_route_leaves_every_route_pending():
-    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, rt=None, stpid=None, vid=None)])
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, about=None)])
 
     outcome = classify(attempt, requested=("22", "36"))
 
     assert {rt: r.status for rt, r in outcome.items()} == {"22": "pending", "36": "pending"}
-    assert outcome["22"].vehicles == (bus("1", "22"),)
+    assert outcome["22"].records == (bus("1", "22"),)
 
 
 def test_a_dropped_record_with_no_route_leaves_every_route_pending():
@@ -110,7 +110,7 @@ def test_a_dropped_record_with_no_route_leaves_every_route_pending():
     ],
 )
 def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
-    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, rt=None, stpid=None, vid=None)])
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, about=None)])
 
     with pytest.raises(raised):
         classify(attempt, requested=("22",))
@@ -118,7 +118,7 @@ def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
 
 def test_request_rejected_carries_the_message_so_it_can_be_added():
     with pytest.raises(RequestRejected, match="A message nobody has seen before"):
-        unknown = ErrorEntry(msg="A message nobody has seen before", rt="22", stpid=None, vid=None)
+        unknown = ErrorEntry(msg="A message nobody has seen before", about="22")
         classify(parsed(errors=[unknown]), requested=("22",))
 
 
@@ -277,7 +277,7 @@ def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
     with pytest.raises(BusTrackerUnavailable) as raised:
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
-    assert raised.value.routes == ("22",)
+    assert (raised.value.param, raised.value.ids) == ("rt", ("22",))
     assert raised.value.attempts == 4
     assert raised.value.raw == (b"<html>503</html>", b"<html>503</html>", b"<html>503</html>")
 
@@ -352,9 +352,9 @@ def test_too_many_or_no_routes_is_refused_before_any_request():
     clock = Clock()
     script = Script(clock)
 
-    with pytest.raises(ValueError, match="routes"):
+    with pytest.raises(ValueError, match="rt"):
         api(script, clock).get_vehicles(tuple(str(n) for n in range(11)))
-    with pytest.raises(ValueError, match="routes"):
+    with pytest.raises(ValueError, match="rt"):
         api(script, clock).get_vehicles(())
     assert script.requests == []
 
@@ -419,3 +419,123 @@ def test_a_recorded_bad_key_raises_key_rejected():
 
     with pytest.raises(KeyRejected):
         api(Script(clock, recorded("vehicles_bad_key")), clock).get_vehicles(("22",))
+
+
+# --- getpredictions: the same loop, keyed by stop or by vehicle ---
+
+
+def prediction_json(stpid, vid):
+    return {
+        "tmstmp": "1795891271000",
+        "typ": "A",
+        "stpnm": "Example & First",
+        "stpid": stpid,
+        "vid": vid,
+        "dstp": 300,
+        "rt": "22",
+        "rtdd": "22",
+        "rtdir": "Southbound",
+        "des": "Example Terminal",
+        "prdtm": "1795891310000",
+        "tablockid": "22 -901",
+        "tatripid": "100001",
+        "origtatripno": "200001",
+        "dly": False,
+        "dyn": 0,
+        "prdctdn": "DUE",
+        "zone": "",
+        "psgld": "",
+        "flagstop": 0,
+    }
+
+
+def predictions_answer(*predictions, errors=()):
+    response = {}
+    if predictions:
+        response["prd"] = [prediction_json(stpid, vid) for stpid, vid in predictions]
+    if errors:
+        response["error"] = [{"msg": msg, **about} for msg, about in errors]
+    return httpx.Response(200, json={"bustime-response": response})
+
+
+def test_predictions_by_stop_ask_by_stpid_in_unix_time():
+    clock = Clock()
+    script = Script(clock, recorded("predictions_9101_999999"))
+
+    result = api(script, clock).get_predictions_by_stop(("9101", "999999"))
+
+    (request,) = script.requests
+    assert str(request.url).startswith("https://www.ctabustracker.com/bustime/api/v3/getpredictions?")
+    assert dict(request.url.params) == {
+        "key": KEY,
+        "stpid": "9101,999999",
+        "format": "json",
+        "tmres": "s",
+        "unixTime": "true",
+    }
+    assert [(p.stpid, p.prdctdn) for p in result.predictions] == [("9101", "DUE"), ("9101", "11")]
+    assert (result.empty, result.failed, result.dropped) == (("999999",), (), 0)
+    assert len(result.raw) == 1
+
+
+def test_predictions_by_vehicle_ask_by_vid():
+    clock = Clock()
+    script = Script(clock, recorded("predictions_vid_9001_99999"))
+
+    result = api(script, clock).get_predictions_by_vehicle(("9001", "99999"))
+
+    assert script.requests[0].url.params["vid"] == "9001,99999"
+    assert "stpid" not in script.requests[0].url.params
+    assert [p.stpid for p in result.predictions] == ["9101", "9102", "9103"]
+    assert (result.empty, result.failed) == (("99999",), ())
+
+
+def test_only_pending_stops_are_asked_again_and_the_results_merge():
+    clock = Clock()
+    script = Script(
+        clock,
+        predictions_answer(("9101", "9001"), errors=[(SERVER_ERROR, {"stpid": "9102"})]),
+        predictions_answer(("9102", "9002")),
+    )
+
+    result = api(script, clock).get_predictions_by_stop(("9101", "9102"))
+
+    assert [r.url.params["stpid"] for r in script.requests] == ["9101,9102", "9102"]
+    assert [p.stpid for p in result.predictions] == ["9101", "9102"]
+    assert result.failed == ()
+
+
+def test_a_malformed_prediction_retries_the_vehicle_it_belongs_to():
+    clock = Clock()
+    bad = prediction_json("9102", "9002") | {"prdtm": "soon"}
+    first = httpx.Response(200, json={"bustime-response": {"prd": [prediction_json("9101", "9001"), bad]}})
+    script = Script(clock, first, predictions_answer(("9102", "9002")))
+
+    result = api(script, clock).get_predictions_by_vehicle(("9001", "9002"))
+
+    assert [r.url.params["vid"] for r in script.requests] == ["9001,9002", "9002"]
+    assert [p.vid for p in result.predictions] == ["9001", "9002"]
+    assert result.dropped == 0
+
+
+def test_no_stop_succeeding_raises_unavailable_naming_the_stops():
+    clock = Clock()
+    down = httpx.Response(503)
+    script = Script(clock, down, down, down, down)
+
+    with pytest.raises(BusTrackerUnavailable, match="stpid") as raised:
+        api(script, clock, deadline=60.0).get_predictions_by_stop(("9101",))
+
+    assert (raised.value.param, raised.value.ids) == ("stpid", ("9101",))
+
+
+def test_too_many_or_no_stops_or_vehicles_is_refused_before_any_request():
+    clock = Clock()
+    script = Script(clock)
+    eleven = tuple(str(n) for n in range(11))
+
+    with pytest.raises(ValueError, match="stpid"):
+        api(script, clock).get_predictions_by_stop(eleven)
+    with pytest.raises(ValueError, match="vid"):
+        api(script, clock).get_predictions_by_vehicle(())
+    assert script.requests == []
