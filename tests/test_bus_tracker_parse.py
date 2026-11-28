@@ -169,6 +169,7 @@ def test_an_error_about_the_whole_request_names_no_route():
     [
         pytest.param(b"<html>502 Bad Gateway</html>", id="not JSON"),
         pytest.param(b'{"something-else": {}}', id="no bustime-response"),
+        pytest.param(b'{"bustime-response": []}', id="a bustime-response that isn't an object"),
         pytest.param(body(errors=[{"rt": "8"}]), id="an error entry with no msg"),
     ],
 )
