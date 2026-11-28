@@ -1,11 +1,26 @@
 """Tests for chicago_streets.ingest.bus_tracker.client: classifying attempts, retrying, and merging routes."""
 
-from datetime import date, datetime
+import traceback
+from datetime import UTC, date, datetime
 
+import httpx
 import pytest
 
-from chicago_streets.ingest.bus_tracker.client import RouteResult, classify
-from chicago_streets.ingest.bus_tracker.errors import DailyLimitExceeded, KeyRejected, RequestRejected
+from chicago_streets.ingest.bus_tracker.client import (
+    CTABusAPI,
+    RetrySettings,
+    RouteResult,
+    classify,
+    read_key,
+    utc_now,
+)
+from chicago_streets.ingest.bus_tracker.errors import (
+    BusTrackerError,
+    BusTrackerUnavailable,
+    DailyLimitExceeded,
+    KeyRejected,
+    RequestRejected,
+)
 from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, VehicleParse
 
 NO_DATA = "No data found for parameter(s)"
@@ -102,3 +117,274 @@ def test_request_rejected_carries_the_message_so_it_can_be_added():
         classify(
             parsed(errors=[ErrorEntry(msg="A message nobody has seen before", rt="22", vid=None)]), requested=("22",)
         )
+
+
+# --- The client: httpx with a scripted transport, a fake clock, and no real sleeping. ---
+
+KEY = "test-key-0123456789abcdef"
+
+
+def vehicle_json(vid, rt):
+    return {
+        "vid": vid,
+        "tmstmp": "20261120 08:15:30",
+        "lat": "41.88",
+        "lon": "-87.63",
+        "hdg": "358",
+        "pid": 5432,
+        "rt": rt,
+        "des": "Howard",
+        "pdist": 12400,
+        "dly": False,
+        "spd": 14,
+        "tatripid": "1001",
+        "tablockid": "22 -701",
+        "origtatripno": "260001",
+        "zone": "",
+        "mode": 1,
+        "psgld": "EMPTY",
+    }
+
+
+def answer(*vehicles, errors=()):
+    response = {}
+    if vehicles:
+        response["vehicle"] = [vehicle_json(vid, rt) for vid, rt in vehicles]
+    if errors:
+        response["error"] = [{"msg": msg, **({"rt": rt} if rt else {})} for msg, rt in errors]
+    return httpx.Response(200, json={"bustime-response": response})
+
+
+class Clock:
+    """A monotonic clock that only moves when the client sleeps or a request takes time."""
+
+    def __init__(self):
+        self.t = 0.0
+        self.slept = []
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.t += seconds
+
+
+class Script:
+    """A transport that answers each request with the next scripted response, recording what was asked."""
+
+    def __init__(self, clock, *responses):
+        self.clock = clock
+        self.responses = list(responses)
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        step = self.responses.pop(0)
+        if isinstance(step, Exception):
+            self.clock.t += 5.0  # a timeout uses the whole timeout
+            raise step
+        return step
+
+    def routes_asked(self):
+        return [r.url.params["rt"] for r in self.requests]
+
+
+def api(script, clock, **settings):
+    http = httpx.Client(transport=httpx.MockTransport(script))
+    return CTABusAPI(
+        http=http,
+        key=KEY,
+        settings=RetrySettings(**settings),
+        now=lambda: datetime(2026, 11, 20, 14, 16, 0),
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+
+
+def test_a_call_that_works_first_time_asks_once_with_every_parameter():
+    clock = Clock()
+    script = Script(clock, answer(("1", "22"), ("2", "36")))
+
+    result = api(script, clock).get_vehicles(("22", "36"))
+
+    (request,) = script.requests
+    assert str(request.url).startswith("https://www.ctabustracker.com/bustime/api/v3/getvehicles?")
+    assert dict(request.url.params) == {"key": KEY, "rt": "22,36", "format": "json", "tmres": "s"}
+    assert [v.vid for v in result.vehicles] == ["1", "2"]
+    assert (result.empty_routes, result.failed_routes, result.dropped) == ((), (), 0)
+    assert len(result.raw) == 1
+
+
+def test_only_pending_routes_are_asked_again_and_the_results_merge():
+    clock = Clock()
+    script = Script(
+        clock,
+        answer(("1", "22"), errors=[(SERVER_ERROR, "36"), (NO_DATA, "8")]),
+        answer(("2", "36")),
+    )
+
+    result = api(script, clock).get_vehicles(("22", "36", "8"))
+
+    assert script.routes_asked() == ["22,36,8", "36"]
+    assert sorted(v.vid for v in result.vehicles) == ["1", "2"]
+    assert (result.empty_routes, result.failed_routes) == (("8",), ())
+    assert len(result.raw) == 2
+
+
+def test_a_retried_route_replaces_its_earlier_vehicles_rather_than_duplicating_them():
+    clock = Clock()
+    bad = vehicle_json("3", "36") | {"lat": "north"}
+    first = httpx.Response(200, json={"bustime-response": {"vehicle": [vehicle_json("2", "36"), bad]}})
+    script = Script(clock, first, answer(("2", "36"), ("3", "36")))
+
+    result = api(script, clock).get_vehicles(("36",))
+
+    assert sorted(v.vid for v in result.vehicles) == ["2", "3"]
+    assert result.dropped == 0
+
+
+def test_the_waits_follow_the_schedule():
+    clock = Clock()
+    timeout = httpx.ConnectTimeout("timed out")
+    script = Script(clock, timeout, timeout, timeout, answer(("1", "22")))
+
+    api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert clock.slept == [1.0, 2.0, 4.0]
+
+
+def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_returned():
+    clock = Clock()
+    still_down = answer(errors=[(SERVER_ERROR, "36")])
+    script = Script(clock, answer(("1", "22"), errors=[(SERVER_ERROR, "36")]), still_down, still_down, still_down)
+
+    result = api(script, clock, deadline=60.0).get_vehicles(("22", "36"))
+
+    assert [v.vid for v in result.vehicles] == ["1"]
+    assert result.failed_routes == ("36",)
+    assert len(script.requests) == 4
+
+
+def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
+    clock = Clock()
+    down = httpx.Response(503, content=b"<html>503</html>")
+    script = Script(clock, down, httpx.ReadTimeout("timed out"), down, down)
+
+    with pytest.raises(BusTrackerUnavailable) as raised:
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert raised.value.routes == ("22",)
+    assert raised.value.attempts == 4
+    assert raised.value.raw == (b"<html>503</html>", b"<html>503</html>", b"<html>503</html>")
+
+
+def test_the_deadline_stops_retrying_before_the_next_poll():
+    clock = Clock()
+    timeout = httpx.ReadTimeout("timed out")
+    script = Script(clock, timeout, timeout, timeout, timeout)
+
+    with pytest.raises(BusTrackerUnavailable):
+        api(script, clock, timeout=5.0, deadline=12.0).get_vehicles(("22",))
+
+    # 5 s timeout, wait 1 s, 5 s timeout: 11 s. A 2 s wait would pass 12 s, so no third attempt.
+    assert len(script.requests) == 2
+    assert clock.t <= 12.0
+
+
+def test_each_attempts_timeout_is_cut_to_the_time_left():
+    clock = Clock()
+    seen = []
+
+    def slow(request):
+        seen.append(request.extensions["timeout"]["read"])
+        clock.t += 9.0
+        raise httpx.ReadTimeout("timed out")
+
+    http = httpx.Client(transport=httpx.MockTransport(slow))
+    client = CTABusAPI(
+        http=http,
+        key=KEY,
+        settings=RetrySettings(timeout=5.0, waits=(0.0, 1.0), deadline=12.0),
+        now=lambda: datetime(2026, 11, 20, 14, 16, 0),
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+
+    with pytest.raises(BusTrackerUnavailable):
+        client.get_vehicles(("22",))
+
+    assert seen == [5.0, 2.0]  # 12 s deadline - 9 s used - 1 s waited
+
+
+def test_a_malformed_body_is_retried():
+    clock = Clock()
+    script = Script(clock, httpx.Response(200, content=b"<html>proxy error</html>"), answer(("1", "22")))
+
+    result = api(script, clock).get_vehicles(("22",))
+
+    assert [v.vid for v in result.vehicles] == ["1"]
+
+
+@pytest.mark.parametrize(
+    ("response", "raised"),
+    [
+        (answer(errors=[("Transaction limit for current day has been exceeded.", None)]), DailyLimitExceeded),
+        (answer(errors=[("Invalid API access key supplied", None)]), KeyRejected),
+        (answer(errors=[("Invalid parameter provided", "22")]), RequestRejected),
+        (httpx.Response(404), RequestRejected),
+    ],
+)
+def test_a_final_answer_raises_without_retrying(response, raised):
+    clock = Clock()
+    script = Script(clock, response)
+
+    with pytest.raises(raised):
+        api(script, clock).get_vehicles(("22",))
+
+    assert len(script.requests) == 1
+
+
+def test_too_many_or_no_routes_is_refused_before_any_request():
+    clock = Clock()
+    script = Script(clock)
+
+    with pytest.raises(ValueError, match="routes"):
+        api(script, clock).get_vehicles(tuple(str(n) for n in range(11)))
+    with pytest.raises(ValueError, match="routes"):
+        api(script, clock).get_vehicles(())
+    assert script.requests == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ConnectError("connect failed: https://www.ctabustracker.com/bustime/api/v3/getvehicles?key=" + KEY)],
+)
+def test_the_key_never_appears_in_an_exception(failure):
+    clock = Clock()
+    script = Script(clock, failure, failure, failure, failure)
+
+    with pytest.raises(BusTrackerUnavailable) as raised:
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert KEY not in "".join(traceback.format_exception(raised.value))
+
+
+def test_the_key_is_read_from_the_file_the_environment_names(tmp_path):
+    key_file = tmp_path / "bus-tracker.key"
+    key_file.write_text(KEY + "\n")
+
+    assert read_key({"CTA_BUS_TRACKER_KEY_FILE": str(key_file)}) == KEY
+
+
+def test_a_missing_key_setting_names_the_variable_not_a_value():
+    with pytest.raises(BusTrackerError, match="CTA_BUS_TRACKER_KEY_FILE"):
+        read_key({})
+
+
+def test_our_clock_is_timezone_naive_utc():
+    before = datetime.now(UTC).replace(tzinfo=None)
+    now = utc_now()
+
+    assert now.tzinfo is None
+    assert before <= now <= datetime.now(UTC).replace(tzinfo=None)
