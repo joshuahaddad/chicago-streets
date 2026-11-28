@@ -1,0 +1,24 @@
+"""Tests for chicago_streets.ingest.utils: reading fields from a decoded JSON record."""
+
+import pytest
+
+from chicago_streets.ingest.utils import optional_int, text
+
+
+def test_text_turns_a_value_into_text():
+    assert text({"rt": 22}, "rt") == "22"
+
+
+def test_text_refuses_a_json_null_rather_than_writing_none():
+    with pytest.raises(ValueError, match="rt: null"):
+        text({"rt": None}, "rt")
+
+
+def test_text_refuses_a_missing_field():
+    with pytest.raises(KeyError):
+        text({}, "rt")
+
+
+def test_optional_int_is_none_when_absent_and_converts_when_present():
+    assert optional_int({}, "blk") is None
+    assert optional_int({"blk": "701"}, "blk") == 701

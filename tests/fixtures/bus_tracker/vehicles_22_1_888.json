@@ -1,0 +1,76 @@
+{
+	"bustime-response": {
+		"vehicle": [
+			{
+				"vid": "9001",
+				"tmstmp": "20261128 12:41:11",
+				"lat": "41.910",
+				"lon": "-87.610",
+				"hdg": "90",
+				"pid": 1001,
+				"rt": "22",
+				"des": "Example Terminal",
+				"pdist": 1000,
+				"dly": false,
+				"tatripid": "100001",
+				"origtatripno": "200001",
+				"tablockid": "22 -901",
+				"zone": "",
+				"mode": 1,
+				"psgld": "N/A",
+				"stst": 40001,
+				"stsd": "2026-11-28"
+			},
+			{
+				"vid": "9002",
+				"tmstmp": "20261128 12:42:12",
+				"lat": "41.920",
+				"lon": "-87.620",
+				"hdg": "180",
+				"pid": 1002,
+				"rt": "22",
+				"des": "Example Terminal",
+				"pdist": 2000,
+				"dly": false,
+				"tatripid": "100002",
+				"origtatripno": "200002",
+				"tablockid": "22 -902",
+				"zone": "",
+				"mode": 1,
+				"psgld": "N/A",
+				"stst": 40002,
+				"stsd": "2026-11-28"
+			},
+			{
+				"vid": "9003",
+				"tmstmp": "20261128 12:43:13",
+				"lat": "41.930",
+				"lon": "-87.630",
+				"hdg": "270",
+				"pid": 1003,
+				"rt": "22",
+				"des": "Example Terminal",
+				"pdist": 3000,
+				"dly": false,
+				"tatripid": "100003",
+				"origtatripno": "200003",
+				"tablockid": "22 -903",
+				"zone": "",
+				"mode": 1,
+				"psgld": "N/A",
+				"stst": 40003,
+				"stsd": "2026-11-28"
+			}
+		],
+		"error": [
+			{
+				"rt": "1",
+				"msg": "No data found for parameter"
+			},
+			{
+				"rt": "888",
+				"msg": "No data found for parameter"
+			}
+		]
+	}
+}
