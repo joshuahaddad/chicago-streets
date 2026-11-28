@@ -94,12 +94,14 @@ class RetrySettings:
 
     Args:
         timeout: seconds for one request, cut to the time left before the deadline.
-        waits: seconds to wait before each attempt; the first is 0, and the length is the number of attempts.
-        deadline: seconds for the whole call, under the poll interval.
+        attempts: requests at most, the first included.
+        max_wait: the longest wait between attempts. Waits double from 1 s (1, 2, 4, ...) up to it.
+        deadline: seconds for the whole call, under the poll interval. No attempt starts after it.
     """
 
     timeout: float = 5.0
-    waits: tuple[float, ...] = (0.0, 1.0, 2.0, 4.0)
+    attempts: int = 4
+    max_wait: float = 4.0
     deadline: float = 25.0
 
 
