@@ -109,6 +109,7 @@ class PatternsResult:
     """What one `get_patterns` call returns. `empty` and `failed` are pattern IDs; otherwise as `VehiclesResult`."""
 
     raw: tuple[bytes, ...]
+    requests: int
     patterns: tuple[Pattern, ...]
     dropped: int
     empty: tuple[str, ...]

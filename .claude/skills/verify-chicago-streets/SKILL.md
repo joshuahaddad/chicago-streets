@@ -51,8 +51,10 @@ Drive to match:
   nothing about the code.
 - **Budget: at most 10 requests on the real key per verification run.** The key allows 100,000 calls a
   day, shared with anything else that uses it. Each client call is normally 1 request, but the
-  client retries up to 4 attempts, so one call can cost 4. Every summary reports `http_requests`: add them
-  up and stop at 10. `bad-key`, `pick-routes` and `pick-stops` cost nothing on the real key.
+  client retries up to 4 attempts, so one call can cost 4. Every summary reports `http_requests` (counted by an
+  httpx hook): add them up and stop at 10. `bad-key`, `pick-routes` and `pick-stops` cost nothing on the
+  real key. A call that returned also checks `requests_counted_by_client_match_sent`: the result's
+  `requests`, which the poller will spend from its budget, equals what the hook counted.
 
 ## Launch
 

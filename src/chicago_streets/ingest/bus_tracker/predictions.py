@@ -101,6 +101,7 @@ class PredictionsResult:
     """
 
     raw: tuple[bytes, ...]
+    requests: int
     predictions: tuple[Prediction, ...]
     dropped: int
     empty: tuple[str, ...]

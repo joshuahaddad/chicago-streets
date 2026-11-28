@@ -99,7 +99,12 @@ class CTABusAPI:
 
         got = self._collect("getvehicles", param="rt", ids=routes, extra={}, parse=parse)
         return VehiclesResult(
-            raw=got.raw, vehicles=got.records, dropped=got.dropped, empty_routes=got.empty, failed_routes=got.failed
+            raw=got.raw,
+            requests=got.requests,
+            vehicles=got.records,
+            dropped=got.dropped,
+            empty_routes=got.empty,
+            failed_routes=got.failed,
         )
 
     def get_predictions_by_stop(self, stops: tuple[str, ...]) -> PredictionsResult:
@@ -132,7 +137,12 @@ class CTABusAPI:
         """
         got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
         return PatternsResult(
-            raw=got.raw, patterns=got.records, dropped=got.dropped, empty=got.empty, failed=got.failed
+            raw=got.raw,
+            requests=got.requests,
+            patterns=got.records,
+            dropped=got.dropped,
+            empty=got.empty,
+            failed=got.failed,
         )
 
     def _get_predictions(self, by: PredictionKey, ids: tuple[str, ...]) -> PredictionsResult:
@@ -143,7 +153,12 @@ class CTABusAPI:
 
         got = self._collect("getpredictions", param=by, ids=ids, extra={"unixTime": "true"}, parse=parse)
         return PredictionsResult(
-            raw=got.raw, predictions=got.records, dropped=got.dropped, empty=got.empty, failed=got.failed
+            raw=got.raw,
+            requests=got.requests,
+            predictions=got.records,
+            dropped=got.dropped,
+            empty=got.empty,
+            failed=got.failed,
         )
 
     def _collect[R](
@@ -171,6 +186,7 @@ class CTABusAPI:
         start = self._monotonic()
         waits = self._settings.waits
         raw: list[bytes] = []
+        sent = 0  # Every request, a timeout included: raw only has the ones that got a body.
         results: dict[str, IdResult[R]] = {}
 
         def elapsed() -> float:
@@ -187,8 +203,10 @@ class CTABusAPI:
             return waits[n] if n < len(waits) else 0.0
 
         def attempt() -> None:
+            nonlocal sent
             asked = pending_ids(ids, results)
             timeout = min(self._settings.timeout, self._settings.deadline - elapsed())
+            sent += 1
             response = self._fetch(call, {param: ",".join(asked), **extra}, timeout=timeout)
             raw.append(response.content)  # Kept whatever the status, so a 5xx page can be stored too.
             raise_for_status(response.status_code)
@@ -211,6 +229,7 @@ class CTABusAPI:
                 raise BusTrackerUnavailable(param=param, ids=ids, attempts=attempts, raw=tuple(raw)) from None
         return Collected(
             raw=tuple(raw),
+            requests=sent,
             records=tuple(record for r in results.values() for record in r.records),
             dropped=sum(r.dropped for r in results.values()),
             empty=tuple(key for key, r in results.items() if r.status == "empty"),

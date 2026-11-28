@@ -104,11 +104,13 @@ def parse_vehicles(body: bytes, *, polled_at: datetime) -> Parsed[Vehicle]:
 class VehiclesResult:
     """What one `get_vehicles` call returns.
 
-    `raw` holds every body received, one per attempt that got an answer. `failed_routes` are the routes
-    still pending when attempts ran out; their vehicles that did parse are in `vehicles`.
+    `raw` holds every body received, one per attempt that got an answer. `requests` counts every request
+    sent, a timeout included, for the poller's daily budget. `failed_routes` are the routes still pending
+    when attempts ran out; their vehicles that did parse are in `vehicles`.
     """
 
     raw: tuple[bytes, ...]
+    requests: int
     vehicles: tuple[Vehicle, ...]
     dropped: int
     empty_routes: tuple[str, ...]
