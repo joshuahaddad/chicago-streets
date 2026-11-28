@@ -163,6 +163,29 @@ def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_retu
     assert len(script.requests) == 4
 
 
+def test_a_route_still_dropping_a_record_returns_its_valid_vehicles_even_alone():
+    # Design note 0002: retry a malformed record, then keep the valid records and drop the malformed ones.
+    clock = Clock()
+    bad = vehicle_json("3", "22") | {"lat": "north"}
+    each_time = httpx.Response(200, json={"bustime-response": {"vehicle": [vehicle_json("1", "22"), bad]}})
+    script = Script(clock, each_time, each_time, each_time, each_time)
+
+    result = api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert [v.vid for v in result.vehicles] == ["1"]
+    assert (result.dropped, result.failed_routes) == (1, ("22",))
+    assert len(script.requests) == 4
+
+
+def test_a_route_with_only_server_errors_is_no_answer_and_raises_unavailable():
+    clock = Clock()
+    down = answer(errors=[(SERVER_ERROR, "22")])
+    script = Script(clock, down, down, down, down)
+
+    with pytest.raises(BusTrackerUnavailable):
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+
 def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
     clock = Clock()
     down = httpx.Response(503, content=b"<html>503</html>")
