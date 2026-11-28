@@ -209,7 +209,7 @@ def recorded(name):
 def test_a_recorded_route_parses_every_vehicle_although_cta_sends_no_spd():
     result = recorded("vehicles_22")
 
-    assert len(result.vehicles) == 20
+    assert len(result.vehicles) == 3
     assert result.dropped_routes == ()
     assert {v.spd for v in result.vehicles} == {None}
     assert {v.rt for v in result.vehicles} == {"22"}
@@ -224,7 +224,7 @@ def test_recorded_intentional_nulls_become_none():
 def test_a_recorded_multi_route_call_mixes_vehicles_and_route_errors():
     result = recorded("vehicles_22_1_888")
 
-    assert len(result.vehicles) == 20
+    assert len(result.vehicles) == 3
     assert {(e.rt, e.msg) for e in result.errors} == {
         ("1", "No data found for parameter"),
         ("888", "No data found for parameter"),

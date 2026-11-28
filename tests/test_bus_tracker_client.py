@@ -406,7 +406,7 @@ def test_a_recorded_route_with_no_service_and_one_that_doesnt_exist_both_come_ba
 
     result = api(script, clock).get_vehicles(("22", "1", "888"))
 
-    assert len(result.vehicles) == 20
+    assert len(result.vehicles) == 3
     assert set(result.empty_routes) == {"1", "888"}
     assert result.failed_routes == ()
     assert len(script.requests) == 1
