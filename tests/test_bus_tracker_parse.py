@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, datetime
+from pathlib import Path
 
 import pytest
 
@@ -193,3 +194,38 @@ def test_a_vehicle_entry_that_isnt_an_object_is_dropped_with_no_route():
     raw = json.dumps({"bustime-response": {"vehicle": ["not a vehicle"]}}).encode()
 
     assert VehicleParse.from_body(raw, polled_at=POLLED_AT).dropped_routes == (None,)
+
+
+# --- Recorded responses (tests/fixtures/bus_tracker/README.md) ---
+
+FIXTURES = Path(__file__).parent / "fixtures" / "bus_tracker"
+RECORDED_AT = datetime(2026, 11, 28, 18, 50, 0)  # Just after the recording, in UTC.
+
+
+def recorded(name):
+    return VehicleParse.from_body((FIXTURES / f"{name}.json").read_bytes(), polled_at=RECORDED_AT)
+
+
+def test_a_recorded_route_parses_every_vehicle_although_cta_sends_no_spd():
+    result = recorded("vehicles_22")
+
+    assert len(result.vehicles) == 20
+    assert result.dropped_routes == ()
+    assert {v.spd for v in result.vehicles} == {None}
+    assert {v.rt for v in result.vehicles} == {"22"}
+
+
+def test_recorded_intentional_nulls_become_none():
+    result = recorded("vehicles_22")
+
+    assert {(v.psgld, v.zone) for v in result.vehicles} == {(None, None)}
+
+
+def test_a_recorded_multi_route_call_mixes_vehicles_and_route_errors():
+    result = recorded("vehicles_22_1_888")
+
+    assert len(result.vehicles) == 20
+    assert {(e.rt, e.msg) for e in result.errors} == {
+        ("1", "No data found for parameter"),
+        ("888", "No data found for parameter"),
+    }

@@ -4,8 +4,9 @@ Frozen records, each built from CTA's JSON by a classmethod, with no I/O: they t
 and our own poll time. The rules are in docs/design/0002-bus-tracker-client.md:
 
 - Types are converted from the JSON's: `lat`, `lon` and `hdg` arrive as strings.
-- A field the schema marks optional is `None` when absent. A documented intentional null
-  (`psgld` "N/A", a blank `zone`) is `None`. A missing `dly` means not delayed.
+- A field the schema marks optional is `None` when absent, and so is `spd`, which CTA never sends.
+  A documented intentional null (`psgld` "N/A", a blank `zone`) is `None`. A missing `dly` means
+  not delayed.
 - `tmstmp` is Chicago local time with no offset; it becomes timezone-naive UTC.
 """
 
@@ -77,7 +78,7 @@ class Vehicle:
     des: str
     pdist: int
     dly: bool
-    spd: int
+    spd: int | None  # The schema requires it, but CTA sends none (tests/fixtures/bus_tracker).
     tatripid: str
     tablockid: str
     origtatripno: str
@@ -113,7 +114,7 @@ class Vehicle:
             des=text(record, "des"),
             pdist=int(record["pdist"]),
             dly=delayed(record),
-            spd=int(record["spd"]),
+            spd=optional_int(record, "spd"),
             tatripid=text(record, "tatripid"),
             tablockid=text(record, "tablockid"),
             origtatripno=text(record, "origtatripno"),

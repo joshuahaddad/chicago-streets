@@ -41,8 +41,8 @@ MAX_ROUTES = 10  # getvehicles takes at most 10 rt per call (guide p.8).
 KEY_FILE_VARIABLE = "CTA_BUS_TRACKER_KEY_FILE"
 TOO_MANY_REQUESTS = 429  # Retried like a 5xx; any other 4xx means our request was wrong.
 
-# The messages from the v3 guide's error table (pp.48-49) that the client acts on.
-NO_DATA = "No data found for parameter(s)"
+# The messages from the v3 guide's error table (pp.48-49) that the client acts on, as CTA sends them.
+NO_DATA = "No data found for parameter"  # The guide prints "parameter(s)"; a recorded response has this.
 SERVER_ERROR = "Internal server error - Unable to complete request at this time"
 DAILY_LIMIT = "Transaction limit for current day has been exceeded."
 KEY_MESSAGES = frozenset({"Invalid API access key supplied", "No API access key supplied", "No API access permitted"})

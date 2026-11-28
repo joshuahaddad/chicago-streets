@@ -2,6 +2,7 @@
 
 import traceback
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -23,7 +24,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
 )
 from chicago_streets.ingest.bus_tracker.parse import ErrorEntry, Vehicle, VehicleParse
 
-NO_DATA = "No data found for parameter(s)"
+NO_DATA = "No data found for parameter"  # As CTA sends it; the guide prints "parameter(s)".
 SERVER_ERROR = "Internal server error - Unable to complete request at this time"
 
 
@@ -388,3 +389,31 @@ def test_our_clock_is_timezone_naive_utc():
 
     assert now.tzinfo is None
     assert before <= now <= datetime.now(UTC).replace(tzinfo=None)
+
+
+# --- Recorded responses (tests/fixtures/bus_tracker/README.md) ---
+
+FIXTURES = Path(__file__).parent / "fixtures" / "bus_tracker"
+
+
+def recorded(name):
+    return httpx.Response(200, content=(FIXTURES / f"{name}.json").read_bytes())
+
+
+def test_a_recorded_route_with_no_service_and_one_that_doesnt_exist_both_come_back_empty():
+    clock = Clock()
+    script = Script(clock, recorded("vehicles_22_1_888"))
+
+    result = api(script, clock).get_vehicles(("22", "1", "888"))
+
+    assert len(result.vehicles) == 20
+    assert set(result.empty_routes) == {"1", "888"}
+    assert result.failed_routes == ()
+    assert len(script.requests) == 1
+
+
+def test_a_recorded_bad_key_raises_key_rejected():
+    clock = Clock()
+
+    with pytest.raises(KeyRejected):
+        api(Script(clock, recorded("vehicles_bad_key")), clock).get_vehicles(("22",))
