@@ -7,10 +7,12 @@ the caller picks whichever needs fewer calls. What
 each answer means is decided in `retry.py`; this module only runs the attempts.
 
 `CTABusAPI._collect` runs the attempts with tenacity, the same for every call. Each attempt asks only
-for the IDs still pending, and an ID keeps the result of the latest attempt that asked for it. A
-timeout, a transport error, an HTTP 5xx or 429, or a malformed body leaves every ID asked for pending.
-Attempts stop at the end of the wait schedule, or when the next wait would pass the deadline; each
-attempt's timeout is cut to the time left. The call returns what it has, listing the IDs still
+for the IDs still pending, and an ID keeps the result of the latest attempt that asked for it. An
+attempt returns whether any ID is still pending, and tenacity retries on that result, or on a
+`Transient` failure (a timeout, a transport error, an HTTP 5xx or 429) or a malformed body, which leave
+every ID asked for pending. The waits double up to `RetrySettings.max_wait`. Attempts stop after
+`RetrySettings.attempts`, or when the next wait would pass the deadline; each attempt's timeout is cut
+to the time left. The call returns what it has, listing the IDs still
 failing with the records of theirs that did parse, unless no ID got any answer (`retry.answered`),
 when it raises `BusTrackerUnavailable`.
 
@@ -24,7 +26,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from tenacity import RetryCallState, RetryError, Retrying, TryAgain, retry_never
+from tenacity import (
+    RetryCallState,
+    RetryError,
+    Retrying,
+    retry_if_exception_type,
+    retry_if_result,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
@@ -47,6 +57,14 @@ BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
 MAX_IDS = 10  # At most 10 rt or vid (getvehicles), stpid or vid (getpredictions), pid (getpatterns): pp.8, 20, 25.
 KEY_FILE_VARIABLE = "CTA_BUS_TRACKER_KEY_FILE"
 TOO_MANY_REQUESTS = 429  # Retried like a 5xx; any other 4xx means our request was wrong.
+
+
+class Transient(BusTrackerError):
+    """An attempt that failed in a way a retry can change: a timeout, a transport error, an HTTP 5xx or 429.
+
+    It never leaves the client: tenacity retries on it, and when attempts run out `_collect` returns
+    what it has or raises `BusTrackerUnavailable`.
+    """
 
 
 def utc_now() -> datetime:
@@ -184,7 +202,7 @@ class CTABusAPI:
         if not 0 < len(ids) <= MAX_IDS:
             raise ValueError(f"{param}: {len(ids)} given, 1 to {MAX_IDS} allowed")
         start = self._monotonic()
-        waits = self._settings.waits
+        settings = self._settings
         raw: list[bytes] = []
         sent = 0  # Every request, a timeout included: raw only has the ones that got a body.
         results: dict[str, IdResult[R]] = {}
@@ -192,38 +210,35 @@ class CTABusAPI:
         def elapsed() -> float:
             return self._monotonic() - start
 
+        attempts_spent = stop_after_attempt(settings.attempts)
+
         def stop(state: RetryCallState) -> bool:
-            # Stop after the last attempt, or when the next wait would already pass the deadline.
-            n = state.attempt_number
-            return n >= len(waits) or elapsed() + waits[n] >= self._settings.deadline
+            # tenacity's stop_before_delay is the deadline rule, but it reads tenacity's own clock; this reads ours.
+            return attempts_spent(state) or elapsed() + state.upcoming_sleep >= settings.deadline
 
-        def wait(state: RetryCallState) -> float:
-            # tenacity asks for the wait before it asks whether to stop, so the last attempt has none.
-            n = state.attempt_number
-            return waits[n] if n < len(waits) else 0.0
-
-        def attempt() -> None:
+        def attempt() -> bool:
+            """One request for the IDs still pending. Returns whether any is pending after it."""
             nonlocal sent
             asked = pending_ids(ids, results)
-            timeout = min(self._settings.timeout, self._settings.deadline - elapsed())
+            timeout = min(settings.timeout, settings.deadline - elapsed())
             sent += 1
             response = self._fetch(call, {param: ",".join(asked), **extra}, timeout=timeout)
             raw.append(response.content)  # Kept whatever the status, so a 5xx page can be stored too.
             raise_for_status(response.status_code)
-            try:
-                parsed = parse(response.content)
-            except MalformedResponse:
-                raise TryAgain from None
-            outcome = classify(parsed, requested=asked)
+            outcome = classify(parse(response.content), requested=asked)
             results.update(outcome)
-            if any(r.status == "pending" for r in outcome.values()):
-                raise TryAgain
+            return any(r.status == "pending" for r in outcome.values())
 
-        retrying = Retrying(stop=stop, wait=wait, retry=retry_never, sleep=self._sleep)
+        retrying = Retrying(
+            retry=retry_if_exception_type((Transient, MalformedResponse)) | retry_if_result(bool),
+            wait=wait_exponential(multiplier=1, max=settings.max_wait),
+            stop=stop,
+            sleep=self._sleep,
+        )
         try:
             retrying(attempt)
         except RetryError:
-            attempts = retrying.statistics.get("attempt_number", len(waits))
+            attempts = retrying.statistics.get("attempt_number", settings.attempts)
             if not any(answered(r) for r in results.values()):
                 # from None: the context would hold httpx's exception, whose message has the URL and the key.
                 raise BusTrackerUnavailable(param=param, ids=ids, attempts=attempts, raw=tuple(raw)) from None
@@ -237,18 +252,18 @@ class CTABusAPI:
         )
 
     def _fetch(self, call: str, params: dict[str, str], *, timeout: float) -> httpx.Response:
-        """One GET. Raises TryAgain for a timeout or transport error."""
+        """One GET. Raises Transient for a timeout or transport error."""
         query = {"key": self._key, **params, "format": "json", "tmres": "s"}
         try:
             return self._http.get(f"{BASE_URL}/{call}", params=query, timeout=timeout)
         except httpx.HTTPError:
             # Never pass httpx's exception on: its message holds the URL, and the URL holds the key.
-            raise TryAgain from None
+            raise Transient("request: no response (timeout or transport error)") from None
 
 
 def raise_for_status(status: int) -> None:
-    """Raise TryAgain for an HTTP 5xx or 429, and RequestRejected for any other 4xx."""
+    """Raise Transient for an HTTP 5xx or 429, and RequestRejected for any other 4xx."""
     if status >= 500 or status == TOO_MANY_REQUESTS:
-        raise TryAgain
+        raise Transient(f"HTTP {status}")
     if status >= 400:
         raise RequestRejected(f"HTTP {status}")

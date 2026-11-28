@@ -247,7 +247,7 @@ def test_each_attempts_timeout_is_cut_to_the_time_left():
     client = CTABusAPI(
         http=http,
         key=KEY,
-        settings=RetrySettings(timeout=5.0, waits=(0.0, 1.0), deadline=12.0),
+        settings=RetrySettings(timeout=5.0, attempts=2, deadline=12.0),
         now=lambda: datetime(2026, 11, 20, 14, 16, 0),
         monotonic=clock.monotonic,
         sleep=clock.sleep,
