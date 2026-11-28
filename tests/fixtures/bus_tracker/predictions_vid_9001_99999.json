@@ -1,0 +1,84 @@
+{
+	"bustime-response": {
+		"prd": [
+			{
+				"tmstmp": "1795891271000",
+				"typ": "A",
+				"stpnm": "Example & First",
+				"stpid": "9101",
+				"vid": "9001",
+				"dstp": 300,
+				"rt": "22",
+				"rtdd": "22",
+				"rtdir": "Southbound",
+				"des": "Example Terminal",
+				"prdtm": "1795891310000",
+				"tablockid": "22 -901",
+				"tatripid": "100001",
+				"origtatripno": "200001",
+				"dly": false,
+				"dyn": 0,
+				"prdctdn": "DUE",
+				"zone": "",
+				"psgld": "",
+				"stst": 40001,
+				"stsd": "2026-11-28",
+				"flagstop": 0
+			},
+			{
+				"tmstmp": "1795891271000",
+				"typ": "A",
+				"stpnm": "Example & Second",
+				"stpid": "9102",
+				"vid": "9001",
+				"dstp": 2900,
+				"rt": "22",
+				"rtdd": "22",
+				"rtdir": "Southbound",
+				"des": "Example Terminal",
+				"prdtm": "1795891511000",
+				"tablockid": "22 -901",
+				"tatripid": "100001",
+				"origtatripno": "200001",
+				"dly": false,
+				"dyn": 0,
+				"prdctdn": "4",
+				"zone": "",
+				"psgld": "",
+				"stst": 40001,
+				"stsd": "2026-11-28",
+				"flagstop": 0
+			},
+			{
+				"tmstmp": "1795891271000",
+				"typ": "A",
+				"stpnm": "Example & Third",
+				"stpid": "9103",
+				"vid": "9001",
+				"dstp": 6100,
+				"rt": "22",
+				"rtdd": "22",
+				"rtdir": "Southbound",
+				"des": "Example Terminal",
+				"prdtm": "1795891781000",
+				"tablockid": "22 -901",
+				"tatripid": "100001",
+				"origtatripno": "200001",
+				"dly": false,
+				"dyn": 0,
+				"prdctdn": "8",
+				"zone": "",
+				"psgld": "",
+				"stst": 40001,
+				"stsd": "2026-11-28",
+				"flagstop": 0
+			}
+		],
+		"error": [
+			{
+				"vid": "99999",
+				"msg": "No data found for parameter"
+			}
+		]
+	}
+}

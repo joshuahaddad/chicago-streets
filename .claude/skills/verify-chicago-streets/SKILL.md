@@ -1,15 +1,20 @@
 ---
 name: verify-chicago-streets
-description: Prove chicago-streets' CTA Bus Tracker client works against the live CTA Bus Tracker v3 API, the way its caller (the poller) uses it. The surface today is a Python library, `CTABusAPI.get_vehicles`; there is no server yet. Use to confirm a change to the client or parser behaves on real CTA responses (not only on the made-up fixtures), to check the API key and network before a live run, or when a live call fails and you need evidence of what CTA sent.
+description: Prove chicago-streets' CTA Bus Tracker client works against the live CTA Bus Tracker v3 API, the way its caller (the poller) uses it. The surface today is a Python library, `CTABusAPI.get_vehicles`, `get_predictions_by_stop` and `get_predictions_by_vehicle`; there is no server yet. Use to confirm a change to the client or parser behaves on real CTA responses (not only on the made-up fixtures), to check the API key and network before a live run, or when a live call fails and you need evidence of what CTA sent.
 ---
 
 # Verify chicago-streets
 
 chicago-streets (this repo) is a CTA (Chicago Transit Authority) bus-arrival service in the making. The
-only user-facing surface at this commit is a library: `CTABusAPI.get_vehicles(routes)` in
-`src/chicago_streets/ingest/bus_tracker/client.py`. It calls the live Bus Tracker v3 API and returns a
-`VehiclesResult(raw, vehicles, dropped, empty_routes, failed_routes)`, or raises `DailyLimitExceeded`,
-`KeyRejected`, `RequestRejected` or `BusTrackerUnavailable`. Its rules are in
+only user-facing surface at this commit is a library, `CTABusAPI` in
+`src/chicago_streets/ingest/bus_tracker/client.py`, with three calls to the live Bus Tracker v3 API:
+
+- `get_vehicles(routes)` returns `VehiclesResult(raw, vehicles, dropped, empty_routes, failed_routes)`.
+- `get_predictions_by_stop(stops)` and `get_predictions_by_vehicle(vids)` return
+  `PredictionsResult(raw, predictions, dropped, empty, failed)`.
+
+Each takes up to 10 IDs and shares one retry loop. Each raises `DailyLimitExceeded`, `KeyRejected`,
+`RequestRejected` or `BusTrackerUnavailable`. Its rules are in
 `docs/design/0002-bus-tracker-client.md` and the module docstrings.
 
 You drive it with one helper, `scripts/verify.py`, which builds the real client (`read_key` plus
@@ -44,9 +49,9 @@ Drive to match:
 - **Use the real client.** Do not hand-roll httpx calls to CTA. A proof that skips `CTABusAPI` proves
   nothing about the code.
 - **Budget: at most 10 requests on the real key per verification run.** The key allows 100,000 calls a
-  day, shared with anything else that uses it. Each `get_vehicles` call is normally 1 request, but the
+  day, shared with anything else that uses it. Each client call is normally 1 request, but the
   client retries up to 4 attempts, so one call can cost 4. Every summary reports `http_requests`: add them
-  up and stop at 10. `bad-key` and `pick-routes` cost nothing on the real key.
+  up and stop at 10. `bad-key`, `pick-routes` and `pick-stops` cost nothing on the real key.
 
 ## Launch
 
@@ -59,7 +64,7 @@ export CTA_BUS_TRACKER_KEY_FILE=<path to the key file>  # ask the owner for the 
 ```
 
 If `CTA_BUS_TRACKER_KEY_FILE` is not set, the doctor's `key_file_variable_set` check fails and nothing
-that needs the real key will run. `bad-key` and `pick-routes` work without it.
+that needs the real key will run. `bad-key`, `pick-routes` and `pick-stops` work without it.
 
 Ready means `uv sync --locked --check` prints `Would make no changes`. Run everything below from the repo
 root, with `uv run --no-sync`, so a drive never changes the environment it is proving. Each drive is a
@@ -96,6 +101,8 @@ map and an overall `ok`, prints `evidence: <dir>`, and exits 0 only when every c
 | `verify.py doctor [--offline]` | The checks above | 0 or 1 (up to 4) |
 | `verify.py pick-routes [--date YYYY-MM-DD]` | From CTA's GTFS feed, the service day's five busiest bus routes, the routes with no service that day, and with no service that day or the day before | 0 |
 | `verify.py vehicles --expect-vehicles R,.. --expect-empty R,..` | One `get_vehicles` call for all the routes named, checked against what each should return | 1 (up to 4) |
+| `verify.py pick-stops --route R [--date YYYY-MM-DD]` | From the same feed, five stops from the middle of one of route R's trips that day, and `never_a_stop` (`999999`, checked against `stops.txt`) | 0 |
+| `verify.py predictions --by stpid\|vid --expect-predictions ID,.. --expect-empty ID,..` | One `get_predictions_by_stop` or `get_predictions_by_vehicle` call for all the IDs named, checked against what each should return | 1 (up to 4) |
 | `verify.py bad-key [--route R]` | One `get_vehicles` call with an obviously made-up key, read through `read_key` | 0 |
 
 Prefix each with `uv run --no-sync .claude/skills/verify-chicago-streets/scripts/`. Pick routes with
@@ -116,10 +123,11 @@ directory (`${TMPDIR:-/tmp}/verify-chicago-streets/`). Each run of the helper ma
   The commit is marked `(uncommitted changes)` when `git status` shows any change, untracked files
   included. That is expected while you are proving uncommitted work; it means the proof is of the
   commit plus those changes, so say so in your report.
-- `summary.json`: what the call returned (route counts, empty and failed routes, dropped count,
-  timestamp checks, one sample vehicle, the outcome or exception class and message) and the checks.
+- `summary.json`: what the call returned (counts per route, stop or vehicle, the empty and failed IDs,
+  dropped count, timestamp checks, one sample record, the outcome or exception class and message) and
+  the checks. A `predictions` summary also holds each query as sent, without the key.
 - `raw-<n>-http<status>.json`: each body CTA sent, in order, one per attempt that got an answer. These
-  are the client's `VehiclesResult.raw`, captured by an httpx response hook so they exist on exceptions too.
+  are the result's `raw`, captured by an httpx response hook so they exist on exceptions too.
 
 The helper checks each body and the summary for the key before writing. A body that holds it is
 replaced by `raw-<n>.WITHHELD` and the run fails `no_key_in_evidence`; a summary that holds it is not
@@ -127,8 +135,8 @@ written at all. Report the evidence directory path in your result.
 
 Proof standards:
 
-- Drive `get_vehicles` through the helper, which is the call the poller will make. Not `classify` or
-  `VehicleParse` on a saved body, which the unit tests already do.
+- Drive the client's calls through the helper, which are the calls the poller will make. Not `classify` or
+  `parse_vehicles` on a saved body, which the unit tests already do.
 - Keep the action and the result: `command.json` is the action, the raw bodies are what CTA sent, and
   `summary.json` is what the client made of them. A check passing without the raw body beside it is not proof.
 - Cross-check the summary against the raw body for at least the sample vehicle (its `vid`, its
