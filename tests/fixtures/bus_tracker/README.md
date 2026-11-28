@@ -15,3 +15,7 @@ files are the bodies as recorded, since they hold only CTA's message and the rou
 | `vehicles_bad_key.json` | `22` | Recorded. A made-up key: `Invalid API access key supplied`, inside a 200 |
 
 The no-data message is `No data found for parameter`, not the guide's `No data found for parameter(s)`.
+
+The recorded files are normalised for the repo's JSON hooks: LF line endings, no trailing whitespace, one
+final newline. CTA sent the bad-key body with CRLF line endings, a blank first line and blank lines
+and a tab after it; `json.loads` ignores all of that, so the normalised file parses the same.
