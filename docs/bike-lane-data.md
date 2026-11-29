@@ -150,12 +150,22 @@ The risks are measurable, not fatal. Recorded dates can mark a rebuild, not the 
 
 **Fallback if no-go.** Use year-level timing from the vintage diff alone, with the portal's archived snapshots. Or restrict to the 2023–2025 protected-lane cohort (127 segments by recorded date), whose dates the vintages and press confirm most tightly. Or, at the narrowest, run before/after studies with matched comparison streets on a few large projects with known completion seasons, such as Jackson Blvd (2023), Kedzie Ave (2023) and Milwaukee Ave from California to Logan (2024).
 
-## Open questions for the owner
+## Owner's answers
 
-1. **The treatment date.** Should treatment start at a segment's first lane of any type, or at its current type? An upgrade (painted to protected) is a second treatment on the same segment.
-2. **The date rule.** Take the earliest recorded date across the CDOT layers, the vintage bracket, or both? Should segments where the two disagree be dropped?
-3. **Lane classes.** Should greenways be a class? Should buffered and shared lanes be pooled with painted, given how few were installed after 2019?
-4. **The outcome.** Cyclist crashes only, or all crashes? All injuries, or killed and seriously injured only?
-5. **The unit and the match.** Should the unit be a CDOT segment or a block? Should crashes match by a 15 m buffer or by street name and address, and how should intersection crashes be assigned?
-6. **Exposure.** Should the outcome be a count with exposure controls, or a rate with a Divvy-based denominator? A rate needs a routing model, which is a design decision of its own.
-7. **The ArcGIS layers.** Are CDOT's unofficial ArcGIS layers acceptable as a source? If not, the alternative is to ask CDOT for the bikeway layer with its install fields, by email or a Freedom of Information Act request.
+1. **Treatment.** An upgrade (painted to protected, say) is a second treatment on the same segment. A segment's treatment date is the earliest date recorded for it across the CDOT layers. The CDOT ArcGIS layers are an acceptable source; the study keeps its own copies.
+2. **Lane classes.** Shared (markings and signs only, no separation), suggested protection (painted and buffered), protected, and greenway, whose class is still open. A shared lane is a light treatment, not an untreated street: the comparison group is streets with no bikeway of any type.
+3. **Outcomes.** All injuries. Two analyses: crashes involving a cyclist ("are cyclists safer?"), and crashes between motor vehicles ("does a lane change crashes between cars?").
+4. **Comparison segments.** The CDOT layers hold only streets that have a bikeway, so comparison segments are cut from the city's street centerlines. Each treated segment is matched to comparison segments on its properties before treatment, so that the comparison is a street that was a candidate for a lane but didn't get one.
+5. **The assumption.** The estimate rests on parallel trends: without the lane, the treated segment would have changed as its comparison did. A steady difference in crash levels cancels out. Parallel trends in counts and in proportions are different assumptions and give different estimates; which holds depends on whether crashes scale with exposure. A rate makes exposure explicit and a proportional model of counts assumes it, so the choice turns on whether exposure can be measured.
+6. **Regression to the mean.** CDOT can pick a street after a chance spike in crashes, which then falls back with no lane and inflates the estimate. Matching uses several years before treatment, not the last year or a fitted slope (a spike in the last year steepens the slope), and leaves out a window just before installation. A window just after installation is left out too, for construction and adjustment.
+7. **Usable cohorts.** Crashes are citywide from September 2017. With one year left out before installation and one clean year before that, the earliest usable installation is September 2019. With one year left out after installation and one clean year after, the latest is November 2024. The go recommendation holds only if the installed miles per class in that window still support a separate estimate.
+
+## Open questions
+
+1. **Exclusion windows.** Set from an event study by quarter: the quarters before installation where the gap between treated and comparison segments departs from zero, and the quarters after until it settles. The rule is fixed before the estimate is seen, placebo installation dates on comparison segments test it, and the estimate is reported under other windows too. CDOT's construction seasons and its stated selection rules are evidence on the window lengths.
+2. **Miles per class in the usable window.** A recount of installed miles by class for installations from September 2019 to November 2024.
+3. **Upgrades as second treatments.** Standard staggered difference-in-differences estimators assume a segment stays treated once treated; how a second treatment is estimated is open.
+4. **Crashes between a bicycle and a motor vehicle.** Which of the two analyses such a crash belongs to.
+5. **Greenways.** Their class.
+6. **The comparison unit.** How centerlines are cut into segments, how long a segment is, which properties matching uses, and how crashes are matched (a 15 m buffer, or street name and address) and assigned at intersections.
+7. **Exposure.** Whether the outcome is a count with exposure controls or a rate, and what measures exposure (Divvy trips need a routing model).
