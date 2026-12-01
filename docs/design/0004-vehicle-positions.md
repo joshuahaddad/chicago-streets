@@ -1,0 +1,88 @@
+# 0004: Vehicle positions into Postgres
+
+## Context
+
+[#4](https://github.com/joshuahaddad/chicago-streets/issues/4) polls Bus Tracker's `getvehicles` on a schedule and stores the positions in Postgres, in Docker Compose. A repeated observation must never add a row.
+
+What it builds on:
+
+- The client from note 0002. `CTABusAPI.get_vehicles` takes up to 10 routes and makes 1 to 4 requests. [#24](https://github.com/joshuahaddad/chicago-streets/issues/24) changes it so that each request carries its own record: its arguments, response body, `polled_at` and HTTP status. Every client error carries the records of the requests it sent.
+- The GTFS schedule from note 0003. It owns the trip match and tells the poller when an empty route next runs.
+- A bus reports about every 30 s. In recorded polls, every vehicle's latest `tmstmp` was 3 to 32 s old.
+- `tmstmp` is local time with no offset. `to_utc` (in `fields.py`) turns it into naive UTC, using the request's `polled_at` to choose between the two readings of the repeated autumn hour.
+- The key allows 100,000 requests a day. All bus routes, in groups of 10, are 13 requests a poll: about 37,000 a day at one poll per 30 s, before retries. Predictions share the key and aren't polled by #4.
+
+## Decisions
+
+**A position's key is `(vid, tmstmp)`, and `tmstmp` is a `timestamp` in naive UTC.** A bus has one position at a time. A poll between two reports gets the same record again, with the same `tmstmp`. Anything shown to a user is converted by the app. A surrogate ID would only be a hash of the same two fields.
+
+**Every table a request writes has a key taken from the request, and every insert is `ON CONFLICT DO NOTHING`.** That makes any replay harmless: a second poll before a bus reports again, a retried write, a redelivered stream entry, or a rebuild from raw bodies.
+
+- **A poll** is the scheduler dispatching one group of routes, one `get_vehicles` call. `poll_id` is a hash of the group's arguments and the time of dispatch. It exists before the first request is sent.
+- **A request** is one HTTP attempt within a poll. `call_id` is its attempt number, 1 to 4. A restart mid-poll can't collide: the next dispatch has a new `poll_id`.
+- **The request log** has one row per request, keyed `(poll_id, call_id)`. It holds no positions. A request that raised still gets a row. Positions and raw bodies reference it.
+- No key is minted by Postgres. A sequence or an insert time is new on every insert, so a redelivered request would add a second log row and a second raw body that claim a request CTA saw once. `inserted_at` is kept as an ordinary column.
+
+**A request is written as one transaction: its log row, its raw body and its positions.** A request is the smallest complete unit, and features are per bus, so no snapshot across routes is needed. A failed write rolls back all three.
+
+**A Redis Stream sits between fetching and writing, in two processes.**
+
+- The poller fetches and `XADD`s each request's record. It never writes to Postgres.
+- The writer reads with a consumer group (`XREADGROUP`), commits each request, then `XACK`s it. An entry read but not acked stays pending, so a writer that dies mid-write reads it again on restart, and the keys make that harmless.
+- Redis runs with `appendonly yes` and `appendfsync always`. At under one `XADD` a second, an fsync per write costs nothing measurable, and a Redis crash loses no `XADD` that Redis has confirmed.
+- If Redis is down, the poller keeps records in a bounded in-memory buffer (`queue.Queue`) and retries the `XADD`. A poller restart during a Redis outage loses that buffer. This loss is accepted: it needs two failures at once.
+- Two processes, so each fails and restarts on its own: a writer stuck on a slow Postgres can't delay a poll. They run as two Compose services built from one image, each with its own `command`, by Docker's one-process-per-container convention.
+
+**A stream record is the request's record from #24, plus `poll_id` and `call_id`.** A replay needs the body and that request's `polled_at`. A replay with the wrong `polled_at` reads a repeated-hour `tmstmp` an hour off, and `DO NOTHING` would then drop the bus's real report at that time without an error. A record never holds the API key, since the arguments are stored without it.
+
+**Each process recovers its own unfinished work on start.** Redis replays its append-only file itself.
+
+- The writer reads its own pending entries first (from ID `0`, or `XAUTOCLAIM` for entries left by a dead consumer), then new ones.
+- The poller reads `last_request` per group from a Redis hash, then polls as usual. If Redis is down at start, it waits a fixed `min_gap` before the first poll and uses the buffer.
+
+**The poller decides when to request again from what it holds, not from a fixed timer.**
+
+- Groups are fixed, up to 10 routes each, busy routes together.
+- A group's next request is at `max(last_request + min_gap, max(tmstmp) + 30 s)`. A rule on `tmstmp` alone could fall behind the clock on a stopped route and loop.
+- `last_request` lives in Redis, so a poller that crashes and restarts still keeps `min_gap`. `max(tmstmp)` is relearned from the first response.
+- An empty group waits for its next first departure in the GTFS schedule in force (note 0003), or an hour if no schedule is loaded.
+- Requests run concurrently in a thread pool over the sync client, so one stuck request doesn't stall the rest. They share little: the Redis counter and hash are atomic on the server, each group writes only its own field, and the buffer is a `queue.Queue`.
+
+**The daily count lives in Redis.** Each call `INCRBY`s its request count after it returns. The day is assumed to end at Chicago midnight, and that is confirmed if `DailyLimitExceeded` is ever hit. The count fails open: if Redis is down, polling goes on, and the request log can rebuild the count.
+
+**One poller.** It only feeds the database. More than one would need a use case.
+
+**Raw bodies are stored in Postgres as `bytea` with `COMPRESSION lz4`, keyed `(poll_id, call_id)`.** They exist to rebuild positions if a parsing bug is found. They are the project's lake: data as the source sent it, which needs a parser to read, moved to cheap storage past some age.
+
+**No indexes beyond the keys to start.** Indexes are added when the feature queries are known. Every index makes every insert pay for some reads.
+
+**Plain Postgres 18.** TimescaleDB is a middle ground between an OLTP and an OLAP database. If that distinction matters, the two are separated entirely: a columnar store downstream for analytics, shaped like the warehouse an ML team would have. TimescaleDB also adds licensing considerations (compression, retention and continuous aggregates are under the Timescale License) and fixes the project at Postgres 18 or lower.
+
+**Standard tools:** psycopg 3 (sync) for Postgres, redis-py for Redis, Alembic for migrations (plain SQL through `op.execute`, no ORM models), and testcontainers for a real Postgres and Redis in tests, locally and in CI.
+
+## Alternatives
+
+- **Deduplication in the app alone.** It is lost on restart and can't see a redelivered write. The app does keep what it needs to schedule, but uniqueness is the database's job.
+- **An in-memory buffer as the only fallback.** A restart while Postgres is down loses everything buffered. Rejected: that gap isn't acceptable.
+- **A write-ahead spool on disk.** It catches a kill mid-write that an error-only spool misses, but replay, ordering, fsync and a test per crash point would be a hand-rolled write-ahead log. A Redis Stream is the standard tool for that slot, and Redis is already in the stack.
+- **One process with concurrency inside, or two processes in one container.** One process lets a slow write share a failure with polling. One container needs a supervisor to start and restart both.
+- **IDs minted by Postgres** (`bigserial`, insert time). They aren't known while Postgres is down, and they make a redelivery look like a new request.
+- **Seeding the scheduler from Postgres.** `max(tmstmp)` doesn't stop an immediate re-poll after a crash; only `last_request` does. It would also make a poller restart depend on Postgres.
+- **An async port of the client.** It would need the client, retries and tests ported and verified live again. Async is easier to get wrong without experience: one blocking call freezes every task. It stays a candidate for S3, where FastAPI's async handlers are the subject.
+- **`appendfsync everysec`.** It loses up to a second on a Redis crash, to save a cost #4 doesn't incur. At this rate fsync-per-write stays cheap well past every CTA route; it matters at around a thousand writes a second per node.
+- **TimescaleDB.** See its decision above.
+
+## Tradeoffs
+
+The stream adds a service and a second process to buy a write path where neither a Postgres outage nor a kill mid-write loses data. In exchange, Redis is now on the write path, and losing it and restarting the poller together loses the buffer. Keys taken from the request make every replay harmless, at the cost of hashing at dispatch. Full raw bodies give a parser bug a way back, at a storage cost not yet measured. Starting with no indexes keeps inserts cheap until the feature queries say what they read.
+
+## Open questions
+
+1. **The #24 record's fields**, and what a timed-out request records. #24 decides them, and this note's stream record follows.
+2. **The `poll_id` hash**: the function, and how the arguments and dispatch time are serialized.
+3. **`min_gap`**, and the buffer's `maxsize` with what happens when it fills: drop the oldest, drop the newest, or stop polling.
+4. **Stream retention**: `MAXLEN` or a trim after acks, and what a full Redis does.
+5. **Raw bodies offline**: the age at which they move, the format, and where they go.
+6. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
+7. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
+8. **Predictions**: their share of the daily budget, decided with S2's features.
