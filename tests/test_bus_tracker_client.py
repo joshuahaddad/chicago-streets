@@ -8,6 +8,7 @@ import httpx
 import pytest
 from conftest import FIXTURES, NO_DATA, SERVER_ERROR
 
+from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
@@ -319,9 +320,11 @@ def test_the_key_is_read_from_the_file_the_environment_names(tmp_path):
     assert read_key({"CTA_BUS_TRACKER_KEY_FILE": str(key_file)}) == KEY
 
 
-def test_a_missing_key_setting_names_the_variable_not_a_value():
-    with pytest.raises(BusTrackerError, match="CTA_BUS_TRACKER_KEY_FILE"):
+def test_a_missing_key_setting_is_a_configuration_error_naming_the_variable():
+    with pytest.raises(ConfigurationError, match="CTA_BUS_TRACKER_KEY_FILE") as raised:
         read_key({})
+
+    assert not isinstance(raised.value, BusTrackerError)  # Raised before any request: nothing Bus Tracker said.
 
 
 def test_our_clock_is_timezone_naive_utc():

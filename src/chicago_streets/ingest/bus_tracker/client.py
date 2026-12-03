@@ -36,6 +36,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
@@ -76,10 +77,10 @@ def read_key(environ: Mapping[str, str]) -> str:
     """The API key, from the file that `CTA_BUS_TRACKER_KEY_FILE` names.
 
     Raises:
-        BusTrackerError: the variable isn't set. The message names the variable, never a value.
+        ConfigurationError: the variable isn't set. The message names the variable, never a value.
     """
     if KEY_FILE_VARIABLE not in environ:
-        raise BusTrackerError(f"{KEY_FILE_VARIABLE}: not set")
+        raise ConfigurationError(f"{KEY_FILE_VARIABLE}: not set")
     return Path(environ[KEY_FILE_VARIABLE]).read_text().strip()
 
 
