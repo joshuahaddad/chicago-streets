@@ -13,6 +13,7 @@ from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key, utc_n
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
+    CallError,
     DailyLimitExceeded,
     KeyRejected,
     RequestRejected,
@@ -245,6 +246,7 @@ def test_no_route_succeeding_raises_unavailable_with_a_record_for_every_request(
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
     assert (raised.value.param, raised.value.ids) == ("rt", ("22",))
+    assert isinstance(raised.value, CallError)
     assert [(r.raw, r.http_status) for r in raised.value.records] == [
         (b"<html>503</html>", 503),
         (None, None),
@@ -309,14 +311,29 @@ def test_a_malformed_body_is_retried():
         (httpx.Response(404), RequestRejected),
     ],
 )
-def test_a_final_answer_raises_without_retrying(response, raised):
+def test_a_final_answer_stops_at_once_carrying_its_record(response, raised):
     clock = Clock()
     script = Script(clock, response)
 
-    with pytest.raises(raised):
+    with pytest.raises(raised) as stopped:
         api(script, clock).get_vehicles(("22",))
 
+    assert isinstance(stopped.value, CallError)
     assert len(script.requests) == 1
+    (record,) = stopped.value.records
+    assert (record.http_status, record.error) == (response.status_code, raised.__name__)
+
+
+def test_a_final_answer_after_retries_carries_every_record_so_far():
+    clock = Clock()
+    limit = answer(errors=[("Transaction limit for current day has been exceeded.", None)])
+    script = Script(clock, httpx.ReadTimeout("timed out"), httpx.Response(503), limit, answer(("1", "22")))
+
+    with pytest.raises(DailyLimitExceeded) as stopped:
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert [r.error for r in stopped.value.records] == ["Transient", "Transient", "DailyLimitExceeded"]
+    assert len(script.requests) == 3  # The fourth answer is never asked for.
 
 
 def test_too_many_or_no_routes_is_refused_before_any_request():

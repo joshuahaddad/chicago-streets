@@ -53,7 +53,15 @@ from chicago_streets.ingest.bus_tracker.predictions import (
 )
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
-from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetrySettings, answered, classify, pending_ids
+from chicago_streets.ingest.bus_tracker.retry import (
+    Collected,
+    IdResult,
+    RetrySettings,
+    Stop,
+    answered,
+    classify,
+    pending_ids,
+)
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
 
 BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
@@ -222,40 +230,32 @@ class CTABusAPI:
             timeout = min(settings.timeout, settings.deadline - elapsed())
             request = RequestArgs(call=call, params={param: ",".join(asked), **extra, **COMMON_PARAMS})
             started = self._now()
-            try:
-                response = self._fetch(call, request.params, timeout=timeout)
-            except Transient as err:
-                request_records.append(
-                    RequestRecord(
-                        request=request,
-                        raw=None,
-                        http_status=None,
-                        error=type(err).__name__,
-                        request_start_time=started,
-                        request_end_time=self._now(),
-                    )
-                )
-                raise
-            ended = self._now()
+            response: httpx.Response | None = None
+            ended: datetime | None = None
             error: str | None = None
             try:
-                raise_for_status(response.status_code)
-                outcome = classify(parse(response.content), requested=asked)
+                response = self._fetch(call, request.params, timeout=timeout)
+                ended = self._now()
+                stop = stop_for_status(response.status_code)
+                outcome = stop if stop is not None else classify(parse(response.content), requested=asked)
+                if isinstance(outcome, Stop):
+                    error = outcome.error.__name__
             except BusTrackerError as err:
                 error = type(err).__name__
                 raise
             finally:
-                # The body is kept whatever the status, so a 5xx page can be stored too.
                 request_records.append(
                     RequestRecord(
                         request=request,
-                        raw=response.content,
-                        http_status=response.status_code,
+                        raw=None if response is None else response.content,  # Kept whatever the status.
+                        http_status=None if response is None else response.status_code,
                         error=error,
                         request_start_time=started,
-                        request_end_time=ended,
+                        request_end_time=self._now() if ended is None else ended,
                     )
                 )
+            if isinstance(outcome, Stop):
+                raise outcome.error(f"bus tracker: {outcome.message}", records=tuple(request_records))
             results.update(outcome)
             return any(r.status == "pending" for r in outcome.values())
 
@@ -289,9 +289,14 @@ class CTABusAPI:
             raise Transient("request: no response (timeout or transport error)") from None
 
 
-def raise_for_status(status: int) -> None:
-    """Raise Transient for an HTTP 5xx or 429, and RequestRejected for any other 4xx."""
+def stop_for_status(status: int) -> Stop | None:
+    """A stop with RequestRejected for an HTTP 4xx other than 429, or None to read the body.
+
+    Raises:
+        Transient: an HTTP 5xx or 429, which a retry can change.
+    """
     if status >= 500 or status == TOO_MANY_REQUESTS:
         raise Transient(f"HTTP {status}")
     if status >= 400:
-        raise RequestRejected(f"HTTP {status}")
+        return Stop(error=RequestRejected, message=f"HTTP {status}")
+    return None
