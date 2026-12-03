@@ -12,9 +12,10 @@ attempt returns whether any ID is still pending, and tenacity retries on that re
 `Transient` failure (a timeout, a transport error, an HTTP 5xx or 429) or a malformed body, which leave
 every ID asked for pending. The waits double up to `RetrySettings.max_wait`. Attempts stop after
 `RetrySettings.attempts`, or when the next wait would pass the deadline; each attempt's timeout is cut
-to the time left. The call returns what it has, listing the IDs still
-failing with the records of theirs that did parse, unless no ID got any answer (`retry.answered`),
-when it raises `BusTrackerUnavailable`.
+to the time left. Every request sent gets a `RequestRecord` (`records.py`), a timeout included. The call
+returns what it has, with those records, listing the IDs still failing with the records of theirs that
+did parse, unless no ID got any answer (`retry.answered`), when it raises `BusTrackerUnavailable` with
+the records.
 
 The URL carries the key, and httpx puts the URL in its exception messages, so httpx's exceptions are
 never passed on: retryable ones become a retry, and what is raised is the client's own exception.
@@ -50,6 +51,7 @@ from chicago_streets.ingest.bus_tracker.predictions import (
     PredictionsResult,
     parse_predictions,
 )
+from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
 from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetrySettings, answered, classify, pending_ids
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
@@ -58,6 +60,7 @@ BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
 MAX_IDS = 10  # At most 10 rt or vid (getvehicles), stpid or vid (getpredictions), pid (getpatterns): pp.8, 20, 25.
 KEY_FILE_VARIABLE = "CTA_BUS_TRACKER_KEY_FILE"
 TOO_MANY_REQUESTS = 429  # Retried like a 5xx; any other 4xx means our request was wrong.
+COMMON_PARAMS = {"format": "json", "tmres": "s"}  # Sent on every call, after the call's own (p.6, p.8).
 
 
 class Transient(BusTrackerError):
@@ -118,8 +121,7 @@ class CTABusAPI:
 
         got = self._collect("getvehicles", param="rt", ids=routes, extra={}, parse=parse)
         return VehiclesResult(
-            raw=got.raw,
-            requests=got.requests,
+            records=got.request_records,
             vehicles=got.records,
             dropped=got.dropped,
             empty_routes=got.empty,
@@ -156,8 +158,7 @@ class CTABusAPI:
         """
         got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
         return PatternsResult(
-            raw=got.raw,
-            requests=got.requests,
+            records=got.request_records,
             patterns=got.records,
             dropped=got.dropped,
             empty=got.empty,
@@ -172,8 +173,7 @@ class CTABusAPI:
 
         got = self._collect("getpredictions", param=by, ids=ids, extra={"unixTime": "true"}, parse=parse)
         return PredictionsResult(
-            raw=got.raw,
-            requests=got.requests,
+            records=got.request_records,
             predictions=got.records,
             dropped=got.dropped,
             empty=got.empty,
@@ -204,8 +204,7 @@ class CTABusAPI:
             raise ValueError(f"{param}: {len(ids)} given, 1 to {MAX_IDS} allowed")
         start = self._monotonic()
         settings = self._settings
-        raw: list[bytes] = []
-        sent = 0  # Every request, a timeout included: raw only has the ones that got a body.
+        request_records: list[RequestRecord] = []
         results: dict[str, IdResult[R]] = {}
 
         def elapsed() -> float:
@@ -218,15 +217,45 @@ class CTABusAPI:
             return attempts_spent(state) or elapsed() + state.upcoming_sleep >= settings.deadline
 
         def attempt() -> bool:
-            """One request for the IDs still pending. Returns whether any is pending after it."""
-            nonlocal sent
+            """One request for the IDs still pending, recorded whatever happens. Returns whether any is pending."""
             asked = pending_ids(ids, results)
             timeout = min(settings.timeout, settings.deadline - elapsed())
-            sent += 1
-            response = self._fetch(call, {param: ",".join(asked), **extra}, timeout=timeout)
-            raw.append(response.content)  # Kept whatever the status, so a 5xx page can be stored too.
-            raise_for_status(response.status_code)
-            outcome = classify(parse(response.content), requested=asked)
+            request = RequestArgs(call=call, params={param: ",".join(asked), **extra, **COMMON_PARAMS})
+            started = self._now()
+            try:
+                response = self._fetch(call, request.params, timeout=timeout)
+            except Transient as err:
+                request_records.append(
+                    RequestRecord(
+                        request=request,
+                        raw=None,
+                        http_status=None,
+                        error=type(err).__name__,
+                        request_start_time=started,
+                        request_end_time=self._now(),
+                    )
+                )
+                raise
+            ended = self._now()
+            error: str | None = None
+            try:
+                raise_for_status(response.status_code)
+                outcome = classify(parse(response.content), requested=asked)
+            except BusTrackerError as err:
+                error = type(err).__name__
+                raise
+            finally:
+                # The body is kept whatever the status, so a 5xx page can be stored too.
+                request_records.append(
+                    RequestRecord(
+                        request=request,
+                        raw=response.content,
+                        http_status=response.status_code,
+                        error=error,
+                        request_start_time=started,
+                        request_end_time=ended,
+                    )
+                )
             results.update(outcome)
             return any(r.status == "pending" for r in outcome.values())
 
@@ -239,22 +268,20 @@ class CTABusAPI:
         try:
             retrying(attempt)
         except RetryError:
-            attempts = retrying.statistics.get("attempt_number", settings.attempts)
             if not any(answered(r) for r in results.values()):
                 # from None: the context would hold httpx's exception, whose message has the URL and the key.
-                raise BusTrackerUnavailable(param=param, ids=ids, attempts=attempts, raw=tuple(raw)) from None
+                raise BusTrackerUnavailable(param=param, ids=ids, records=tuple(request_records)) from None
         return Collected(
-            raw=tuple(raw),
-            requests=sent,
+            request_records=tuple(request_records),
             records=tuple(record for r in results.values() for record in r.records),
             dropped=sum(r.dropped for r in results.values()),
             empty=tuple(key for key, r in results.items() if r.status == "empty"),
             failed=pending_ids(ids, results),
         )
 
-    def _fetch(self, call: str, params: dict[str, str], *, timeout: float) -> httpx.Response:
-        """One GET. Raises Transient for a timeout or transport error."""
-        query = {"key": self._key, **params, "format": "json", "tmres": "s"}
+    def _fetch(self, call: str, params: Mapping[str, str], *, timeout: float) -> httpx.Response:
+        """One GET, with the key added to `params`. Raises Transient for a timeout or transport error."""
+        query = {"key": self._key, **params}
         try:
             return self._http.get(f"{BASE_URL}/{call}", params=query, timeout=timeout)
         except httpx.HTTPError:

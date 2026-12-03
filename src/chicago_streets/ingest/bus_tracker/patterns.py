@@ -15,6 +15,7 @@ the guide the parser follows what CTA sends (tests/fixtures/bus_tracker/README.m
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
 from chicago_streets.ingest.utils import text
 
@@ -108,8 +109,7 @@ def parse_patterns(body: bytes) -> Parsed[Pattern]:
 class PatternsResult:
     """What one `get_patterns` call returns. `empty` and `failed` are pattern IDs; otherwise as `VehiclesResult`."""
 
-    raw: tuple[bytes, ...]
-    requests: int
+    records: tuple[RequestRecord, ...]
     patterns: tuple[Pattern, ...]
     dropped: int
     empty: tuple[str, ...]

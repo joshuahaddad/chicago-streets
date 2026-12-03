@@ -2,7 +2,7 @@
 
 import json
 import traceback
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -17,9 +17,11 @@ from chicago_streets.ingest.bus_tracker.errors import (
     KeyRejected,
     RequestRejected,
 )
+from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
+START = datetime(2026, 11, 20, 14, 16, 0)  # Our wall clock when the fake monotonic clock reads 0.
 
 
 def vehicle_json(vid, rt):
@@ -54,7 +56,7 @@ def answer(*vehicles, errors=()):
 
 
 class Clock:
-    """A monotonic clock that only moves when the client sleeps or a request takes time."""
+    """A clock that only moves when the client sleeps or a request takes time. `now` is the same clock as UTC."""
 
     def __init__(self):
         self.t = 0.0
@@ -62,6 +64,9 @@ class Clock:
 
     def monotonic(self):
         return self.t
+
+    def now(self):
+        return START + timedelta(seconds=self.t)
 
     def sleep(self, seconds):
         self.slept.append(seconds)
@@ -75,6 +80,7 @@ class Script:
         self.clock = clock
         self.responses = list(responses)
         self.requests = []
+        self.sent = {}
 
     def __call__(self, request):
         self.requests.append(request)
@@ -82,10 +88,16 @@ class Script:
         if isinstance(step, Exception):
             self.clock.t += 5.0  # a timeout uses the whole timeout
             raise step
+        self.sent[len(self.requests) - 1] = step
         return step
 
     def routes_asked(self):
         return [r.url.params["rt"] for r in self.requests]
+
+
+def request_body(script, n):
+    """The body the script answered its nth request with."""
+    return script.sent[n].content
 
 
 def api(script, clock, **settings):
@@ -94,7 +106,7 @@ def api(script, clock, **settings):
         http=http,
         key=KEY,
         settings=RetrySettings(**settings),
-        now=lambda: datetime(2026, 11, 20, 14, 16, 0),
+        now=clock.now,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
     )
@@ -111,7 +123,16 @@ def test_a_call_that_works_first_time_asks_once_with_every_parameter():
     assert dict(request.url.params) == {"key": KEY, "rt": "22,36", "format": "json", "tmres": "s"}
     assert [v.vid for v in result.vehicles] == ["1", "2"]
     assert (result.empty_routes, result.failed_routes, result.dropped) == ((), (), 0)
-    assert (len(result.raw), result.requests) == (1, 1)
+    assert result.records == (
+        RequestRecord(
+            request=RequestArgs(call="getvehicles", params={"rt": "22,36", "format": "json", "tmres": "s"}),
+            raw=request_body(script, 0),
+            http_status=200,
+            error=None,
+            request_start_time=START,
+            request_end_time=START,
+        ),
+    )
 
 
 def test_only_pending_routes_are_asked_again_and_the_results_merge():
@@ -127,7 +148,7 @@ def test_only_pending_routes_are_asked_again_and_the_results_merge():
     assert script.routes_asked() == ["22,36,8", "36"]
     assert sorted(v.vid for v in result.vehicles) == ["1", "2"]
     assert (result.empty_routes, result.failed_routes) == (("8",), ())
-    assert (len(result.raw), result.requests) == (2, 2)
+    assert [r.request.params["rt"] for r in result.records] == ["22,36,8", "36"]
 
 
 def test_a_retried_route_replaces_its_earlier_vehicles_rather_than_duplicating_them():
@@ -161,17 +182,23 @@ def test_a_throttled_call_backs_off_before_asking_again():
 
     assert clock.slept == [1.0, 2.0]
     assert [v.vid for v in result.vehicles] == ["1"]
-    assert result.requests == 3
+    assert [r.http_status for r in result.records] == [429, 429, 200]
 
 
-def test_every_request_sent_is_counted_timeouts_included():
-    # The poller counts these against the daily budget; raw holds only the attempts that got a body.
+def test_every_request_sent_gets_a_record_timeouts_included():
+    # Design note 0002: N requests sent, N records. The poller counts them against the daily budget.
     clock = Clock()
-    script = Script(clock, httpx.ReadTimeout("timed out"), httpx.Response(503), answer(("1", "22")))
+    down = httpx.Response(503, content=b"<html>503</html>")
+    script = Script(clock, httpx.ReadTimeout("timed out"), down, answer(("1", "22")))
 
     result = api(script, clock, deadline=60.0).get_vehicles(("22",))
 
-    assert (result.requests, len(result.raw)) == (3, 2)
+    timeout, unavailable, ok = result.records
+    assert (timeout.raw, timeout.http_status, timeout.error) == (None, None, "Transient")
+    assert (timeout.request_start_time, timeout.request_end_time) == (START, START + timedelta(seconds=5))
+    assert (unavailable.raw, unavailable.http_status, unavailable.error) == (b"<html>503</html>", 503, "Transient")
+    assert (ok.raw, ok.http_status, ok.error) == (request_body(script, 2), 200, None)
+    assert len(script.requests) == 3
 
 
 def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_returned():
@@ -183,7 +210,7 @@ def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_retu
 
     assert [v.vid for v in result.vehicles] == ["1"]
     assert result.failed_routes == ("36",)
-    assert len(script.requests) == 4
+    assert len(script.requests) == len(result.records) == 4
 
 
 def test_a_route_still_dropping_a_record_returns_its_valid_vehicles_even_alone():
@@ -209,7 +236,7 @@ def test_a_route_with_only_server_errors_is_no_answer_and_raises_unavailable():
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
 
-def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
+def test_no_route_succeeding_raises_unavailable_with_a_record_for_every_request():
     clock = Clock()
     down = httpx.Response(503, content=b"<html>503</html>")
     script = Script(clock, down, httpx.ReadTimeout("timed out"), down, down)
@@ -218,8 +245,12 @@ def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
     assert (raised.value.param, raised.value.ids) == ("rt", ("22",))
-    assert raised.value.attempts == 4
-    assert raised.value.raw == (b"<html>503</html>", b"<html>503</html>", b"<html>503</html>")
+    assert [(r.raw, r.http_status) for r in raised.value.records] == [
+        (b"<html>503</html>", 503),
+        (None, None),
+        (b"<html>503</html>", 503),
+        (b"<html>503</html>", 503),
+    ]
 
 
 def test_the_deadline_stops_retrying_before_the_next_poll():
@@ -227,11 +258,11 @@ def test_the_deadline_stops_retrying_before_the_next_poll():
     timeout = httpx.ReadTimeout("timed out")
     script = Script(clock, timeout, timeout, timeout, timeout)
 
-    with pytest.raises(BusTrackerUnavailable):
+    with pytest.raises(BusTrackerUnavailable) as raised:
         api(script, clock, timeout=5.0, deadline=12.0).get_vehicles(("22",))
 
     # 5 s timeout, wait 1 s, 5 s timeout: 11 s. A 2 s wait would pass 12 s, so no third attempt.
-    assert len(script.requests) == 2
+    assert len(script.requests) == len(raised.value.records) == 2
     assert clock.t <= 12.0
 
 
@@ -409,7 +440,12 @@ def test_predictions_by_stop_ask_by_stpid_in_unix_time():
     }
     assert [(p.stpid, p.prdctdn) for p in result.predictions] == [("9101", "DUE"), ("9101", "11")]
     assert (result.empty, result.failed, result.dropped) == (("999999",), (), 0)
-    assert (len(result.raw), result.requests) == (1, 1)
+    assert [r.request for r in result.records] == [
+        RequestArgs(
+            call="getpredictions",
+            params={"stpid": "9101,999999", "unixTime": "true", "format": "json", "tmres": "s"},
+        )
+    ]
 
 
 def test_predictions_by_vehicle_ask_by_vid():
@@ -488,7 +524,7 @@ def test_patterns_ask_by_pid():
     assert str(request.url).startswith("https://www.ctabustracker.com/bustime/api/v3/getpatterns?")
     assert dict(request.url.params) == {"key": KEY, "pid": "9001,99999999", "format": "json", "tmres": "s"}
     assert [p.pid for p in result.patterns] == [9001]
-    assert (result.empty, result.failed, result.dropped, result.requests) == (("99999999",), (), 0, 1)
+    assert (result.empty, result.failed, result.dropped, len(result.records)) == (("99999999",), (), 0, 1)
 
 
 def test_a_pattern_with_a_malformed_point_is_asked_for_again():

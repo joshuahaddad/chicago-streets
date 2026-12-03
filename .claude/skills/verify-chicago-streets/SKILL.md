@@ -54,7 +54,7 @@ Drive to match:
   client retries up to 4 attempts, so one call can cost 4. Every summary reports `http_requests` (counted by an
   httpx hook): add them up and stop at 10. `bad-key`, `pick-routes` and `pick-stops` cost nothing on the
   real key. A call that returned also checks `requests_counted_by_client_match_sent`: the result's
-  `requests`, which the poller will spend from its budget, equals what the hook counted.
+  `records`, one per request, which the poller will spend from its budget, number what the hook counted.
 
 ## Launch
 

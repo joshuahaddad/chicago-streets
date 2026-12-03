@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from chicago_streets.ingest.bus_tracker.errors import DailyLimitExceeded, KeyRejected, RequestRejected
+from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
 
 # The messages from the v3 guide's error table (pp.48-49) that the client acts on, as CTA sends them.
@@ -107,15 +108,13 @@ class RetrySettings:
 
 @dataclass(frozen=True, kw_only=True)
 class Collected[R]:
-    """What the retry loop gathered for one call: the bodies, the records, and each ID's final status.
+    """What the retry loop gathered for one call: a record per request, the parsed records, and each ID's status.
 
-    `raw` holds every body received, one per attempt that got an answer. `requests` counts every request
-    sent, a timeout included, for the poller's daily budget. `failed` are the IDs still pending when
-    attempts ran out; their records that did parse are in `records`.
+    `request_records` holds one `RequestRecord` for every request sent, a timeout included. `failed` are
+    the IDs still pending when attempts ran out; their records that did parse are in `records`.
     """
 
-    raw: tuple[bytes, ...]
-    requests: int
+    request_records: tuple[RequestRecord, ...]
     records: tuple[R, ...]
     dropped: int
     empty: tuple[str, ...]

@@ -11,6 +11,7 @@ from datetime import date, datetime
 from typing import Any, Literal
 
 from chicago_streets.ingest.bus_tracker.fields import blank_or_na, delayed, from_unix_ms
+from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
 from chicago_streets.ingest.utils import optional_int, text
 
@@ -100,8 +101,7 @@ class PredictionsResult:
     `empty` and `failed` are stop IDs or vehicle IDs, whichever the call asked by; otherwise as `VehiclesResult`.
     """
 
-    raw: tuple[bytes, ...]
-    requests: int
+    records: tuple[RequestRecord, ...]
     predictions: tuple[Prediction, ...]
     dropped: int
     empty: tuple[str, ...]

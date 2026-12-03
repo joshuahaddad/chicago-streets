@@ -1,6 +1,7 @@
 """Exceptions for the Bus Tracker API."""
 
 from chicago_streets.errors import ChicagoStreetsError
+from chicago_streets.ingest.bus_tracker.records import RequestRecord
 
 
 class BusTrackerError(ChicagoStreetsError):
@@ -34,13 +35,12 @@ class BusTrackerUnavailable(BusTrackerError):
     """No requested route, stop, vehicle or pattern got any answer within the attempts and the deadline.
 
     No answer means no records that parsed and no empty answer (`retry.answered`). `param` is what the
-    call asked by (`rt`, `stpid`, `vid` or `pid`), and `ids` the values asked for. Carries
-    the raw bodies received, if any, so they can still be stored. Never the URL, which holds the key.
+    call asked by (`rt`, `stpid`, `vid` or `pid`), and `ids` the values asked for. Carries a record for
+    every request sent, so they can still be stored. Never the URL, which holds the key.
     """
 
-    def __init__(self, *, param: str, ids: tuple[str, ...], attempts: int, raw: tuple[bytes, ...]) -> None:
-        super().__init__(f"{param}: no answer for {', '.join(ids)} after {attempts} attempts")
+    def __init__(self, *, param: str, ids: tuple[str, ...], records: tuple[RequestRecord, ...]) -> None:
+        super().__init__(f"{param}: no answer for {', '.join(ids)} after {len(records)} attempts")
         self.param = param
         self.ids = ids
-        self.attempts = attempts
-        self.raw = raw
+        self.records = records
