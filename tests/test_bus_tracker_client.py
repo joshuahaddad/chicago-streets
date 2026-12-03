@@ -9,6 +9,7 @@ import pytest
 from conftest import FIXTURES, NO_DATA, SERVER_ERROR
 
 from chicago_streets.errors import ConfigurationError
+from chicago_streets.ingest.bus_tracker import client as client_module
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
@@ -17,6 +18,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
     DailyLimitExceeded,
     KeyRejected,
     RequestRejected,
+    UnhandledError,
 )
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
@@ -359,6 +361,45 @@ def test_the_key_never_appears_in_an_exception(failure):
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
     assert KEY not in "".join(traceback.format_exception(raised.value))
+
+
+BUG_MESSAGE = "a message the client must not keep"
+
+
+def test_an_unexpected_exception_stops_the_call_as_unhandled_error_without_its_message(monkeypatch):
+    def broken_parser(body, polled_at):
+        raise KeyError(BUG_MESSAGE)
+
+    monkeypatch.setattr(client_module, "parse_vehicles", broken_parser)
+    clock = Clock()
+    script = Script(clock, httpx.Response(503), answer(("1", "22")))
+
+    with pytest.raises(UnhandledError) as stopped:
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    err = stopped.value
+    assert isinstance(err, CallError)
+    assert len(script.requests) == 2  # A bug isn't retried.
+    assert [(r.http_status, r.error) for r in err.records] == [(503, "Transient"), (200, "UnhandledError")]
+    assert err.original == "KeyError"
+    assert any("broken_parser" in frame for frame in err.frames)  # The frames say where it failed.
+    assert BUG_MESSAGE not in "".join(traceback.format_exception(err))
+    assert (err.__cause__, err.__suppress_context__) == (None, True)
+
+
+def test_the_key_never_appears_in_an_unhandled_error_or_its_records():
+    # httpx.InvalidURL isn't an httpx.HTTPError, so _fetch doesn't turn it into a retry.
+    failure = httpx.InvalidURL("bad URL: https://www.ctabustracker.com/bustime/api/v3/getvehicles?key=" + KEY)
+    clock = Clock()
+    script = Script(clock, failure)
+
+    with pytest.raises(UnhandledError) as stopped:
+        api(script, clock).get_vehicles(("22",))
+
+    (record,) = stopped.value.records
+    assert (record.raw, record.http_status, record.error) == (None, None, "UnhandledError")
+    assert KEY not in "".join(traceback.format_exception(stopped.value))
+    assert KEY not in repr(stopped.value.records)
 
 
 def test_the_key_is_read_from_the_file_the_environment_names(tmp_path):

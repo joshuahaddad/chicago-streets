@@ -5,6 +5,8 @@ call sent, so the caller can log, store and count them (docs/design/0002-bus-tra
 `MalformedResponse` and the client's `Transient` are retried inside a call and never leave it.
 """
 
+import traceback
+
 from chicago_streets.errors import ChicagoStreetsError
 from chicago_streets.ingest.bus_tracker.records import RequestRecord
 
@@ -53,3 +55,18 @@ class BusTrackerUnavailable(CallError):
         super().__init__(f"{param}: no answer for {', '.join(ids)} after {len(records)} attempts", records=records)
         self.param = param
         self.ids = ids
+
+
+class UnhandledError(CallError):
+    """An exception the client doesn't expect, such as a `KeyError` from a parser: a bug. The call stops.
+
+    Keeps the original's type name (`original`) and its stack frames (`frames`: file, line, function and
+    source line, never values), but not its message: a foreign message, such as httpx's, can hold the
+    URL and so the key. The client raises it `from None`, so the original isn't chained. To debug, pass
+    the failing record's `raw` and `request_end_time` to the parser locally.
+    """
+
+    def __init__(self, original: Exception, *, records: tuple[RequestRecord, ...]) -> None:
+        self.original = type(original).__name__
+        self.frames = tuple(traceback.format_tb(original.__traceback__))
+        super().__init__(f"unhandled {self.original}, its message not kept:\n{''.join(self.frames)}", records=records)

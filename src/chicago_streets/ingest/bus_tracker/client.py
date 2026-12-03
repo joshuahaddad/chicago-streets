@@ -14,8 +14,10 @@ every ID asked for pending. The waits double up to `RetrySettings.max_wait`. Att
 `RetrySettings.attempts`, or when the next wait would pass the deadline; each attempt's timeout is cut
 to the time left. Every request sent gets a `RequestRecord` (`records.py`), a timeout included. The call
 returns what it has, with those records, listing the IDs still failing with the records of theirs that
-did parse, unless no ID got any answer (`retry.answered`), when it raises `BusTrackerUnavailable` with
-the records.
+did parse, unless no ID got any answer (`retry.answered`), when it raises `BusTrackerUnavailable`.
+Every exception that leaves a call is a `CallError` carrying the records. An exception the client
+doesn't expect is a bug, and becomes `UnhandledError`, which keeps its type and frames but not its
+message.
 
 The URL carries the key, and httpx puts the URL in its exception messages, so httpx's exceptions are
 never passed on: retryable ones become a retry, and what is raised is the client's own exception.
@@ -41,8 +43,10 @@ from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
+    CallError,
     MalformedResponse,
     RequestRejected,
+    UnhandledError,
 )
 from chicago_streets.ingest.bus_tracker.patterns import PatternsResult, parse_patterns
 from chicago_streets.ingest.bus_tracker.predictions import (
@@ -122,6 +126,7 @@ class CTABusAPI:
             ValueError: no routes, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no route got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
 
         def parse(body: bytes) -> Parsed[Vehicle]:
@@ -143,6 +148,7 @@ class CTABusAPI:
             ValueError: no stops, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no stop got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         return self._get_predictions("stpid", stops)
 
@@ -153,6 +159,7 @@ class CTABusAPI:
             ValueError: no vehicles, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no vehicle got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         return self._get_predictions("vid", vehicles)
 
@@ -163,6 +170,7 @@ class CTABusAPI:
             ValueError: no pattern IDs, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no pattern got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
         return PatternsResult(
@@ -207,6 +215,7 @@ class CTABusAPI:
             ValueError: no IDs, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no ID got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         if not 0 < len(ids) <= MAX_IDS:
             raise ValueError(f"{param}: {len(ids)} given, 1 to {MAX_IDS} allowed")
@@ -225,37 +234,11 @@ class CTABusAPI:
             return attempts_spent(state) or elapsed() + state.upcoming_sleep >= settings.deadline
 
         def attempt() -> bool:
-            """One request for the IDs still pending, recorded whatever happens. Returns whether any is pending."""
+            """One request for the IDs still pending. Returns whether any is pending after it."""
             asked = pending_ids(ids, results)
-            timeout = min(settings.timeout, settings.deadline - elapsed())
             request = RequestArgs(call=call, params={param: ",".join(asked), **extra, **COMMON_PARAMS})
-            started = self._now()
-            response: httpx.Response | None = None
-            ended: datetime | None = None
-            error: str | None = None
-            try:
-                response = self._fetch(call, request.params, timeout=timeout)
-                ended = self._now()
-                stop = stop_for_status(response.status_code)
-                outcome = stop if stop is not None else classify(parse(response.content), requested=asked)
-                if isinstance(outcome, Stop):
-                    error = outcome.error.__name__
-            except BusTrackerError as err:
-                error = type(err).__name__
-                raise
-            finally:
-                request_records.append(
-                    RequestRecord(
-                        request=request,
-                        raw=None if response is None else response.content,  # Kept whatever the status.
-                        http_status=None if response is None else response.status_code,
-                        error=error,
-                        request_start_time=started,
-                        request_end_time=self._now() if ended is None else ended,
-                    )
-                )
-            if isinstance(outcome, Stop):
-                raise outcome.error(f"bus tracker: {outcome.message}", records=tuple(request_records))
+            timeout = min(settings.timeout, settings.deadline - elapsed())
+            outcome = self._attempt(request, asked=asked, timeout=timeout, parse=parse, records=request_records)
             results.update(outcome)
             return any(r.status == "pending" for r in outcome.values())
 
@@ -271,6 +254,11 @@ class CTABusAPI:
             if not any(answered(r) for r in results.values()):
                 # from None: the context would hold httpx's exception, whose message has the URL and the key.
                 raise BusTrackerUnavailable(param=param, ids=ids, records=tuple(request_records)) from None
+        except CallError:
+            raise
+        except Exception as err:
+            # from None: a foreign exception's message, like httpx's, can hold the URL and the key.
+            raise UnhandledError(err, records=tuple(request_records)) from None
         return Collected(
             request_records=tuple(request_records),
             records=tuple(record for r in results.values() for record in r.records),
@@ -278,6 +266,52 @@ class CTABusAPI:
             empty=tuple(key for key, r in results.items() if r.status == "empty"),
             failed=pending_ids(ids, results),
         )
+
+    def _attempt[R](
+        self,
+        request: RequestArgs,
+        *,
+        asked: tuple[str, ...],
+        timeout: float,
+        parse: Callable[[bytes], Parsed[R]],
+        records: list[RequestRecord],
+    ) -> dict[str, IdResult[R]]:
+        """One request: each asked ID's result. Appends the request's record to `records`, whatever happens.
+
+        Raises:
+            Transient, MalformedResponse: for tenacity to retry.
+            DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change, with `records`.
+            Any other exception, a bug, for `_collect` to wrap in UnhandledError.
+        """
+        started = self._now()
+        response: httpx.Response | None = None
+        ended: datetime | None = None
+        error: str | None = None
+        try:
+            response = self._fetch(request.call, request.params, timeout=timeout)
+            ended = self._now()
+            stop = stop_for_status(response.status_code)
+            outcome = stop if stop is not None else classify(parse(response.content), requested=asked)
+            if isinstance(outcome, Stop):
+                error = outcome.error.__name__
+        except Exception as err:
+            # A foreign exception is a bug: the call stops with UnhandledError, so the record names that.
+            error = type(err).__name__ if isinstance(err, BusTrackerError) else UnhandledError.__name__
+            raise
+        finally:
+            records.append(
+                RequestRecord(
+                    request=request,
+                    raw=None if response is None else response.content,  # Kept whatever the status.
+                    http_status=None if response is None else response.status_code,
+                    error=error,
+                    request_start_time=started,
+                    request_end_time=self._now() if ended is None else ended,
+                )
+            )
+        if isinstance(outcome, Stop):
+            raise outcome.error(f"bus tracker: {outcome.message}", records=tuple(records))
+        return outcome
 
     def _fetch(self, call: str, params: Mapping[str, str], *, timeout: float) -> httpx.Response:
         """One GET, with the key added to `params`. Raises Transient for a timeout or transport error."""
