@@ -61,7 +61,8 @@ def answer(*vehicles, errors=()):
 class Clock:
     """A clock that only moves when the client sleeps or a request takes time. `now` is the same clock as UTC."""
 
-    def __init__(self):
+    def __init__(self, start=START):
+        self.start = start
         self.t = 0.0
         self.slept = []
 
@@ -69,7 +70,7 @@ class Clock:
         return self.t
 
     def now(self):
-        return START + timedelta(seconds=self.t)
+        return self.start + timedelta(seconds=self.t)
 
     def sleep(self, seconds):
         self.slept.append(seconds)
@@ -361,6 +362,31 @@ def test_the_key_never_appears_in_an_exception(failure):
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
     assert KEY not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_report_made_during_the_request_is_read_against_the_requests_end_in_the_repeated_hour():
+    # Design note 0002: polled_at is the request's end time. On 2026-11-01, 01:00-02:00 Chicago time
+    # happens twice; this request is in the second pass (CST, UTC-6), from 07:30:00 to 07:30:03 UTC.
+    # The bus reports at 01:30:02 local while the request is in flight. Against the start, 07:30:00, the
+    # rule would take the first pass's reading, 06:30:02: an hour early.
+    clock = Clock(start=datetime(2026, 11, 1, 7, 30, 0))
+
+    def answers_after_3_seconds(request):
+        clock.t += 3.0
+        report = vehicle_json("1", "22") | {"tmstmp": "20261101 01:30:02"}
+        return httpx.Response(200, json={"bustime-response": {"vehicle": [report]}})
+
+    http = httpx.Client(transport=httpx.MockTransport(answers_after_3_seconds))
+    client = CTABusAPI(
+        http=http, key=KEY, settings=RetrySettings(), now=clock.now, monotonic=clock.monotonic, sleep=clock.sleep
+    )
+
+    result = client.get_vehicles(("22",))
+
+    (vehicle,) = result.vehicles
+    (record,) = result.records
+    assert record.request_end_time == datetime(2026, 11, 1, 7, 30, 3)
+    assert vehicle.tmstmp == datetime(2026, 11, 1, 7, 30, 2)
 
 
 BUG_MESSAGE = "a message the client must not keep"

@@ -48,7 +48,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
     RequestRejected,
     UnhandledError,
 )
-from chicago_streets.ingest.bus_tracker.patterns import PatternsResult, parse_patterns
+from chicago_streets.ingest.bus_tracker.patterns import Pattern, PatternsResult, parse_patterns
 from chicago_streets.ingest.bus_tracker.predictions import (
     Prediction,
     PredictionKey,
@@ -129,8 +129,8 @@ class CTABusAPI:
             UnhandledError: any other exception, a bug.
         """
 
-        def parse(body: bytes) -> Parsed[Vehicle]:
-            return parse_vehicles(body, polled_at=self._now())
+        def parse(body: bytes, polled_at: datetime) -> Parsed[Vehicle]:
+            return parse_vehicles(body, polled_at=polled_at)
 
         got = self._collect("getvehicles", param="rt", ids=routes, extra={}, parse=parse)
         return VehiclesResult(
@@ -172,7 +172,11 @@ class CTABusAPI:
             BusTrackerUnavailable: no pattern got any answer within the attempts and the deadline.
             UnhandledError: any other exception, a bug.
         """
-        got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
+
+        def parse(body: bytes, polled_at: datetime) -> Parsed[Pattern]:
+            return parse_patterns(body)
+
+        got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse)
         return PatternsResult(
             records=got.request_records,
             patterns=got.records,
@@ -184,7 +188,7 @@ class CTABusAPI:
     def _get_predictions(self, by: PredictionKey, ids: tuple[str, ...]) -> PredictionsResult:
         """`getpredictions` asked by `by`. `unixTime=true` makes every time UTC, so no repeated-hour rule applies."""
 
-        def parse(body: bytes) -> Parsed[Prediction]:
+        def parse(body: bytes, polled_at: datetime) -> Parsed[Prediction]:
             return parse_predictions(body, by=by)
 
         got = self._collect("getpredictions", param=by, ids=ids, extra={"unixTime": "true"}, parse=parse)
@@ -203,13 +207,14 @@ class CTABusAPI:
         param: str,
         ids: tuple[str, ...],
         extra: Mapping[str, str],
-        parse: Callable[[bytes], Parsed[R]],
+        parse: Callable[[bytes, datetime], Parsed[R]],
     ) -> Collected[R]:
         """Up to 10 IDs from `call`, asked by `param`, retrying the IDs that fail and merging the results.
 
         Args:
             extra: query parameters this call adds to the ones every call sends.
-            parse: one body into records, raising MalformedResponse for a body that isn't a response.
+            parse: one body into records, read against `polled_at`, the request's end time (design note
+                0002). Raises MalformedResponse for a body that isn't a response.
 
         Raises:
             ValueError: no IDs, or more than 10.
@@ -273,7 +278,7 @@ class CTABusAPI:
         *,
         asked: tuple[str, ...],
         timeout: float,
-        parse: Callable[[bytes], Parsed[R]],
+        parse: Callable[[bytes, datetime], Parsed[R]],
         records: list[RequestRecord],
     ) -> dict[str, IdResult[R]]:
         """One request: each asked ID's result. Appends the request's record to `records`, whatever happens.
@@ -291,7 +296,7 @@ class CTABusAPI:
             response = self._fetch(request.call, request.params, timeout=timeout)
             ended = self._now()
             stop = stop_for_status(response.status_code)
-            outcome = stop if stop is not None else classify(parse(response.content), requested=asked)
+            outcome = stop if stop is not None else classify(parse(response.content, ended), requested=asked)
             if isinstance(outcome, Stop):
                 error = outcome.error.__name__
         except Exception as err:
