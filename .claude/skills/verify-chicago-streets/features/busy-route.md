@@ -36,6 +36,6 @@ Preconditions:
 - `busiest_routes` ranks by scheduled trips for the day, not buses now. Late at night (about 01:00 to
   04:00 Chicago time) a busy daytime route can have none: use an owl route such as `22`, or run later.
 - `records_sent_equal_kept_plus_dropped` is only checked when the call took one attempt. With a retry,
-  `raw` holds several bodies and a route keeps its latest attempt; compare per attempt by hand.
+  `records` holds several bodies and a route keeps its latest attempt; compare per attempt by hand.
 - A `BusTrackerUnavailable` outcome is CTA or the network failing, not this feature failing. Rerun the doctor
   before spending more of the budget.
