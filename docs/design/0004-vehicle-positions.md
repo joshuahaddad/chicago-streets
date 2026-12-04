@@ -19,8 +19,8 @@ What it builds on:
 **Every table a request writes has a key taken from the request, and every insert is `ON CONFLICT DO NOTHING`.** That makes any replay harmless: a second poll before a bus reports again, a retried write, a redelivered stream entry, or a rebuild from raw bodies.
 
 - **A poll** is the scheduler dispatching one group of routes, one `get_vehicles` call. `poll_id` is a hash of the group's arguments and the time of dispatch. It exists before the first request is sent.
-- **A request** is one HTTP attempt within a poll. `call_id` is its attempt number, 1 to 4. A restart mid-poll can't collide: the next dispatch has a new `poll_id`.
-- **The request log** has one row per request, keyed `(poll_id, call_id)`. It holds no positions. A request that raised still gets a row. Positions and raw bodies reference it.
+- **A request** is one HTTP attempt within a poll. `request_number` is its attempt number, 1 to 4. A restart mid-poll can't collide: the next dispatch has a new `poll_id`.
+- **The request log** has one row per request, keyed `(poll_id, request_number)`. It holds no positions. A request that raised still gets a row. Positions and raw bodies reference it.
 - No key is minted by Postgres. A sequence or an insert time is new on every insert, so a redelivered request would add a second log row and a second raw body that claim a request CTA saw once. `inserted_at` is kept as an ordinary column.
 
 **A request is written as one transaction: its log row, its raw body and its positions.** A request is the smallest complete unit, and features are per bus, so no snapshot across routes is needed. A failed write rolls back all three.
@@ -33,11 +33,18 @@ What it builds on:
 - If Redis is down, the poller keeps records in a bounded in-memory buffer (`queue.Queue`) and retries the `XADD`. A poller restart during a Redis outage loses that buffer. This loss is accepted: it needs two failures at once.
 - Two processes, so each fails and restarts on its own: a writer stuck on a slow Postgres can't delay a poll. They run as two Compose services built from one image, each with its own `command`, by Docker's one-process-per-container convention.
 
-**A stream record is the request's record from #24, plus `poll_id` and `call_id`.** A replay needs the body and that request's `polled_at`. A replay with the wrong `polled_at` reads a repeated-hour `tmstmp` an hour off, and `DO NOTHING` would then drop the bus's real report at that time without an error. A record never holds the API key, since the arguments are stored without it.
+**A stream record is the request's record from #24, plus `poll_id` and `request_number`** (`PolledRequest` in `ingest/writer.py`). The record carries the rows the client parsed from its body (`parsed`, note 0002), so the writer writes them without parsing. A rebuild from raw bodies still needs the body and that request's `polled_at`. A replay with the wrong `polled_at` reads a repeated-hour `tmstmp` an hour off, and `DO NOTHING` would then drop the bus's real report at that time without an error. A record never holds the API key, since the arguments are stored without it.
+
+**A stream entry is JSON, and leaves the stream once written.** The entry holds the stream record in one field: the body as base64, times as ISO strings, and each vehicle as `Vehicle.to_json_stored` writes it, so the stored format lives with the record type. The writer acks and deletes an entry together, once its transaction commits, so the stream holds only entries not yet written. A `MAXLEN` cap was rejected: a writer down long enough would lose entries not yet written.
+
+**An entry that can never be written is set aside after 5 deliveries.** Such an entry (one Postgres refuses, or JSON that doesn't decode) would otherwise stay pending and block every entry behind it. After its 5th delivery the writer moves it to `positions-dead` with its error's class name, then acks and deletes it.
+
+- A delivery is counted on every read, whether or not Postgres answered. So the writer reads only after `SELECT 1` succeeds, and a lost connection (`OperationalError`) ends the pass and leaves the entry pending. Otherwise a Postgres outage would deliver every pending entry 5 times and set them all aside.
+- Entries are read one at a time, so an outage mid-pass counts against one entry only.
 
 **Each process recovers its own unfinished work on start.** Redis replays its append-only file itself.
 
-- The writer reads its own pending entries first (from ID `0`, or `XAUTOCLAIM` for entries left by a dead consumer), then new ones.
+- The writer reads its own pending entries first (from ID `0`), then new ones. There is one writer under a fixed consumer name, so a restarted writer finds its own pending entries and needs no `XAUTOCLAIM`.
 - The poller reads `last_request` per group from a Redis hash, then polls as usual. If Redis is down at start, it waits a fixed `min_gap` before the first poll and uses the buffer.
 
 **The poller decides when to request again from what it holds, not from a fixed timer.**
@@ -52,7 +59,7 @@ What it builds on:
 
 **One poller.** It only feeds the database. More than one would need a use case.
 
-**Raw bodies are stored in Postgres as `bytea` with `COMPRESSION lz4`, keyed `(poll_id, call_id)`.** They exist to rebuild positions if a parsing bug is found. They are the project's lake: data as the source sent it, which needs a parser to read, moved to cheap storage past some age.
+**Raw bodies are stored in Postgres as `bytea` with `COMPRESSION lz4`, keyed `(poll_id, request_number)`.** They exist to rebuild positions if a parsing bug is found. They are the project's lake: data as the source sent it, which needs a parser to read, moved to cheap storage past some age.
 
 **No indexes beyond the keys to start.** Indexes are added when the feature queries are known. Every index makes every insert pay for some reads.
 
@@ -78,11 +85,17 @@ The stream adds a service and a second process to buy a write path where neither
 
 ## Open questions
 
-1. **The #24 record's fields**, and what a timed-out request records. #24 decides them, and this note's stream record follows.
-2. **The `poll_id` hash**: the function, and how the arguments and dispatch time are serialized.
-3. **`min_gap`**, and the buffer's `maxsize` with what happens when it fills: drop the oldest, drop the newest, or stop polling.
-4. **Stream retention**: `MAXLEN` or a trim after acks, and what a full Redis does.
-5. **Raw bodies offline**: the age at which they move, the format, and where they go.
-6. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
-7. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
-8. **Predictions**: their share of the daily budget, decided with S2's features.
+1. **The `poll_id` serialization**: how the arguments and dispatch time are written before hashing.
+2. **`min_gap`**, and the buffer's `maxsize` with what happens when it fills: drop the oldest, drop the newest, or stop polling.
+3. **A full Redis**: what `XADD` does when Redis hits its memory limit.
+4. **Raw bodies offline**: the age at which they move, the format, and where they go.
+5. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
+6. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
+7. **Predictions**: their share of the daily budget, decided with S2's features.
+
+Settled in the build:
+
+- **The #24 record.** Note 0002 has its fields; a timed-out request records no body and no status. Each record also carries its parsed rows (#32).
+- **The schema** (#31). Tables `request_log`, `raw_body` and `positions` (not `position`, a SQL keyword). `poll_id` is a `uuid` made with `uuid5`, `params` is `jsonb`, and `positions` has a column for every `Vehicle` field.
+- **The writer** (#33). `write_request` commits one request's three inserts in one transaction.
+- **Stream retention** (#34). An entry is deleted once acked; no `MAXLEN`.

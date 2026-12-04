@@ -47,7 +47,7 @@ The exceptions share the package's one base class. Every exception that leaves a
 
 **Patterns are fetched by `pid`.** Each vehicle carries a `pid` (a pattern: one specific path, including detours) and a `pdist` (distance along it, in feet). GTFS doesn't have Bus Tracker's patterns, so `pdist` means nothing without `getpatterns`. The client provides `get_patterns(pids)`. An unseen `pid` is expected data, not a malformed record: it means a pattern to look up. When to fetch, and how patterns are stored and versioned, belong to #4.
 
-**Each request carries its own record ([#24](https://github.com/joshuahaddad/chicago-streets/issues/24)).** A call sends 1 to 4 requests. The poller must log, store and count every one, whether or not the call returns. Every request sent gets a `RequestRecord`, a frozen dataclass:
+**Each request carries its own record ([#24](https://github.com/joshuahaddad/chicago-streets/issues/24)).** A call sends 1 to 4 requests. The poller must log, store and count every one, whether or not the call returns. Every request sent gets a `RequestRecord[R]`, a frozen dataclass, where `R` is the call's record type (`Vehicle`, `Prediction` or `Pattern`):
 
 | Field | Type | Holds |
 |---|---|---|
@@ -57,13 +57,15 @@ The exceptions share the package's one base class. Every exception that leaves a
 | `error` | `str \| None` | The class name of the request's error, such as `Transient` or `DailyLimitExceeded`. It can be rebuilt from `raw` and `http_status` |
 | `request_start_time` | `datetime`, naive UTC | When the request was sent |
 | `request_end_time` | `datetime`, naive UTC | When it ended. This is the `polled_at` the parser reads `tmstmp` against |
+| `parsed` | `tuple[R, ...]` | Every record the body parsed into, whatever the client then decided about its ID. Malformed records are dropped. Empty when no response came back, when the HTTP status stopped the call before the body was read, or when the body wasn't a Bus Tracker response |
 
 For example, a timeout records `raw=None`, `http_status=None` and `error="Transient"`. A 503 records its body, 503 and `Transient`. A 200 carrying the daily-limit message records its body, 200 and `DailyLimitExceeded`.
 
 - **A failed request gets a record too.** Whether failed requests count against CTA's daily limit is unknown (open questions), so the client assumes they do. N requests sent means N records.
 - **`polled_at` is the request's end time, not its start.** A bus can report while a request is in flight. In the repeated autumn hour, with the start time, the rule above would read that report's `tmstmp` as the earlier of its two readings, an hour early.
-- **A call that returns** puts its records on its result. `VehiclesResult`, `PredictionsResult` and `PatternsResult` hold `records: tuple[RequestRecord, ...]`, and the count of requests is its length.
-- **A call that stops** raises a `CallError`, which carries the same `records`. The poller catches the one class and reads `err.records`. An exception, not a status on a result, because a caller that doesn't handle it stops, and ignoring it takes a deliberate `except`.
+- **A call that returns** puts its records on its result. `VehiclesResult`, `PredictionsResult` and `PatternsResult` hold `records: tuple[RequestRecord[R], ...]`, and the count of requests is its length.
+- **The client parses once, and each record keeps its own rows** ([#4](https://github.com/joshuahaddad/chicago-streets/issues/4)). The poller puts each record on the stream with its `parsed` rows, so the writer never parses. A call that stops on a later request keeps only its records, so rows parsed by earlier requests reach the poller through `err.records`. A route asked twice can appear on two records, while the result keeps the later answer; the positions key makes the overlap harmless.
+- **A call that stops** raises a `CallError`, which carries the same `records`, typed `RequestRecord[Any]`: an exception is caught by its class, which doesn't say which call raised it. The poller catches the one class and reads `err.records`. An exception, not a status on a result, because a caller that doesn't handle it stops, and ignoring it takes a deliberate `except`.
 - **Poll-level data belongs to the poller.** The client knows nothing of polls: `poll_id` and the poll's times are #4's.
 
 The exceptions:
@@ -127,6 +129,7 @@ Settled in the build:
 - **Predictions.** Predictions are fetched by stop or by vehicle (`get_predictions_by_stop`, `get_predictions_by_vehicle`), whichever needs fewer calls, with `unixTime=true`, so a future `prdtm` needs no repeated-hour rule (#16).
 - **Patterns.** A pattern is `Pattern(pid, ln, rtdir, dtrid, points, detour_points)`. One malformed point drops the whole pattern, and its `pid` is retried (#18).
 - **The retry loop.** It is tenacity's own retry, wait and stop rules, with the deadline read from our own clock (#21).
+- **Rows on the record.** `RequestRecord[R].parsed` holds each request's parsed rows, for the poller to stream (#32).
 
 For #4:
 
