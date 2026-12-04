@@ -45,7 +45,7 @@ def upgrade() -> None:
     """)
     # One row per Vehicle field (vehicles.py), and the first request that saw the position.
     op.execute("""
-        CREATE TABLE position (
+        CREATE TABLE positions (
             vid            text             NOT NULL,
             tmstmp         timestamp        NOT NULL,
             lat            double precision NOT NULL,
@@ -82,4 +82,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("DROP TABLE position, raw_body, request_log")
+    op.execute("DROP TABLE positions, raw_body, request_log")

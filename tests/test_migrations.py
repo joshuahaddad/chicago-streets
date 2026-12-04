@@ -39,7 +39,7 @@ def columns(conninfo, table):
 def test_each_table_is_keyed_by_the_request_or_the_observation(database):
     assert primary_keys(database) == {
         "alembic_version": ["version_num"],
-        "position": ["vid", "tmstmp"],
+        "positions": ["vid", "tmstmp"],
         "raw_body": ["poll_id", "request_number"],
         "request_log": ["poll_id", "request_number"],
     }
@@ -47,12 +47,12 @@ def test_each_table_is_keyed_by_the_request_or_the_observation(database):
 
 def test_a_position_has_a_column_for_every_vehicle_field(database):
     fields = {f.name for f in dataclasses.fields(Vehicle)}
-    assert fields - columns(database, "position").keys() == set()
+    assert fields - columns(database, "positions").keys() == set()
 
 
 def test_times_are_naive_utc_and_poll_id_is_a_uuid(database):
     log = columns(database, "request_log")
-    position = columns(database, "position")
+    position = columns(database, "positions")
     assert (log["poll_id"], log["params"], log["request_end_time"]) == ("uuid", "jsonb", "timestamp without time zone")
     assert (position["tmstmp"], position["srvtmstmp"]) == ("timestamp without time zone",) * 2
 
@@ -71,7 +71,7 @@ def test_a_row_must_reference_a_logged_request(database, table):
     insert = {
         "raw_body": "INSERT INTO raw_body (poll_id, request_number, body) VALUES (%s, 1, 'x')",
         "position": """
-            INSERT INTO position (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, tatripid, tablockid,
+            INSERT INTO positions (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, tatripid, tablockid,
                                   origtatripno, mode, poll_id, request_number)
             VALUES ('8123', '2026-11-20 14:15:30', 41.88, -87.63, 358, 5432, '22', 'Howard', 12400, false,
                     '1001', '22 -701', '260001', 1, %s, 1)
