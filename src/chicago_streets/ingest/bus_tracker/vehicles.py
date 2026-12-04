@@ -14,6 +14,7 @@ from datetime import date, datetime
 from typing import Any
 
 from chicago_streets.ingest.bus_tracker.fields import blank_or_na, delayed, to_utc
+from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
 from chicago_streets.ingest.utils import optional_int, text
 
@@ -104,13 +105,12 @@ def parse_vehicles(body: bytes, *, polled_at: datetime) -> Parsed[Vehicle]:
 class VehiclesResult:
     """What one `get_vehicles` call returns.
 
-    `raw` holds every body received, one per attempt that got an answer. `requests` counts every request
-    sent, a timeout included, for the poller's daily budget. `failed_routes` are the routes still pending
-    when attempts ran out; their vehicles that did parse are in `vehicles`.
+    `records` holds one `RequestRecord` for every request sent, a timeout included: the poller logs,
+    stores and counts each one. `failed_routes` are the routes still pending when attempts ran out;
+    their vehicles that did parse are in `vehicles`.
     """
 
-    raw: tuple[bytes, ...]
-    requests: int
+    records: tuple[RequestRecord, ...]
     vehicles: tuple[Vehicle, ...]
     dropped: int
     empty_routes: tuple[str, ...]

@@ -7,7 +7,7 @@ from conftest import NO_DATA, SERVER_ERROR
 
 from chicago_streets.ingest.bus_tracker.errors import DailyLimitExceeded, KeyRejected, RequestRejected
 from chicago_streets.ingest.bus_tracker.response import ErrorEntry, Parsed
-from chicago_streets.ingest.bus_tracker.retry import IdResult, answered, classify
+from chicago_streets.ingest.bus_tracker.retry import IdResult, Stop, answered, classify
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
 
 
@@ -81,7 +81,7 @@ def test_a_dropped_record_with_no_route_leaves_every_route_pending():
 
 
 @pytest.mark.parametrize(
-    ("msg", "raised"),
+    ("msg", "stops_with"),
     [
         ("Transaction limit for current day has been exceeded.", DailyLimitExceeded),
         ("Invalid API access key supplied", KeyRejected),
@@ -92,17 +92,11 @@ def test_a_dropped_record_with_no_route_leaves_every_route_pending():
         ("A message nobody has seen before", RequestRejected),
     ],
 )
-def test_a_message_that_wont_change_on_retry_raises_at_once(msg, raised):
+def test_a_message_that_wont_change_on_retry_stops_the_call_naming_its_exception(msg, stops_with):
+    # The message is kept, so a new one can be added to the client.
     attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, about=None)])
 
-    with pytest.raises(raised):
-        classify(attempt, requested=("22",))
-
-
-def test_request_rejected_carries_the_message_so_it_can_be_added():
-    with pytest.raises(RequestRejected, match="A message nobody has seen before"):
-        unknown = ErrorEntry(msg="A message nobody has seen before", about="22")
-        classify(parsed(errors=[unknown]), requested=("22",))
+    assert classify(attempt, requested=("22",)) == Stop(error=stops_with, message=msg)
 
 
 @pytest.mark.parametrize(

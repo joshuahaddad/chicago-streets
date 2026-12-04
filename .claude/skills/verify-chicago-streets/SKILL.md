@@ -8,15 +8,16 @@ description: Prove chicago-streets' CTA Bus Tracker client works against the liv
 chicago-streets (this repo) is a CTA (Chicago Transit Authority) bus-arrival service in the making. The
 only user-facing surface at this commit is a library, `CTABusAPI` in
 `src/chicago_streets/ingest/bus_tracker/client.py` (its records and result types are in `vehicles.py`,
-`predictions.py` and `patterns.py` beside it), with four calls to the live Bus Tracker v3 API:
+`predictions.py`, `patterns.py` and `records.py` beside it), with four calls to the live Bus Tracker v3 API:
 
-- `get_vehicles(routes)` returns `VehiclesResult(raw, vehicles, dropped, empty_routes, failed_routes)`.
+- `get_vehicles(routes)` returns `VehiclesResult(records, vehicles, dropped, empty_routes, failed_routes)`.
 - `get_predictions_by_stop(stops)` and `get_predictions_by_vehicle(vids)` return
-  `PredictionsResult(raw, predictions, dropped, empty, failed)`.
-- `get_patterns(pids)` returns `PatternsResult(raw, patterns, dropped, empty, failed)`.
+  `PredictionsResult(records, predictions, dropped, empty, failed)`.
+- `get_patterns(pids)` returns `PatternsResult(records, patterns, dropped, empty, failed)`.
 
-Each takes up to 10 IDs and shares one retry loop. Each raises `DailyLimitExceeded`, `KeyRejected`,
-`RequestRejected` or `BusTrackerUnavailable`. Its rules are in
+Each takes up to 10 IDs and shares one retry loop. `records` holds one `RequestRecord` per request sent.
+Each raises `DailyLimitExceeded`, `KeyRejected`, `RequestRejected`, `BusTrackerUnavailable` or
+`UnhandledError`, all `CallError`s carrying the same `records`. Its rules are in
 `docs/design/0002-bus-tracker-client.md` and the module docstrings.
 
 You drive it with one helper, `scripts/verify.py`, which builds the real client (`read_key` plus
@@ -54,7 +55,7 @@ Drive to match:
   client retries up to 4 attempts, so one call can cost 4. Every summary reports `http_requests` (counted by an
   httpx hook): add them up and stop at 10. `bad-key`, `pick-routes` and `pick-stops` cost nothing on the
   real key. A call that returned also checks `requests_counted_by_client_match_sent`: the result's
-  `requests`, which the poller will spend from its budget, equals what the hook counted.
+  `records`, one per request, which the poller will spend from its budget, number what the hook counted.
 
 ## Launch
 
@@ -131,7 +132,7 @@ directory (`${TMPDIR:-/tmp}/verify-chicago-streets/`). Each run of the helper ma
   dropped count, timestamp checks, one sample record, the outcome or exception class and message) and
   the checks. A `predictions` summary also holds each query as sent, without the key.
 - `raw-<n>-http<status>.json`: each body CTA sent, in order, one per attempt that got an answer. These
-  are the result's `raw`, captured by an httpx response hook so they exist on exceptions too.
+  are the `raw` of the result's records, captured by an httpx response hook as well.
 
 The helper checks each body and the summary for the key before writing. A body that holds it is
 replaced by `raw-<n>.WITHHELD` and the run fails `no_key_in_evidence`; a summary that holds it is not

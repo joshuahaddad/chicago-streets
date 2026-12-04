@@ -12,9 +12,12 @@ attempt returns whether any ID is still pending, and tenacity retries on that re
 `Transient` failure (a timeout, a transport error, an HTTP 5xx or 429) or a malformed body, which leave
 every ID asked for pending. The waits double up to `RetrySettings.max_wait`. Attempts stop after
 `RetrySettings.attempts`, or when the next wait would pass the deadline; each attempt's timeout is cut
-to the time left. The call returns what it has, listing the IDs still
-failing with the records of theirs that did parse, unless no ID got any answer (`retry.answered`),
-when it raises `BusTrackerUnavailable`.
+to the time left. Every request sent gets a `RequestRecord` (`records.py`), a timeout included. The call
+returns what it has, with those records, listing the IDs still failing with the records of theirs that
+did parse, unless no ID got any answer (`retry.answered`), when it raises `BusTrackerUnavailable`.
+Every exception that leaves a call is a `CallError` carrying the records. An exception the client
+doesn't expect is a bug, and becomes `UnhandledError`, which keeps its type and frames but not its
+message.
 
 The URL carries the key, and httpx puts the URL in its exception messages, so httpx's exceptions are
 never passed on: retryable ones become a retry, and what is raised is the client's own exception.
@@ -36,27 +39,40 @@ from tenacity import (
     wait_exponential,
 )
 
+from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
+    CallError,
     MalformedResponse,
     RequestRejected,
+    UnhandledError,
 )
-from chicago_streets.ingest.bus_tracker.patterns import PatternsResult, parse_patterns
+from chicago_streets.ingest.bus_tracker.patterns import Pattern, PatternsResult, parse_patterns
 from chicago_streets.ingest.bus_tracker.predictions import (
     Prediction,
     PredictionKey,
     PredictionsResult,
     parse_predictions,
 )
+from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
-from chicago_streets.ingest.bus_tracker.retry import Collected, IdResult, RetrySettings, answered, classify, pending_ids
+from chicago_streets.ingest.bus_tracker.retry import (
+    Collected,
+    IdResult,
+    RetrySettings,
+    Stop,
+    answered,
+    classify,
+    pending_ids,
+)
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
 
 BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
 MAX_IDS = 10  # At most 10 rt or vid (getvehicles), stpid or vid (getpredictions), pid (getpatterns): pp.8, 20, 25.
 KEY_FILE_VARIABLE = "CTA_BUS_TRACKER_KEY_FILE"
 TOO_MANY_REQUESTS = 429  # Retried like a 5xx; any other 4xx means our request was wrong.
+COMMON_PARAMS = {"format": "json", "tmres": "s"}  # Sent on every call, after the call's own (p.6, p.8).
 
 
 class Transient(BusTrackerError):
@@ -76,10 +92,10 @@ def read_key(environ: Mapping[str, str]) -> str:
     """The API key, from the file that `CTA_BUS_TRACKER_KEY_FILE` names.
 
     Raises:
-        BusTrackerError: the variable isn't set. The message names the variable, never a value.
+        ConfigurationError: the variable isn't set. The message names the variable, never a value.
     """
     if KEY_FILE_VARIABLE not in environ:
-        raise BusTrackerError(f"{KEY_FILE_VARIABLE}: not set")
+        raise ConfigurationError(f"{KEY_FILE_VARIABLE}: not set")
     return Path(environ[KEY_FILE_VARIABLE]).read_text().strip()
 
 
@@ -110,15 +126,15 @@ class CTABusAPI:
             ValueError: no routes, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no route got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
 
-        def parse(body: bytes) -> Parsed[Vehicle]:
-            return parse_vehicles(body, polled_at=self._now())
+        def parse(body: bytes, polled_at: datetime) -> Parsed[Vehicle]:
+            return parse_vehicles(body, polled_at=polled_at)
 
         got = self._collect("getvehicles", param="rt", ids=routes, extra={}, parse=parse)
         return VehiclesResult(
-            raw=got.raw,
-            requests=got.requests,
+            records=got.request_records,
             vehicles=got.records,
             dropped=got.dropped,
             empty_routes=got.empty,
@@ -132,6 +148,7 @@ class CTABusAPI:
             ValueError: no stops, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no stop got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         return self._get_predictions("stpid", stops)
 
@@ -142,6 +159,7 @@ class CTABusAPI:
             ValueError: no vehicles, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no vehicle got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         return self._get_predictions("vid", vehicles)
 
@@ -152,11 +170,15 @@ class CTABusAPI:
             ValueError: no pattern IDs, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no pattern got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
-        got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse_patterns)
+
+        def parse(body: bytes, polled_at: datetime) -> Parsed[Pattern]:
+            return parse_patterns(body)
+
+        got = self._collect("getpatterns", param="pid", ids=pids, extra={}, parse=parse)
         return PatternsResult(
-            raw=got.raw,
-            requests=got.requests,
+            records=got.request_records,
             patterns=got.records,
             dropped=got.dropped,
             empty=got.empty,
@@ -166,13 +188,12 @@ class CTABusAPI:
     def _get_predictions(self, by: PredictionKey, ids: tuple[str, ...]) -> PredictionsResult:
         """`getpredictions` asked by `by`. `unixTime=true` makes every time UTC, so no repeated-hour rule applies."""
 
-        def parse(body: bytes) -> Parsed[Prediction]:
+        def parse(body: bytes, polled_at: datetime) -> Parsed[Prediction]:
             return parse_predictions(body, by=by)
 
         got = self._collect("getpredictions", param=by, ids=ids, extra={"unixTime": "true"}, parse=parse)
         return PredictionsResult(
-            raw=got.raw,
-            requests=got.requests,
+            records=got.request_records,
             predictions=got.records,
             dropped=got.dropped,
             empty=got.empty,
@@ -186,25 +207,26 @@ class CTABusAPI:
         param: str,
         ids: tuple[str, ...],
         extra: Mapping[str, str],
-        parse: Callable[[bytes], Parsed[R]],
+        parse: Callable[[bytes, datetime], Parsed[R]],
     ) -> Collected[R]:
         """Up to 10 IDs from `call`, asked by `param`, retrying the IDs that fail and merging the results.
 
         Args:
             extra: query parameters this call adds to the ones every call sends.
-            parse: one body into records, raising MalformedResponse for a body that isn't a response.
+            parse: one body into records, read against `polled_at`, the request's end time (design note
+                0002). Raises MalformedResponse for a body that isn't a response.
 
         Raises:
             ValueError: no IDs, or more than 10.
             DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change.
             BusTrackerUnavailable: no ID got any answer within the attempts and the deadline.
+            UnhandledError: any other exception, a bug.
         """
         if not 0 < len(ids) <= MAX_IDS:
             raise ValueError(f"{param}: {len(ids)} given, 1 to {MAX_IDS} allowed")
         start = self._monotonic()
         settings = self._settings
-        raw: list[bytes] = []
-        sent = 0  # Every request, a timeout included: raw only has the ones that got a body.
+        request_records: list[RequestRecord] = []
         results: dict[str, IdResult[R]] = {}
 
         def elapsed() -> float:
@@ -218,14 +240,10 @@ class CTABusAPI:
 
         def attempt() -> bool:
             """One request for the IDs still pending. Returns whether any is pending after it."""
-            nonlocal sent
             asked = pending_ids(ids, results)
+            request = RequestArgs(call=call, params={param: ",".join(asked), **extra, **COMMON_PARAMS})
             timeout = min(settings.timeout, settings.deadline - elapsed())
-            sent += 1
-            response = self._fetch(call, {param: ",".join(asked), **extra}, timeout=timeout)
-            raw.append(response.content)  # Kept whatever the status, so a 5xx page can be stored too.
-            raise_for_status(response.status_code)
-            outcome = classify(parse(response.content), requested=asked)
+            outcome = self._attempt(request, asked=asked, timeout=timeout, parse=parse, records=request_records)
             results.update(outcome)
             return any(r.status == "pending" for r in outcome.values())
 
@@ -238,22 +256,71 @@ class CTABusAPI:
         try:
             retrying(attempt)
         except RetryError:
-            attempts = retrying.statistics.get("attempt_number", settings.attempts)
             if not any(answered(r) for r in results.values()):
                 # from None: the context would hold httpx's exception, whose message has the URL and the key.
-                raise BusTrackerUnavailable(param=param, ids=ids, attempts=attempts, raw=tuple(raw)) from None
+                raise BusTrackerUnavailable(param=param, ids=ids, records=tuple(request_records)) from None
+        except CallError:
+            raise
+        except Exception as err:
+            # from None: a foreign exception's message, like httpx's, can hold the URL and the key.
+            raise UnhandledError(err, records=tuple(request_records)) from None
         return Collected(
-            raw=tuple(raw),
-            requests=sent,
+            request_records=tuple(request_records),
             records=tuple(record for r in results.values() for record in r.records),
             dropped=sum(r.dropped for r in results.values()),
             empty=tuple(key for key, r in results.items() if r.status == "empty"),
             failed=pending_ids(ids, results),
         )
 
-    def _fetch(self, call: str, params: dict[str, str], *, timeout: float) -> httpx.Response:
-        """One GET. Raises Transient for a timeout or transport error."""
-        query = {"key": self._key, **params, "format": "json", "tmres": "s"}
+    def _attempt[R](
+        self,
+        request: RequestArgs,
+        *,
+        asked: tuple[str, ...],
+        timeout: float,
+        parse: Callable[[bytes, datetime], Parsed[R]],
+        records: list[RequestRecord],
+    ) -> dict[str, IdResult[R]]:
+        """One request: each asked ID's result. Appends the request's record to `records`, whatever happens.
+
+        Raises:
+            Transient, MalformedResponse: for tenacity to retry.
+            DailyLimitExceeded, KeyRejected, RequestRejected: an answer a retry won't change, with `records`.
+            Any other exception, a bug, for `_collect` to wrap in UnhandledError.
+        """
+        started = self._now()
+        response: httpx.Response | None = None
+        ended: datetime | None = None
+        error: str | None = None
+        try:
+            response = self._fetch(request.call, request.params, timeout=timeout)
+            ended = self._now()
+            stop = stop_for_status(response.status_code)
+            outcome = stop if stop is not None else classify(parse(response.content, ended), requested=asked)
+            if isinstance(outcome, Stop):
+                error = outcome.error.__name__
+        except Exception as err:
+            # A foreign exception is a bug: the call stops with UnhandledError, so the record names that.
+            error = type(err).__name__ if isinstance(err, BusTrackerError) else UnhandledError.__name__
+            raise
+        finally:
+            records.append(
+                RequestRecord(
+                    request=request,
+                    raw=None if response is None else response.content,  # Kept whatever the status.
+                    http_status=None if response is None else response.status_code,
+                    error=error,
+                    request_start_time=started,
+                    request_end_time=self._now() if ended is None else ended,
+                )
+            )
+        if isinstance(outcome, Stop):
+            raise outcome.error(f"bus tracker: {outcome.message}", records=tuple(records))
+        return outcome
+
+    def _fetch(self, call: str, params: Mapping[str, str], *, timeout: float) -> httpx.Response:
+        """One GET, with the key added to `params`. Raises Transient for a timeout or transport error."""
+        query = {"key": self._key, **params}
         try:
             return self._http.get(f"{BASE_URL}/{call}", params=query, timeout=timeout)
         except httpx.HTTPError:
@@ -261,9 +328,14 @@ class CTABusAPI:
             raise Transient("request: no response (timeout or transport error)") from None
 
 
-def raise_for_status(status: int) -> None:
-    """Raise Transient for an HTTP 5xx or 429, and RequestRejected for any other 4xx."""
+def stop_for_status(status: int) -> Stop | None:
+    """A stop with RequestRejected for an HTTP 4xx other than 429, or None to read the body.
+
+    Raises:
+        Transient: an HTTP 5xx or 429, which a retry can change.
+    """
     if status >= 500 or status == TOO_MANY_REQUESTS:
         raise Transient(f"HTTP {status}")
     if status >= 400:
-        raise RequestRejected(f"HTTP {status}")
+        return Stop(error=RequestRejected, message=f"HTTP {status}")
+    return None

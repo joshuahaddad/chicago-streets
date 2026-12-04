@@ -2,23 +2,29 @@
 
 import json
 import traceback
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from conftest import FIXTURES, NO_DATA, SERVER_ERROR
 
+from chicago_streets.errors import ConfigurationError
+from chicago_streets.ingest.bus_tracker import client as client_module
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key, utc_now
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
+    CallError,
     DailyLimitExceeded,
     KeyRejected,
     RequestRejected,
+    UnhandledError,
 )
+from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
+START = datetime(2026, 11, 20, 14, 16, 0)  # Our wall clock when the fake monotonic clock reads 0.
 
 
 def vehicle_json(vid, rt):
@@ -53,14 +59,18 @@ def answer(*vehicles, errors=()):
 
 
 class Clock:
-    """A monotonic clock that only moves when the client sleeps or a request takes time."""
+    """A clock that only moves when the client sleeps or a request takes time. `now` is the same clock as UTC."""
 
-    def __init__(self):
+    def __init__(self, start=START):
+        self.start = start
         self.t = 0.0
         self.slept = []
 
     def monotonic(self):
         return self.t
+
+    def now(self):
+        return self.start + timedelta(seconds=self.t)
 
     def sleep(self, seconds):
         self.slept.append(seconds)
@@ -74,6 +84,7 @@ class Script:
         self.clock = clock
         self.responses = list(responses)
         self.requests = []
+        self.sent = {}
 
     def __call__(self, request):
         self.requests.append(request)
@@ -81,10 +92,16 @@ class Script:
         if isinstance(step, Exception):
             self.clock.t += 5.0  # a timeout uses the whole timeout
             raise step
+        self.sent[len(self.requests) - 1] = step
         return step
 
     def routes_asked(self):
         return [r.url.params["rt"] for r in self.requests]
+
+
+def request_body(script, n):
+    """The body the script answered its nth request with."""
+    return script.sent[n].content
 
 
 def api(script, clock, **settings):
@@ -93,7 +110,7 @@ def api(script, clock, **settings):
         http=http,
         key=KEY,
         settings=RetrySettings(**settings),
-        now=lambda: datetime(2026, 11, 20, 14, 16, 0),
+        now=clock.now,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
     )
@@ -110,7 +127,16 @@ def test_a_call_that_works_first_time_asks_once_with_every_parameter():
     assert dict(request.url.params) == {"key": KEY, "rt": "22,36", "format": "json", "tmres": "s"}
     assert [v.vid for v in result.vehicles] == ["1", "2"]
     assert (result.empty_routes, result.failed_routes, result.dropped) == ((), (), 0)
-    assert (len(result.raw), result.requests) == (1, 1)
+    assert result.records == (
+        RequestRecord(
+            request=RequestArgs(call="getvehicles", params={"rt": "22,36", "format": "json", "tmres": "s"}),
+            raw=request_body(script, 0),
+            http_status=200,
+            error=None,
+            request_start_time=START,
+            request_end_time=START,
+        ),
+    )
 
 
 def test_only_pending_routes_are_asked_again_and_the_results_merge():
@@ -126,7 +152,7 @@ def test_only_pending_routes_are_asked_again_and_the_results_merge():
     assert script.routes_asked() == ["22,36,8", "36"]
     assert sorted(v.vid for v in result.vehicles) == ["1", "2"]
     assert (result.empty_routes, result.failed_routes) == (("8",), ())
-    assert (len(result.raw), result.requests) == (2, 2)
+    assert [r.request.params["rt"] for r in result.records] == ["22,36,8", "36"]
 
 
 def test_a_retried_route_replaces_its_earlier_vehicles_rather_than_duplicating_them():
@@ -160,17 +186,23 @@ def test_a_throttled_call_backs_off_before_asking_again():
 
     assert clock.slept == [1.0, 2.0]
     assert [v.vid for v in result.vehicles] == ["1"]
-    assert result.requests == 3
+    assert [r.http_status for r in result.records] == [429, 429, 200]
 
 
-def test_every_request_sent_is_counted_timeouts_included():
-    # The poller counts these against the daily budget; raw holds only the attempts that got a body.
+def test_every_request_sent_gets_a_record_timeouts_included():
+    # Design note 0002: N requests sent, N records. The poller counts them against the daily budget.
     clock = Clock()
-    script = Script(clock, httpx.ReadTimeout("timed out"), httpx.Response(503), answer(("1", "22")))
+    down = httpx.Response(503, content=b"<html>503</html>")
+    script = Script(clock, httpx.ReadTimeout("timed out"), down, answer(("1", "22")))
 
     result = api(script, clock, deadline=60.0).get_vehicles(("22",))
 
-    assert (result.requests, len(result.raw)) == (3, 2)
+    timeout, unavailable, ok = result.records
+    assert (timeout.raw, timeout.http_status, timeout.error) == (None, None, "Transient")
+    assert (timeout.request_start_time, timeout.request_end_time) == (START, START + timedelta(seconds=5))
+    assert (unavailable.raw, unavailable.http_status, unavailable.error) == (b"<html>503</html>", 503, "Transient")
+    assert (ok.raw, ok.http_status, ok.error) == (request_body(script, 2), 200, None)
+    assert len(script.requests) == 3
 
 
 def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_returned():
@@ -182,7 +214,7 @@ def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_retu
 
     assert [v.vid for v in result.vehicles] == ["1"]
     assert result.failed_routes == ("36",)
-    assert len(script.requests) == 4
+    assert len(script.requests) == len(result.records) == 4
 
 
 def test_a_route_still_dropping_a_record_returns_its_valid_vehicles_even_alone():
@@ -208,7 +240,7 @@ def test_a_route_with_only_server_errors_is_no_answer_and_raises_unavailable():
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
 
-def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
+def test_no_route_succeeding_raises_unavailable_with_a_record_for_every_request():
     clock = Clock()
     down = httpx.Response(503, content=b"<html>503</html>")
     script = Script(clock, down, httpx.ReadTimeout("timed out"), down, down)
@@ -217,8 +249,13 @@ def test_no_route_succeeding_raises_unavailable_with_the_bodies_received():
         api(script, clock, deadline=60.0).get_vehicles(("22",))
 
     assert (raised.value.param, raised.value.ids) == ("rt", ("22",))
-    assert raised.value.attempts == 4
-    assert raised.value.raw == (b"<html>503</html>", b"<html>503</html>", b"<html>503</html>")
+    assert isinstance(raised.value, CallError)
+    assert [(r.raw, r.http_status) for r in raised.value.records] == [
+        (b"<html>503</html>", 503),
+        (None, None),
+        (b"<html>503</html>", 503),
+        (b"<html>503</html>", 503),
+    ]
 
 
 def test_the_deadline_stops_retrying_before_the_next_poll():
@@ -226,11 +263,11 @@ def test_the_deadline_stops_retrying_before_the_next_poll():
     timeout = httpx.ReadTimeout("timed out")
     script = Script(clock, timeout, timeout, timeout, timeout)
 
-    with pytest.raises(BusTrackerUnavailable):
+    with pytest.raises(BusTrackerUnavailable) as raised:
         api(script, clock, timeout=5.0, deadline=12.0).get_vehicles(("22",))
 
     # 5 s timeout, wait 1 s, 5 s timeout: 11 s. A 2 s wait would pass 12 s, so no third attempt.
-    assert len(script.requests) == 2
+    assert len(script.requests) == len(raised.value.records) == 2
     assert clock.t <= 12.0
 
 
@@ -277,14 +314,29 @@ def test_a_malformed_body_is_retried():
         (httpx.Response(404), RequestRejected),
     ],
 )
-def test_a_final_answer_raises_without_retrying(response, raised):
+def test_a_final_answer_stops_at_once_carrying_its_record(response, raised):
     clock = Clock()
     script = Script(clock, response)
 
-    with pytest.raises(raised):
+    with pytest.raises(raised) as stopped:
         api(script, clock).get_vehicles(("22",))
 
+    assert isinstance(stopped.value, CallError)
     assert len(script.requests) == 1
+    (record,) = stopped.value.records
+    assert (record.http_status, record.error) == (response.status_code, raised.__name__)
+
+
+def test_a_final_answer_after_retries_carries_every_record_so_far():
+    clock = Clock()
+    limit = answer(errors=[("Transaction limit for current day has been exceeded.", None)])
+    script = Script(clock, httpx.ReadTimeout("timed out"), httpx.Response(503), limit, answer(("1", "22")))
+
+    with pytest.raises(DailyLimitExceeded) as stopped:
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert [r.error for r in stopped.value.records] == ["Transient", "Transient", "DailyLimitExceeded"]
+    assert len(script.requests) == 3  # The fourth answer is never asked for.
 
 
 def test_too_many_or_no_routes_is_refused_before_any_request():
@@ -312,6 +364,70 @@ def test_the_key_never_appears_in_an_exception(failure):
     assert KEY not in "".join(traceback.format_exception(raised.value))
 
 
+def test_a_report_made_during_the_request_is_read_against_the_requests_end_in_the_repeated_hour():
+    # Design note 0002: polled_at is the request's end time. On 2026-11-01, 01:00-02:00 Chicago time
+    # happens twice; this request is in the second pass (CST, UTC-6), from 07:30:00 to 07:30:03 UTC.
+    # The bus reports at 01:30:02 local while the request is in flight. Against the start, 07:30:00, the
+    # rule would take the first pass's reading, 06:30:02: an hour early.
+    clock = Clock(start=datetime(2026, 11, 1, 7, 30, 0))
+
+    def answers_after_3_seconds(request):
+        clock.t += 3.0
+        report = vehicle_json("1", "22") | {"tmstmp": "20261101 01:30:02"}
+        return httpx.Response(200, json={"bustime-response": {"vehicle": [report]}})
+
+    http = httpx.Client(transport=httpx.MockTransport(answers_after_3_seconds))
+    client = CTABusAPI(
+        http=http, key=KEY, settings=RetrySettings(), now=clock.now, monotonic=clock.monotonic, sleep=clock.sleep
+    )
+
+    result = client.get_vehicles(("22",))
+
+    (vehicle,) = result.vehicles
+    (record,) = result.records
+    assert record.request_end_time == datetime(2026, 11, 1, 7, 30, 3)
+    assert vehicle.tmstmp == datetime(2026, 11, 1, 7, 30, 2)
+
+
+BUG_MESSAGE = "a message the client must not keep"
+
+
+def test_an_unexpected_exception_stops_the_call_as_unhandled_error_without_its_message(monkeypatch):
+    def broken_parser(body, polled_at):
+        raise KeyError(BUG_MESSAGE)
+
+    monkeypatch.setattr(client_module, "parse_vehicles", broken_parser)
+    clock = Clock()
+    script = Script(clock, httpx.Response(503), answer(("1", "22")))
+
+    with pytest.raises(UnhandledError) as stopped:
+        api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    err = stopped.value
+    assert isinstance(err, CallError)
+    assert len(script.requests) == 2  # A bug isn't retried.
+    assert [(r.http_status, r.error) for r in err.records] == [(503, "Transient"), (200, "UnhandledError")]
+    assert err.original == "KeyError"
+    assert any("broken_parser" in frame for frame in err.frames)  # The frames say where it failed.
+    assert BUG_MESSAGE not in "".join(traceback.format_exception(err))
+    assert (err.__cause__, err.__suppress_context__) == (None, True)
+
+
+def test_the_key_never_appears_in_an_unhandled_error_or_its_records():
+    # httpx.InvalidURL isn't an httpx.HTTPError, so _fetch doesn't turn it into a retry.
+    failure = httpx.InvalidURL("bad URL: https://www.ctabustracker.com/bustime/api/v3/getvehicles?key=" + KEY)
+    clock = Clock()
+    script = Script(clock, failure)
+
+    with pytest.raises(UnhandledError) as stopped:
+        api(script, clock).get_vehicles(("22",))
+
+    (record,) = stopped.value.records
+    assert (record.raw, record.http_status, record.error) == (None, None, "UnhandledError")
+    assert KEY not in "".join(traceback.format_exception(stopped.value))
+    assert KEY not in repr(stopped.value.records)
+
+
 def test_the_key_is_read_from_the_file_the_environment_names(tmp_path):
     key_file = tmp_path / "bus-tracker.key"
     key_file.write_text(KEY + "\n")
@@ -319,9 +435,11 @@ def test_the_key_is_read_from_the_file_the_environment_names(tmp_path):
     assert read_key({"CTA_BUS_TRACKER_KEY_FILE": str(key_file)}) == KEY
 
 
-def test_a_missing_key_setting_names_the_variable_not_a_value():
-    with pytest.raises(BusTrackerError, match="CTA_BUS_TRACKER_KEY_FILE"):
+def test_a_missing_key_setting_is_a_configuration_error_naming_the_variable():
+    with pytest.raises(ConfigurationError, match="CTA_BUS_TRACKER_KEY_FILE") as raised:
         read_key({})
+
+    assert not isinstance(raised.value, BusTrackerError)  # Raised before any request: nothing Bus Tracker said.
 
 
 def test_our_clock_is_timezone_naive_utc():
@@ -406,7 +524,12 @@ def test_predictions_by_stop_ask_by_stpid_in_unix_time():
     }
     assert [(p.stpid, p.prdctdn) for p in result.predictions] == [("9101", "DUE"), ("9101", "11")]
     assert (result.empty, result.failed, result.dropped) == (("999999",), (), 0)
-    assert (len(result.raw), result.requests) == (1, 1)
+    assert [r.request for r in result.records] == [
+        RequestArgs(
+            call="getpredictions",
+            params={"stpid": "9101,999999", "unixTime": "true", "format": "json", "tmres": "s"},
+        )
+    ]
 
 
 def test_predictions_by_vehicle_ask_by_vid():
@@ -485,7 +608,7 @@ def test_patterns_ask_by_pid():
     assert str(request.url).startswith("https://www.ctabustracker.com/bustime/api/v3/getpatterns?")
     assert dict(request.url.params) == {"key": KEY, "pid": "9001,99999999", "format": "json", "tmres": "s"}
     assert [p.pid for p in result.patterns] == [9001]
-    assert (result.empty, result.failed, result.dropped, result.requests) == (("99999999",), (), 0, 1)
+    assert (result.empty, result.failed, result.dropped, len(result.records)) == (("99999999",), (), 0, 1)
 
 
 def test_a_pattern_with_a_malformed_point_is_asked_for_again():

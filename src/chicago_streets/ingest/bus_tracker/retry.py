@@ -1,9 +1,10 @@
 """The retry decisions: what each of CTA's answers means for each ID asked, as plain functions and data.
 
-`classify` turns one parsed attempt into a result per ID, or raises for a message that won't change
-on retry. Every message the client knows is in the tables below; any other raises `RequestRejected`,
-so a new one is added here rather than retried. `RetrySettings` bounds the attempts; `CTABusAPI`
-runs them.
+`classify` turns one parsed attempt into a result per ID, or a `Stop` for a message that won't change
+on retry. Every message the client knows is in the tables below; any other stops the call with
+`RequestRejected`, so a new one is added here rather than retried. `Stop` names the exception and
+`CTABusAPI` raises it, since only the client holds the call's request records. `RetrySettings` bounds
+the attempts; `CTABusAPI` runs them.
 """
 
 from collections.abc import Mapping
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from chicago_streets.ingest.bus_tracker.errors import DailyLimitExceeded, KeyRejected, RequestRejected
+from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.response import Parsed
 
 # The messages from the v3 guide's error table (pp.48-49) that the client acts on, as CTA sends them.
@@ -35,27 +37,35 @@ class IdResult[R]:
     dropped: int
 
 
-def raise_if_final(msg: str) -> None:
-    """Raise for a message that a retry won't change. Known retryable or empty messages return."""
+@dataclass(frozen=True, kw_only=True)
+class Stop:
+    """An answer a retry won't change: the call stops, and the client raises `error` with `message`."""
+
+    error: type[DailyLimitExceeded | KeyRejected | RequestRejected]
+    message: str
+
+
+def stop_for(msg: str) -> Stop | None:
+    """The stop for a message that a retry won't change, or None for a known retryable or empty message."""
     if msg == DAILY_LIMIT:
-        raise DailyLimitExceeded(f"bus tracker: {msg}")
+        return Stop(error=DailyLimitExceeded, message=msg)
     if msg in KEY_MESSAGES:
-        raise KeyRejected(f"bus tracker: {msg}")
+        return Stop(error=KeyRejected, message=msg)
     if msg not in (NO_DATA, SERVER_ERROR):
-        raise RequestRejected(msg)
+        return Stop(error=RequestRejected, message=msg)
+    return None
 
 
-def classify[R](attempt: Parsed[R], *, requested: tuple[str, ...]) -> dict[str, IdResult[R]]:
-    """Each requested ID's result from one parsed attempt.
+def classify[R](attempt: Parsed[R], *, requested: tuple[str, ...]) -> dict[str, IdResult[R]] | Stop:
+    """Each requested ID's result from one parsed attempt, or a `Stop` for a message a retry won't change.
 
     A server error naming no ID, or a dropped record whose ID can't be read, leaves every ID pending:
     we can't tell which one it was about.
-
-    Raises:
-        DailyLimitExceeded, KeyRejected, RequestRejected: a message that a retry won't change.
     """
     for error in attempt.errors:
-        raise_if_final(error.msg)
+        stop = stop_for(error.msg)
+        if stop is not None:
+            return stop
     all_pending = None in attempt.dropped_ids or any(e.msg == SERVER_ERROR and e.about is None for e in attempt.errors)
     failing = {e.about for e in attempt.errors if e.msg == SERVER_ERROR}
     empty = {e.about for e in attempt.errors if e.msg == NO_DATA}
@@ -107,15 +117,13 @@ class RetrySettings:
 
 @dataclass(frozen=True, kw_only=True)
 class Collected[R]:
-    """What the retry loop gathered for one call: the bodies, the records, and each ID's final status.
+    """What the retry loop gathered for one call: a record per request, the parsed records, and each ID's status.
 
-    `raw` holds every body received, one per attempt that got an answer. `requests` counts every request
-    sent, a timeout included, for the poller's daily budget. `failed` are the IDs still pending when
-    attempts ran out; their records that did parse are in `records`.
+    `request_records` holds one `RequestRecord` for every request sent, a timeout included. `failed` are
+    the IDs still pending when attempts ran out; their records that did parse are in `records`.
     """
 
-    raw: tuple[bytes, ...]
-    requests: int
+    request_records: tuple[RequestRecord, ...]
     records: tuple[R, ...]
     dropped: int
     empty: tuple[str, ...]

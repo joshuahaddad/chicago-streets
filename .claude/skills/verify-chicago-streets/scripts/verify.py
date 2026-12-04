@@ -220,7 +220,7 @@ def vehicles_summary(result: Any, traffic: Traffic, polled_at: datetime) -> dict
     sample = result.vehicles[0] if result.vehicles else None
     sent = {r.get("vid"): r.get("tmstmp") for body in raw for r in body}
     return {
-        "attempts_with_a_body": len(result.raw),
+        "attempts_with_a_body": sum(r.raw is not None for r in result.records),
         "vehicles_per_route": dict(per_route),
         "pids_seen": sorted({str(v.pid) for v in result.vehicles}),
         "empty_routes": list(result.empty_routes),
@@ -261,8 +261,8 @@ def vehicles(args: argparse.Namespace) -> bool:
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
     if outcome == "returned":
-        # The client's own count, which the poller will spend from the budget, against the hook's.
-        checks["requests_counted_by_client_match_sent"] = result.requests == traffic.requests
+        # The client's records, one per request, which the poller will spend from the budget, against the hook's count.
+        checks["requests_counted_by_client_match_sent"] = len(result.records) == traffic.requests
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
@@ -305,7 +305,7 @@ def predictions(args: argparse.Namespace) -> bool:
         sample = result.predictions[0] if result.predictions else None
         summary |= {
             "query_sent_without_key": traffic.params,
-            "attempts_with_a_body": len(result.raw),
+            "attempts_with_a_body": sum(r.raw is not None for r in result.records),
             "predictions_per_id": dict(per_id),
             "empty": list(result.empty),
             "failed": list(result.failed),
@@ -337,8 +337,8 @@ def predictions(args: argparse.Namespace) -> bool:
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
     if outcome == "returned":
-        # The client's own count, which the poller will spend from the budget, against the hook's.
-        checks["requests_counted_by_client_match_sent"] = result.requests == traffic.requests
+        # The client's records, one per request, which the poller will spend from the budget, against the hook's count.
+        checks["requests_counted_by_client_match_sent"] = len(result.records) == traffic.requests
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
@@ -377,7 +377,7 @@ def patterns(args: argparse.Namespace) -> bool:
         raw = raw_records(traffic, "ptr")
         summary |= {
             "query_sent_without_key": traffic.params,
-            "attempts_with_a_body": len(result.raw),
+            "attempts_with_a_body": sum(r.raw is not None for r in result.records),
             "patterns": [
                 {
                     "pid": p.pid,
@@ -408,8 +408,8 @@ def patterns(args: argparse.Namespace) -> bool:
     elif isinstance(result, BusTrackerError):
         summary["message"] = str(result)
     if outcome == "returned":
-        # The client's own count, which the poller will spend from the budget, against the hook's.
-        checks["requests_counted_by_client_match_sent"] = result.requests == traffic.requests
+        # The client's records, one per request, which the poller will spend from the budget, against the hook's count.
+        checks["requests_counted_by_client_match_sent"] = len(result.records) == traffic.requests
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
