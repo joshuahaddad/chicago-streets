@@ -6,6 +6,7 @@ call sent, so the caller can log, store and count them (docs/design/0002-bus-tra
 """
 
 import traceback
+from typing import Any
 
 from chicago_streets.errors import ChicagoStreetsError
 from chicago_streets.ingest.bus_tracker.records import RequestRecord
@@ -20,9 +21,13 @@ class MalformedResponse(BusTrackerError):
 
 
 class CallError(BusTrackerError):
-    """A call stopped: the base of every exception that leaves a call. Carries the call's request records."""
+    """A call stopped: the base of every exception that leaves a call. Carries the call's request records.
 
-    def __init__(self, message: str, *, records: tuple[RequestRecord, ...]) -> None:
+    The records' `parsed` type is `Any`: an exception is caught by its class, which doesn't say which call
+    raised it. The caller knows which call it made.
+    """
+
+    def __init__(self, message: str, *, records: tuple[RequestRecord[Any], ...]) -> None:
         super().__init__(message)
         self.records = records
 
@@ -51,7 +56,7 @@ class BusTrackerUnavailable(CallError):
     every request sent, so they can still be stored. Never the URL, which holds the key.
     """
 
-    def __init__(self, *, param: str, ids: tuple[str, ...], records: tuple[RequestRecord, ...]) -> None:
+    def __init__(self, *, param: str, ids: tuple[str, ...], records: tuple[RequestRecord[Any], ...]) -> None:
         super().__init__(f"{param}: no answer for {', '.join(ids)} after {len(records)} attempts", records=records)
         self.param = param
         self.ids = ids
@@ -66,7 +71,7 @@ class UnhandledError(CallError):
     the failing record's `raw` and `request_end_time` to the parser locally.
     """
 
-    def __init__(self, original: Exception, *, records: tuple[RequestRecord, ...]) -> None:
+    def __init__(self, original: Exception, *, records: tuple[RequestRecord[Any], ...]) -> None:
         self.original = type(original).__name__
         self.frames = tuple(traceback.format_tb(original.__traceback__))
         super().__init__(f"unhandled {self.original}, its message not kept:\n{''.join(self.frames)}", records=records)

@@ -123,7 +123,7 @@ class Collected[R]:
     the IDs still pending when attempts ran out; their records that did parse are in `records`.
     """
 
-    request_records: tuple[RequestRecord, ...]
+    request_records: tuple[RequestRecord[R], ...]
     records: tuple[R, ...]
     dropped: int
     empty: tuple[str, ...]
