@@ -11,16 +11,16 @@ pending and is tried again on the next pass. Once it has been delivered `MAX_DEL
 moved to `DEAD_STREAM` with its error's class name, so one entry that can never be written doesn't
 block the ones behind it.
 
-`encode` writes a request as JSON: the body as base64, times and dates as ISO strings. `decode`
-reads it back. The Redis client must not decode responses: entries are read as bytes.
+`encode` writes a request as JSON: the body as base64, its times as ISO strings, and each vehicle as
+`Vehicle.to_json_stored` writes it. `decode` reads it back. The Redis client must not decode responses:
+entries are read as bytes.
 """
 
 import base64
-import dataclasses
 import json
 import logging
-from datetime import date, datetime
-from typing import Any, cast
+from datetime import datetime
+from typing import cast
 from uuid import UUID
 
 import psycopg
@@ -53,11 +53,10 @@ def encode(polled: PolledRequest) -> str:
             "raw": None if record.raw is None else base64.b64encode(record.raw).decode(),
             "http_status": record.http_status,
             "error": record.error,
-            "request_start_time": record.request_start_time,
-            "request_end_time": record.request_end_time,
-            "parsed": [dataclasses.asdict(vehicle) for vehicle in record.parsed],
-        },
-        default=lambda value: value.isoformat(),  # The datetimes, and a vehicle's service date.
+            "request_start_time": record.request_start_time.isoformat(),
+            "request_end_time": record.request_end_time.isoformat(),
+            "parsed": [vehicle.to_json_stored() for vehicle in record.parsed],
+        }
     )
 
 
@@ -78,21 +77,8 @@ def decode(data: bytes | str) -> PolledRequest:
             error=entry["error"],
             request_start_time=datetime.fromisoformat(entry["request_start_time"]),
             request_end_time=datetime.fromisoformat(entry["request_end_time"]),
-            parsed=tuple(vehicle_from_json(vehicle) for vehicle in entry["parsed"]),
+            parsed=tuple(Vehicle.from_json_stored(vehicle) for vehicle in entry["parsed"]),
         ),
-    )
-
-
-def vehicle_from_json(fields: dict[str, Any]) -> Vehicle:
-    """A vehicle from `encode`'s JSON: its fields as written, with the times and service date read from ISO."""
-    srvtmstmp, stsd = fields["srvtmstmp"], fields["stsd"]
-    return Vehicle(
-        **fields
-        | {
-            "tmstmp": datetime.fromisoformat(fields["tmstmp"]),
-            "srvtmstmp": None if srvtmstmp is None else datetime.fromisoformat(srvtmstmp),
-            "stsd": None if stsd is None else date.fromisoformat(stsd),
-        }
     )
 
 

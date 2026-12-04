@@ -4,7 +4,7 @@ import dataclasses
 
 import psycopg
 import pytest
-from conftest import polled, vehicle
+from conftest import EVERY_FIELD, polled, vehicle
 from redis import ResponseError
 
 from chicago_streets.ingest.stream import (
@@ -46,17 +46,7 @@ def positions(conn):
 
 
 def test_a_request_survives_the_stream_encoding_unchanged():
-    every_field = vehicle(
-        srvtmstmp="20261120 08:15:31",
-        zone="Z1",
-        stopid="1234",
-        stopstatus=1,
-        timepointid=5,
-        sequence=7,
-        gtfsseq=8,
-        blk=9,
-    )
-    request = polled(every_field)
+    request = polled(vehicle(**EVERY_FIELD))
     (parsed,) = request.record.parsed
     assert [f.name for f in dataclasses.fields(parsed) if getattr(parsed, f.name) is None] == []
 

@@ -60,6 +60,19 @@ def vehicle(**overrides):
     return {k: (None if v is JSON_NULL else v) for k, v in record.items() if v is not None}
 
 
+# The optional vehicle fields the default leaves out, so a vehicle built with these has no field None.
+EVERY_FIELD = {
+    "srvtmstmp": "20261120 08:15:31",
+    "zone": "Z1",
+    "stopid": "1234",
+    "stopstatus": 1,
+    "timepointid": 5,
+    "sequence": 7,
+    "gtfsseq": 8,
+    "blk": 9,
+}
+
+
 def body(*vehicles, errors=()):
     response = {}
     if vehicles:
