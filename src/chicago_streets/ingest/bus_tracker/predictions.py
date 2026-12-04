@@ -101,7 +101,7 @@ class PredictionsResult:
     `empty` and `failed` are stop IDs or vehicle IDs, whichever the call asked by; otherwise as `VehiclesResult`.
     """
 
-    records: tuple[RequestRecord, ...]
+    records: tuple[RequestRecord[Prediction], ...]
     predictions: tuple[Prediction, ...]
     dropped: int
     empty: tuple[str, ...]

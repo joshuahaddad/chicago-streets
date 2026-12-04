@@ -12,7 +12,8 @@ attempt returns whether any ID is still pending, and tenacity retries on that re
 `Transient` failure (a timeout, a transport error, an HTTP 5xx or 429) or a malformed body, which leave
 every ID asked for pending. The waits double up to `RetrySettings.max_wait`. Attempts stop after
 `RetrySettings.attempts`, or when the next wait would pass the deadline; each attempt's timeout is cut
-to the time left. Every request sent gets a `RequestRecord` (`records.py`), a timeout included. The call
+to the time left. Every request sent gets a `RequestRecord` (`records.py`), a timeout included, holding
+the records its body parsed into. The call
 returns what it has, with those records, listing the IDs still failing with the records of theirs that
 did parse, unless no ID got any answer (`retry.answered`), when it raises `BusTrackerUnavailable`.
 Every exception that leaves a call is a `CallError` carrying the records. An exception the client
@@ -226,7 +227,7 @@ class CTABusAPI:
             raise ValueError(f"{param}: {len(ids)} given, 1 to {MAX_IDS} allowed")
         start = self._monotonic()
         settings = self._settings
-        request_records: list[RequestRecord] = []
+        request_records: list[RequestRecord[R]] = []
         results: dict[str, IdResult[R]] = {}
 
         def elapsed() -> float:
@@ -279,7 +280,7 @@ class CTABusAPI:
         asked: tuple[str, ...],
         timeout: float,
         parse: Callable[[bytes, datetime], Parsed[R]],
-        records: list[RequestRecord],
+        records: list[RequestRecord[R]],
     ) -> dict[str, IdResult[R]]:
         """One request: each asked ID's result. Appends the request's record to `records`, whatever happens.
 
@@ -292,11 +293,16 @@ class CTABusAPI:
         response: httpx.Response | None = None
         ended: datetime | None = None
         error: str | None = None
+        parsed: Parsed[R] | None = None
         try:
             response = self._fetch(request.call, request.params, timeout=timeout)
             ended = self._now()
             stop = stop_for_status(response.status_code)
-            outcome = stop if stop is not None else classify(parse(response.content, ended), requested=asked)
+            if stop is None:
+                parsed = parse(response.content, ended)
+                outcome = classify(parsed, requested=asked)
+            else:
+                outcome = stop
             if isinstance(outcome, Stop):
                 error = outcome.error.__name__
         except Exception as err:
@@ -312,6 +318,7 @@ class CTABusAPI:
                     error=error,
                     request_start_time=started,
                     request_end_time=self._now() if ended is None else ended,
+                    parsed=() if parsed is None else parsed.records,
                 )
             )
         if isinstance(outcome, Stop):

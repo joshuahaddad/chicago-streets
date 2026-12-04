@@ -108,6 +108,17 @@ def new_run_dir(name: str) -> Path:
     return run_dir
 
 
+def parsed_checks(records, rows):
+    """Each record's `parsed` against the result: every row returned came from some request's parsed rows."""
+    parsed = [row for record in records for row in record.parsed]
+    return {
+        "every_row_returned_is_on_a_record": all(row in parsed for row in rows),
+        # The result groups rows by ID in the order asked; `parsed` keeps the body's order. Compare as multisets.
+        "one_request_parsed_exactly_the_rows_returned": len(records) != 1
+        or Counter(records[0].parsed) == Counter(rows),
+    }
+
+
 def write_evidence(run_dir: Path, summary: dict[str, Any], traffic: Traffic, keys: tuple[str, ...]) -> bool:
     """Write the raw bodies and the summary, unless one holds a key. Returns whether nothing held a key."""
     clean = True
@@ -263,6 +274,7 @@ def vehicles(args: argparse.Namespace) -> bool:
     if outcome == "returned":
         # The client's records, one per request, which the poller will spend from the budget, against the hook's count.
         checks["requests_counted_by_client_match_sent"] = len(result.records) == traffic.requests
+        checks |= parsed_checks(result.records, result.vehicles)
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
@@ -339,6 +351,7 @@ def predictions(args: argparse.Namespace) -> bool:
     if outcome == "returned":
         # The client's records, one per request, which the poller will spend from the budget, against the hook's count.
         checks["requests_counted_by_client_match_sent"] = len(result.records) == traffic.requests
+        checks |= parsed_checks(result.records, result.predictions)
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 
@@ -410,6 +423,7 @@ def patterns(args: argparse.Namespace) -> bool:
     if outcome == "returned":
         # The client's records, one per request, which the poller will spend from the budget, against the hook's count.
         checks["requests_counted_by_client_match_sent"] = len(result.records) == traffic.requests
+        checks |= parsed_checks(result.records, result.patterns)
     summary |= {"http_requests": traffic.requests, "checks": checks}
     return write_evidence(run_dir, summary, traffic, (key,))
 

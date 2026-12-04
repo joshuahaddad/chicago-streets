@@ -110,7 +110,7 @@ class VehiclesResult:
     their vehicles that did parse are in `vehicles`.
     """
 
-    records: tuple[RequestRecord, ...]
+    records: tuple[RequestRecord[Vehicle], ...]
     vehicles: tuple[Vehicle, ...]
     dropped: int
     empty_routes: tuple[str, ...]

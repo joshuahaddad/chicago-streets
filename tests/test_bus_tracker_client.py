@@ -135,6 +135,7 @@ def test_a_call_that_works_first_time_asks_once_with_every_parameter():
             error=None,
             request_start_time=START,
             request_end_time=START,
+            parsed=tuple(result.vehicles),
         ),
     )
 
@@ -165,6 +166,49 @@ def test_a_retried_route_replaces_its_earlier_vehicles_rather_than_duplicating_t
 
     assert sorted(v.vid for v in result.vehicles) == ["2", "3"]
     assert result.dropped == 0
+
+
+def test_each_request_record_carries_the_vehicles_its_body_parsed():
+    # Design note 0004: the stream entry is the request's record, parsed once in the client (#4).
+    clock = Clock()
+    bad = vehicle_json("3", "36") | {"lat": "north"}
+    first = httpx.Response(200, json={"bustime-response": {"vehicle": [vehicle_json("2", "36"), bad]}})
+    script = Script(clock, first, answer(("2", "36"), ("3", "36")))
+
+    result = api(script, clock).get_vehicles(("36",))
+
+    assert [[v.vid for v in r.parsed] for r in result.records] == [["2"], ["2", "3"]]
+
+
+def test_vehicles_parsed_before_a_final_answer_are_kept_on_their_records():
+    clock = Clock()
+    limit = answer(errors=[("Transaction limit for current day has been exceeded.", None)])
+    script = Script(clock, answer(("1", "22"), errors=[(SERVER_ERROR, "36")]), limit)
+
+    with pytest.raises(DailyLimitExceeded) as stopped:
+        api(script, clock, deadline=60.0).get_vehicles(("22", "36"))
+
+    assert [[v.vid for v in r.parsed] for r in stopped.value.records] == [["1"], []]
+
+
+def test_a_body_that_stops_the_call_keeps_the_vehicles_it_also_held():
+    clock = Clock()
+    script = Script(clock, answer(("1", "22"), errors=[("Invalid parameter provided", "36")]))
+
+    with pytest.raises(RequestRejected) as stopped:
+        api(script, clock).get_vehicles(("22", "36"))
+
+    assert [[v.vid for v in r.parsed] for r in stopped.value.records] == [["1"]]
+
+
+def test_a_request_with_no_bus_tracker_body_carries_nothing_parsed():
+    clock = Clock()
+    proxy_error = httpx.Response(200, content=b"<html>proxy error</html>")
+    script = Script(clock, httpx.ReadTimeout("timed out"), httpx.Response(503), proxy_error, answer(("1", "22")))
+
+    result = api(script, clock, deadline=60.0).get_vehicles(("22",))
+
+    assert [r.parsed for r in result.records[:3]] == [(), (), ()]
 
 
 def test_the_waits_follow_the_schedule():

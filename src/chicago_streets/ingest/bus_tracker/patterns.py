@@ -109,7 +109,7 @@ def parse_patterns(body: bytes) -> Parsed[Pattern]:
 class PatternsResult:
     """What one `get_patterns` call returns. `empty` and `failed` are pattern IDs; otherwise as `VehiclesResult`."""
 
-    records: tuple[RequestRecord, ...]
+    records: tuple[RequestRecord[Pattern], ...]
     patterns: tuple[Pattern, ...]
     dropped: int
     empty: tuple[str, ...]
