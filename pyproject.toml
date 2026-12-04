@@ -11,6 +11,7 @@ dependencies = [
     "alembic>=1.20.1",
     "httpx>=0.29.0",
     "psycopg[binary]>=3.3.9",
+    "redis>=8.2.0",
     "tenacity>=9.2.1",
 ]
 
@@ -21,7 +22,7 @@ dev = [
     "pytest>=8",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.1",
-    "testcontainers[postgres]>=4.15.0",
+    "testcontainers[postgres,redis]>=4.15.0",
 ]
 
 [build-system]
