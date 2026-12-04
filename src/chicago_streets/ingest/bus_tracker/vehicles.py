@@ -7,8 +7,12 @@ The rules are in docs/design/0002-bus-tracker-client.md:
   A documented intentional null (`psgld` "N/A", a blank `zone`) is `None`. A missing `dly` means
   not delayed.
 - `tmstmp` and `srvtmstmp` are Chicago local time with no offset; they become timezone-naive UTC.
+
+`Vehicle.from_record` reads CTA's JSON. `Vehicle.to_json_stored` and `Vehicle.from_json_stored` write and
+read our own JSON for a vehicle already parsed, as the stream between the poller and the writer holds it.
 """
 
+import dataclasses
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
@@ -84,6 +88,34 @@ class Vehicle:
             blk=optional_int(record, "blk"),
             stst=optional_int(record, "stst"),
             stsd=date.fromisoformat(record["stsd"]) if "stsd" in record else None,
+        )
+
+    def to_json_stored(self) -> dict[str, Any]:
+        """This vehicle as we store it in JSON (the stream between poller and writer), not as CTA sends it.
+
+        Fields keep their names and values; the times and the service date become ISO strings.
+        """
+        return dataclasses.asdict(self) | {
+            "tmstmp": self.tmstmp.isoformat(),
+            "srvtmstmp": None if self.srvtmstmp is None else self.srvtmstmp.isoformat(),
+            "stsd": None if self.stsd is None else self.stsd.isoformat(),
+        }
+
+    @classmethod
+    def from_json_stored(cls, fields: dict[str, Any]) -> "Vehicle":
+        """The vehicle `to_json_stored` wrote.
+
+        Raises:
+            KeyError, ValueError or TypeError: `fields` is not what `to_json_stored` writes.
+        """
+        srvtmstmp, stsd = fields["srvtmstmp"], fields["stsd"]
+        return cls(
+            **fields
+            | {
+                "tmstmp": datetime.fromisoformat(fields["tmstmp"]),
+                "srvtmstmp": None if srvtmstmp is None else datetime.fromisoformat(srvtmstmp),
+                "stsd": None if stsd is None else date.fromisoformat(stsd),
+            }
         )
 
 

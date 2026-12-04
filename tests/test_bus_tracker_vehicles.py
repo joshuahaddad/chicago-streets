@@ -1,9 +1,11 @@
 """Tests for chicago_streets.ingest.bus_tracker.vehicles: getvehicles records."""
 
+import dataclasses
+import json
 from datetime import date, datetime
 
 import pytest
-from conftest import FIXTURES, JSON_NULL, POLLED_AT, body, vehicle
+from conftest import EVERY_FIELD, FIXTURES, JSON_NULL, POLLED_AT, body, vehicle
 
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, parse_vehicles
 
@@ -100,3 +102,12 @@ def test_a_recorded_multi_route_call_mixes_vehicles_and_route_errors():
         ("1", "No data found for parameter"),
         ("888", "No data found for parameter"),
     }
+
+
+def test_a_vehicle_stored_as_json_reads_back_unchanged():
+    (stored,) = parse_vehicles(body(vehicle(**EVERY_FIELD)), polled_at=POLLED_AT).records
+    assert [f.name for f in dataclasses.fields(stored) if getattr(stored, f.name) is None] == []
+
+    as_json = json.loads(json.dumps(stored.to_json_stored()))
+
+    assert Vehicle.from_json_stored(as_json) == stored

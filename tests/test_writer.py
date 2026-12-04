@@ -2,37 +2,14 @@
 
 import dataclasses
 import uuid
-from datetime import timedelta
 
 import psycopg
 import pytest
-from conftest import POLLED_AT, body, vehicle
+from conftest import ARGS, POLL, polled, vehicle
 
-from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
-from chicago_streets.ingest.bus_tracker.vehicles import parse_vehicles
-from chicago_streets.ingest.writer import PolledRequest, write_request
+from chicago_streets.ingest.writer import write_request
 
-POLL = uuid.UUID("00000000-0000-5000-8000-000000000001")
 LATER_POLL = uuid.UUID("00000000-0000-5000-8000-000000000002")
-ARGS = RequestArgs(call="getvehicles", params={"rt": "22", "format": "json", "tmres": "s"})
-
-
-def polled(*vehicles, poll_id=POLL, request_number=1):
-    """A request that got a body holding `vehicles`, with its record's rows parsed as the client parses them."""
-    raw = body(*vehicles)
-    return PolledRequest(
-        poll_id=poll_id,
-        request_number=request_number,
-        record=RequestRecord(
-            request=ARGS,
-            raw=raw,
-            http_status=200,
-            error=None,
-            request_start_time=POLLED_AT - timedelta(seconds=1),
-            request_end_time=POLLED_AT,
-            parsed=parse_vehicles(raw, polled_at=POLLED_AT).records,
-        ),
-    )
 
 
 def counts(conninfo):

@@ -1,0 +1,160 @@
+"""Tests for chicago_streets.ingest.stream: the poller's requests through a Redis Stream to the writer's commit."""
+
+import dataclasses
+
+import psycopg
+import pytest
+from conftest import EVERY_FIELD, polled, vehicle
+from redis import ResponseError
+
+from chicago_streets.ingest.stream import (
+    CONSUMER,
+    DEAD_STREAM,
+    FIELD,
+    GROUP,
+    MAX_DELIVERIES,
+    STREAM,
+    add,
+    consume,
+    decode,
+    encode,
+    ensure_group,
+    write_entry,
+)
+from chicago_streets.ingest.writer import write_request
+
+BLOCK_MS = 10  # A pass waits this long for a new entry; the tests add theirs before the pass.
+
+
+@pytest.fixture
+def conn(database):
+    """A connection as the writer opens it: autocommit, so each request's transaction commits itself."""
+    with psycopg.connect(database, autocommit=True) as conn:
+        yield conn
+
+
+def stream_state(redis):
+    return {
+        "stream": redis.xlen(STREAM),
+        "pending": redis.xpending(STREAM, GROUP)["pending"],
+        "dead": redis.xlen(DEAD_STREAM),
+    }
+
+
+def positions(conn):
+    return [vid for (vid,) in conn.execute("SELECT vid FROM positions ORDER BY vid")]
+
+
+def test_a_request_survives_the_stream_encoding_unchanged():
+    request = polled(vehicle(**EVERY_FIELD))
+    (parsed,) = request.record.parsed
+    assert [f.name for f in dataclasses.fields(parsed) if getattr(parsed, f.name) is None] == []
+
+    assert decode(encode(request)) == request
+
+
+def test_a_request_with_no_body_survives_the_stream_encoding_unchanged():
+    timed_out = polled()
+    request = dataclasses.replace(
+        timed_out, record=dataclasses.replace(timed_out.record, raw=None, http_status=None, error="Transient")
+    )
+
+    assert decode(encode(request)) == request
+
+
+def test_an_added_request_is_written_and_leaves_the_stream(redis, conn):
+    ensure_group(redis)
+    add(redis, polled(vehicle(vid="8123"), vehicle(vid="8124")))
+
+    written = consume(redis, conn, block_ms=BLOCK_MS)
+
+    assert written == 1
+    assert positions(conn) == ["8123", "8124"]
+    assert stream_state(redis) == {"stream": 0, "pending": 0, "dead": 0}
+
+
+def test_a_group_made_twice_is_made_once(redis):
+    ensure_group(redis)
+    ensure_group(redis)
+
+    assert [g["name"] for g in redis.xinfo_groups(STREAM)] == [GROUP.encode()]
+
+
+def test_an_entry_committed_but_not_acked_is_written_again_adding_nothing(redis, conn):
+    # A writer that died between its commit and its XACK: the entry is still pending on restart.
+    ensure_group(redis)
+    request = polled(vehicle(vid="8123"))
+    add(redis, request)
+    redis.xreadgroup(GROUP, CONSUMER, {STREAM: ">"}, count=1)
+    write_request(conn, request)
+
+    written = consume(redis, conn, block_ms=BLOCK_MS)
+
+    assert written == 1
+    assert positions(conn) == ["8123"]
+    assert conn.execute("SELECT count(*) FROM request_log").fetchone() == (1,)
+    assert stream_state(redis) == {"stream": 0, "pending": 0, "dead": 0}
+
+
+@pytest.mark.parametrize(
+    ("poison", "error"),
+    [
+        # Postgres refuses a NUL byte in text, on every attempt.
+        (lambda redis: add(redis, polled(vehicle(vid="8123", rt="2\x002"))), "DataError"),
+        (lambda redis: redis.xadd(STREAM, {FIELD: b"not json"}), "JSONDecodeError"),
+    ],
+)
+def test_an_entry_that_never_writes_is_set_aside_and_the_rest_go_on(redis, conn, poison, error):
+    ensure_group(redis)
+    poison(redis)
+    add(redis, polled(vehicle(vid="9999")))
+
+    passes = [consume(redis, conn, block_ms=BLOCK_MS) for _ in range(MAX_DELIVERIES)]
+
+    assert passes == [0, 1, 0, 0, 0]  # The poison entry is delivered once per pass; the good one lands on pass 2.
+    assert positions(conn) == ["9999"]
+    assert stream_state(redis) == {"stream": 0, "pending": 0, "dead": 1}
+    ((_, dead),) = redis.xrange(DEAD_STREAM)
+    assert dead[b"error"] == error.encode()
+
+
+def test_an_entry_failing_fewer_times_than_the_limit_stays_pending(redis, conn):
+    ensure_group(redis)
+    add(redis, polled(vehicle(vid="8123", rt="2\x002")))
+
+    for _ in range(MAX_DELIVERIES - 1):
+        consume(redis, conn, block_ms=BLOCK_MS)
+
+    assert stream_state(redis) == {"stream": 1, "pending": 1, "dead": 0}
+
+
+def test_with_postgres_down_a_pass_reads_nothing(redis, database):
+    ensure_group(redis)
+    add(redis, polled(vehicle(vid="8123")))
+    down = psycopg.connect(database, autocommit=True)
+    down.close()
+
+    with pytest.raises(psycopg.OperationalError):
+        consume(redis, down, block_ms=BLOCK_MS)
+
+    assert stream_state(redis) == {"stream": 1, "pending": 0, "dead": 0}
+
+
+def test_a_connection_lost_mid_write_leaves_the_entry_pending_and_not_set_aside(redis, database):
+    ensure_group(redis)
+    add(redis, polled(vehicle(vid="8123")))
+    ((_, ((entry_id, fields),)),) = redis.xreadgroup(GROUP, CONSUMER, {STREAM: ">"}, count=1)
+    lost = psycopg.connect(database, autocommit=True)
+    lost.close()
+
+    with pytest.raises(psycopg.OperationalError):
+        write_entry(redis, lost, entry_id, fields)
+
+    assert stream_state(redis) == {"stream": 1, "pending": 1, "dead": 0}
+
+
+def test_a_redis_error_other_than_an_existing_group_is_raised(redis):
+    redis.set(STREAM, "not a stream")
+
+    with pytest.raises(ResponseError, match="WRONGTYPE"):
+        ensure_group(redis)
