@@ -8,7 +8,9 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 classifiers = ["Private :: Do Not Upload"]
 dependencies = [
+    "alembic>=1.20.1",
     "httpx>=0.29.0",
+    "psycopg[binary]>=3.3.9",
     "tenacity>=9.2.1",
 ]
 
@@ -19,6 +21,7 @@ dev = [
     "pytest>=8",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.1",
+    "testcontainers[postgres]>=4.15.0",
 ]
 
 [build-system]
@@ -117,3 +120,9 @@ reportDeprecated = "error"
 reportMatchNotExhaustive = "error"
 reportSelfClsParameterName = "error"
 reportTypeCommentUsage = "error"
+
+
+[tool.alembic]
+# Migrations are plain SQL through op.execute, with no ORM models (design note 0004).
+script_location = "%(here)s/migrations"
+file_template = "%%(rev)s_%%(slug)s"

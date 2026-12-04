@@ -1,11 +1,19 @@
-"""Shared test setup: paths, and the Bus Tracker records and bodies more than one test file builds."""
+"""Shared test setup: paths, the Bus Tracker records and bodies more than one test file builds, and a real Postgres."""
 
 import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+from alembic import command
+from alembic.config import Config
+from testcontainers.community.postgres import PostgresContainer
+
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "bus_tracker"
+
+# The Postgres the design names (note 0004). Tests run against a real one, never a mock (#4).
+POSTGRES_IMAGE = "postgres:18"
 
 # Our own clock at the poll, in UTC. 20 November 2026 is CST, UTC-6.
 POLLED_AT = datetime(2026, 11, 20, 14, 16, 0)
@@ -91,3 +99,20 @@ def prediction_body(*predictions, errors=()):
     if errors:
         response["error"] = list(errors)
     return json.dumps({"bustime-response": response}).encode()
+
+
+@pytest.fixture(scope="session")
+def postgres():
+    """One Postgres container for the whole run, started by testcontainers."""
+    with PostgresContainer(POSTGRES_IMAGE, driver="psycopg") as container:
+        yield container
+
+
+@pytest.fixture
+def database(postgres):
+    """A database migrated to the latest revision, as a psycopg connection string. Emptied after the test."""
+    config = Config(toml_file=str(REPO / "pyproject.toml"))
+    config.set_main_option("sqlalchemy.url", postgres.get_connection_url())
+    command.upgrade(config, "head")
+    yield postgres.get_connection_url(driver=None)
+    command.downgrade(config, "base")
