@@ -7,10 +7,10 @@ The `parse_` functions take one CSV field as text, as GTFS writes it: an empty f
 malformed one raises ValueError. `parse_time` reads a GTFS stop time as seconds from the start of the
 service day, which can pass 24:00.
 
-`CHICAGO` is the timezone CTA's local times are in.
+`CHICAGO` is the timezone CTA's local times are in, and `utc_now` is our own clock, naive UTC.
 """
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -65,3 +65,8 @@ def parse_time(value: str) -> int | None:
         return None
     hours, minutes, seconds = value.split(":")
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+
+
+def utc_now() -> datetime:
+    """Our own clock, timezone-naive UTC."""
+    return datetime.now(UTC).replace(tzinfo=None)

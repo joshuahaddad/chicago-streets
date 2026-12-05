@@ -10,7 +10,7 @@ from conftest import FIXTURES, NO_DATA, SERVER_ERROR
 
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker import client as client_module
-from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key, utc_now
+from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key
 from chicago_streets.ingest.bus_tracker.errors import (
     BusTrackerError,
     BusTrackerUnavailable,
@@ -22,6 +22,7 @@ from chicago_streets.ingest.bus_tracker.errors import (
 )
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
+from chicago_streets.ingest.utils import utc_now
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
 START = datetime(2026, 11, 20, 14, 16, 0)  # Our wall clock when the fake monotonic clock reads 0.

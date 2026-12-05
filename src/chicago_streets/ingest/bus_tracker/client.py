@@ -26,7 +26,7 @@ never passed on: retryable ones become a retry, and what is raised is the client
 
 import time
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -68,6 +68,7 @@ from chicago_streets.ingest.bus_tracker.retry import (
     pending_ids,
 )
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle, VehiclesResult, parse_vehicles
+from chicago_streets.ingest.utils import utc_now
 
 BASE_URL = "https://www.ctabustracker.com/bustime/api/v3"
 MAX_IDS = 10  # At most 10 rt or vid (getvehicles), stpid or vid (getpredictions), pid (getpatterns): pp.8, 20, 25.
@@ -82,11 +83,6 @@ class Transient(BusTrackerError):
     It never leaves the client: tenacity retries on it, and when attempts run out `_collect` returns
     what it has or raises `BusTrackerUnavailable`.
     """
-
-
-def utc_now() -> datetime:
-    """Our own clock, timezone-naive UTC."""
-    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def read_key(environ: Mapping[str, str]) -> str:
