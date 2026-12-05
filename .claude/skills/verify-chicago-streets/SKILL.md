@@ -26,16 +26,6 @@ a mock and not a test: the unit tests in `tests/` cover the made-up fixtures; th
 
 The feature map is [`features/README.md`](features/README.md). Read it, then the feature file you are proving.
 
-## Surfaces that do not exist yet
-
-Add each to the map (with `/maintain-verification-skill`) when it lands, and change Launch, Doctor and
-Drive to match:
-
-- The poller (issue #4): the client's caller. It will own the schedule, the request budget and storage
-  (Postgres, Redis). Once it exists, the poller becomes the user path and this helper a lower-level check.
-- The FastAPI service (part S3): bus arrivals over HTTP. It will need a real Launch with a port,
-  readiness and teardown.
-
 ## Hard rules
 
 - **The key is never shown.** The API key is in a file whose path is in `CTA_BUS_TRACKER_KEY_FILE`. Never
@@ -121,24 +111,10 @@ The recipes per feature are in [`features/`](features/README.md).
 
 ## Evidence
 
-The evidence root is `$VERIFY_EVIDENCE_ROOT` if set, else `verify-chicago-streets/` in the system temp
-directory (`${TMPDIR:-/tmp}/verify-chicago-streets/`). Each run of the helper makes a new directory
-`<UTC time>-<subcommand>-<pid>/` there, holding:
-
-- `command.json`: the command, the start time in UTC, the git commit, the Python version and the
-  absolute path `chicago_streets` was imported from (`package_path`), which names the checkout proved.
-  The commit is marked `(uncommitted changes)` when `git status` shows any change, untracked files
-  included. That is expected while you are proving uncommitted work; it means the proof is of the
-  commit plus those changes, so say so in your report.
-- `summary.json`: what the call returned (counts per route, stop or vehicle, the empty and failed IDs,
-  dropped count, timestamp checks, one sample record, the outcome or exception class and message) and
-  the checks. A `predictions` summary also holds each query as sent, without the key.
-- `raw-<n>-http<status>.json`: each body CTA sent, in order, one per attempt that got an answer. These
-  are the `raw` of the result's records, captured by an httpx response hook as well.
-
-The helper checks each body and the summary for the key before writing. A body that holds it is
-replaced by `raw-<n>.WITHHELD` and the run fails `no_key_in_evidence`; a summary that holds it is not
-written at all. Report the evidence directory path in your result.
+The evidence root is `$VERIFY_EVIDENCE_ROOT` if set, else `${TMPDIR:-/tmp}/verify-chicago-streets/`. What each
+run directory holds, and how the key is kept out of it, is the docstring of `scripts/verify.py`. Report the
+evidence directory path in your result. A commit marked `(uncommitted changes)` in `command.json` means the
+proof is of the commit plus those changes: say so.
 
 Proof standards:
 
@@ -181,8 +157,3 @@ Runs are independent processes with their own evidence directories, so two agent
 They share the GTFS cache under one evidence root: see Cleanup before removing it.
 What they share is the key's daily budget: count every agent's requests against the 10 per run. Nothing is
 written to CTA, the repo, or any database.
-
-## Keeping it honest
-
-When the client, the parser or the surfaces above change, run `/maintain-verification-skill` to update
-the map and this page.
