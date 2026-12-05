@@ -7,7 +7,16 @@ import pytest
 from conftest import GTFS_FILES, gtfs_zip
 
 from chicago_streets.ingest.gtfs.load import load_feed
-from chicago_streets.ingest.gtfs.schedule import RouteTrips, bus_routes, feed_in_force, next_departure, stop_time_utc
+from chicago_streets.ingest.gtfs.schedule import (
+    RouteTrips,
+    TripMatch,
+    bus_routes,
+    feed_in_force,
+    match_trip,
+    next_departure,
+    pick_trip,
+    stop_time_utc,
+)
 from chicago_streets.ingest.utils import CHICAGO
 
 CALENDAR_HEADER = GTFS_FILES["calendar.txt"].splitlines()[0]
@@ -156,3 +165,101 @@ def test_bus_routes_are_ranked_by_the_days_trips(conn, feed, service_date, expec
 
 def test_no_bus_routes_without_a_feed(conn):
     assert bus_routes(conn, service_date=date(2026, 11, 20), observed_at=utc(2026, 11, 20, 12)) == []
+
+
+# Route 22 gets a third trip that starts at 08:15 like 6820000001, on another pattern (pid 5433): a tie only pid breaks.
+TIED_TRIPS = GTFS_FILES["trips.txt"] + "22,68201,6820000003,1,682000000702,68205433,South,1,3\n"
+TIED_STOP_TIMES = GTFS_FILES["stop_times.txt"] + "6820000003,08:15:00,08:15:00,1002,1,Harrison,0,0\n"
+FRIDAY = date(2026, 11, 20)
+
+
+def load_tied(conn, path, **replace):
+    files = {"trips_txt": TIED_TRIPS, "stop_times_txt": TIED_STOP_TIMES, **replace}
+    return load_feed(conn, gtfs_zip(path, **files), published_at=None, fetched_at=FETCHED_AT).feed_id
+
+
+@pytest.mark.parametrize(
+    ("scheduled_start", "pid", "trip_id"),
+    [
+        pytest.param(91200, 5432, "6820000002", id="unique-on-route-date-and-start"),
+        pytest.param(91200, 123456, "6820000002", id="unique-needs-no-pid-even-six-digits"),
+        pytest.param(29700, 5432, "6820000001", id="a-tie-broken-by-pid"),
+        pytest.param(29700, 5433, "6820000003", id="the-other-side-of-the-tie"),
+        pytest.param(29700, 9999, None, id="a-tie-no-pid-breaks"),
+        pytest.param(29700, 123456, None, id="a-tie-with-a-six-digit-pid"),
+        pytest.param(30000, 5432, None, id="no-trip-starts-then"),
+    ],
+)
+def test_a_trip_is_matched_on_route_date_and_start_with_pid_breaking_ties(
+    conn, tmp_path, scheduled_start, pid, trip_id
+):
+    feed = load_tied(conn, tmp_path / "a.zip")
+    match = match_trip(
+        conn,
+        route_id="22",
+        service_date=FRIDAY,
+        scheduled_start=scheduled_start,
+        pid=pid,
+        observed_at=utc(2026, 11, 20, 12),
+    )
+    assert match == (None if trip_id is None else TripMatch(feed_id=feed, trip_id=trip_id))
+
+
+def test_no_trip_on_a_date_its_service_does_not_run(conn, tmp_path):
+    load_tied(conn, tmp_path / "a.zip")
+    thursday = date(2026, 11, 26)  # calendar_dates removes service 68201.
+    observed_at = utc(2026, 11, 26, 12)
+    assert (
+        match_trip(conn, route_id="22", service_date=thursday, scheduled_start=91200, pid=5432, observed_at=observed_at)
+        is None
+    )
+
+
+def test_no_trip_without_a_feed(conn):
+    assert (
+        match_trip(
+            conn, route_id="22", service_date=FRIDAY, scheduled_start=91200, pid=5432, observed_at=utc(2026, 11, 20, 12)
+        )
+        is None
+    )
+
+
+def test_pid_matches_the_shape_whatever_the_pick(conn, tmp_path):
+    # A later pick prefixes its shapes with 683: the same pid still breaks the tie.
+    feed = load_tied(conn, tmp_path / "a.zip", trips_txt=TIED_TRIPS.replace(",682054", ",683054"))
+    match = match_trip(
+        conn, route_id="22", service_date=FRIDAY, scheduled_start=29700, pid=5433, observed_at=utc(2026, 11, 20, 12)
+    )
+    assert match == TripMatch(feed_id=feed, trip_id="6820000003")
+
+
+def test_the_match_comes_from_the_feed_in_force_when_observed(conn, tmp_path):
+    first = load_tied(conn, tmp_path / "a.zip")
+    later = load_feed(
+        conn,
+        gtfs_zip(
+            tmp_path / "b.zip",
+            trips_txt=TIED_TRIPS,
+            stop_times_txt=TIED_STOP_TIMES,
+            stops_txt=GTFS_FILES["stops.txt"].replace("Example", "Other"),
+        ),
+        published_at=None,
+        fetched_at=datetime(2026, 11, 20, 18),
+    ).feed_id
+    keys = {"route_id": "22", "service_date": FRIDAY, "scheduled_start": 91200, "pid": 5432}
+    assert match_trip(conn, **keys, observed_at=utc(2026, 11, 20, 11)) == TripMatch(feed_id=first, trip_id="6820000002")
+    assert match_trip(conn, **keys, observed_at=utc(2026, 11, 20, 13)) == TripMatch(feed_id=later, trip_id="6820000002")
+
+
+@pytest.mark.parametrize(
+    ("candidates", "pid", "expected"),
+    [
+        pytest.param([], 5432, None, id="none"),
+        pytest.param([("t1", "68205432")], 1, "t1", id="one-whatever-its-shape"),
+        pytest.param([("t1", "68205432"), ("t2", "68205433")], 5433, "t2", id="pid-picks-one"),
+        pytest.param([("t1", "68205432"), ("t2", "68305432")], 5432, None, id="pid-matches-both"),
+        pytest.param([("t1", "68205432"), ("t2", None)], 5432, "t1", id="a-trip-with-no-shape-never-matches"),
+    ],
+)
+def test_pick_trip(candidates, pid, expected):
+    assert pick_trip(candidates, pid=pid) == expected
