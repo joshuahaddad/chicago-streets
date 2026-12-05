@@ -1,0 +1,33 @@
+# Ingest services
+
+The ingest services poll Bus Tracker's vehicle positions and store them in Postgres, through a Redis Stream. They run in Docker Compose ([`compose.yaml`](../compose.yaml)), from one image ([`Dockerfile`](../Dockerfile)). The design is [note 0004](design/0004-vehicle-positions.md).
+
+| Service | Runs | Restart |
+|---|---|---|
+| `postgres` | Postgres 18 | unless stopped |
+| `redis` | Redis 8, `appendonly yes`, `appendfsync always` | unless stopped |
+| `migrate` | `alembic upgrade head`, once, before the writer and the poller | none |
+| `writer` | [`ingest/stream.py`](../src/chicago_streets/ingest/stream.py) `main`: the stream into Postgres | unless stopped |
+| `poller` | [`ingest/poller.py`](../src/chicago_streets/ingest/poller.py) `main`: Bus Tracker onto the stream | on failure, 3 times; 60 s to stop |
+| `gtfs-fetch` | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `main`: one fetch and load of the schedule | only when run |
+
+## Setup
+
+An untracked `.env` next to `compose.yaml` sets:
+
+- `POSTGRES_PASSWORD`: the database password.
+- `CTA_BUS_TRACKER_KEY_FILE`: the path, on the host, of the file holding the Bus Tracker key. The poller reads it as a Compose secret.
+- `KEY_FILE_UID`: the uid that owns that file. The poller runs as this uid, so it can read the file.
+
+## Running
+
+```bash
+docker compose build
+docker compose up -d postgres redis migrate writer
+docker compose run --rm gtfs-fetch   # The poller's route groups come from the schedule.
+docker compose up -d poller
+```
+
+The poller reads its route groups once, at start; restart it to pick up a new schedule. `docker compose stop poller` lets the polls in flight finish and gives its buffer 30 s to reach the stream.
+
+Logs never hold a request URL, because a Bus Tracker URL holds the key: `configure_logging` in [`ingest/utils.py`](../src/chicago_streets/ingest/utils.py) logs httpx only from WARNING.

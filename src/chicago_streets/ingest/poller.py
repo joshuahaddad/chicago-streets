@@ -34,7 +34,7 @@ import signal
 import sys
 import threading
 import time as clock_time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for
 from dataclasses import dataclass
@@ -54,7 +54,7 @@ from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
 from chicago_streets.ingest.gtfs.schedule import RouteTrips, bus_routes, next_departure
 from chicago_streets.ingest.stream import add
-from chicago_streets.ingest.utils import CHICAGO, utc_now
+from chicago_streets.ingest.utils import CHICAGO, configure_logging, read_service_settings, utc_now
 from chicago_streets.ingest.writer import PolledRequest
 
 logger = logging.getLogger(__name__)
@@ -72,9 +72,6 @@ BUFFER_SIZE = 2000  # About an hour of requests, at 13 groups every 30 s.
 TICK = 1.0  # Seconds between the loop's looks at what is due.
 SEND_RETRY = 1.0  # Seconds between tries of one request while Redis is down.
 DRAIN_WAIT = 30.0  # Seconds the buffer gets to reach the stream on a stop.
-
-DATABASE_URL_VARIABLE = "DATABASE_URL"
-REDIS_URL_VARIABLE = "REDIS_URL"
 
 LAST_REQUEST = "poller:last_request"  # A hash: a group's routes, joined by commas, to its last dispatch.
 BLOCKED_UNTIL = "poller:blocked_until"
@@ -346,31 +343,11 @@ def run(
     return status
 
 
-@dataclass(frozen=True, kw_only=True)
-class Settings:
-    """What the poller needs from its host: where Postgres and Redis are. The key file is `read_key`'s."""
-
-    database_url: str
-    redis_url: str
-
-
-def read_settings(environ: Mapping[str, str]) -> Settings:
-    """The poller's settings from `environ`.
-
-    Raises:
-        ConfigurationError: a variable isn't set. The message names the variable, never a value.
-    """
-    for variable in (DATABASE_URL_VARIABLE, REDIS_URL_VARIABLE):
-        if variable not in environ:
-            raise ConfigurationError(f"{variable}: not set")
-    return Settings(database_url=environ[DATABASE_URL_VARIABLE], redis_url=environ[REDIS_URL_VARIABLE])
-
-
 def main() -> int:
     """Run the poller until SIGTERM or a rejected key, and return the exit status."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
     try:
-        settings = read_settings(os.environ)
+        settings = read_service_settings(os.environ)
         key = read_key(os.environ)
     except (ConfigurationError, OSError) as error:
         logger.error("poller: %s", error if isinstance(error, ConfigurationError) else type(error).__name__)

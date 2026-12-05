@@ -11,6 +11,10 @@ pending and is tried again on the next pass. Once it has been delivered `MAX_DEL
 moved to `DEAD_STREAM` with its error's class name, so one entry that can never be written doesn't
 block the ones behind it.
 
+`main` runs the writer as a process (`python -m chicago_streets.ingest.stream`), and `run` is its
+loop: it makes the group, then makes passes until SIGTERM. When Postgres or Redis is down, it waits
+`RECONNECT_WAIT` and tries again, opening a new connection to Postgres.
+
 `encode` writes a request as JSON: the body as base64, its times as ISO strings, and each vehicle as
 `Vehicle.to_json_stored` writes it. `decode` reads it back. The Redis client must not decode responses:
 entries are read as bytes.
@@ -19,15 +23,22 @@ entries are read as bytes.
 import base64
 import json
 import logging
+import os
+import signal
+import sys
+import threading
+from collections.abc import Callable
 from datetime import datetime
 from typing import cast
 from uuid import UUID
 
 import psycopg
-from redis import Redis, ResponseError
+from redis import Redis, RedisError, ResponseError
 
+from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
+from chicago_streets.ingest.utils import configure_logging, read_service_settings
 from chicago_streets.ingest.writer import PolledRequest, write_request
 
 logger = logging.getLogger(__name__)
@@ -39,6 +50,8 @@ GROUP = "writers"
 CONSUMER = "writer"
 FIELD = b"polled"
 MAX_DELIVERIES = 5
+WAIT_MS = 1000  # A pass waits this long for a new entry, so a stop is seen within about a second.
+RECONNECT_WAIT = 5.0  # Seconds between tries while Postgres or Redis is down.
 
 
 def encode(polled: PolledRequest) -> str:
@@ -168,3 +181,64 @@ def write_entry(redis: Redis, conn: psycopg.Connection, entry_id: bytes, fields:
         pipe.xdel(STREAM, entry_id)
         pipe.execute()
     return True
+
+
+def run(
+    redis: Redis,
+    connect: Callable[[], psycopg.Connection],
+    *,
+    stopping: threading.Event,
+    block_ms: int = WAIT_MS,
+    retry: float = RECONNECT_WAIT,
+) -> None:
+    """The writer: make the group, then make passes until `stopping` is set.
+
+    `connect` opens an autocommit connection. A lost connection is closed and a new one opened after
+    `retry` seconds. While Redis is down, the loop waits `retry` seconds between tries.
+    """
+    conn: psycopg.Connection | None = None
+    grouped = False
+    try:
+        while not stopping.is_set():
+            try:
+                if not grouped:
+                    ensure_group(redis)
+                    grouped = True
+                if conn is None:
+                    conn = connect()
+                consume(redis, conn, block_ms=block_ms)
+            except psycopg.OperationalError as error:
+                # The type only: a connection error's message can echo the connection string.
+                logger.warning("writer: Postgres unavailable (%s); trying again in %s s", type(error).__name__, retry)
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                stopping.wait(retry)
+            except RedisError as error:
+                logger.warning("writer: Redis unavailable (%s); trying again in %s s", type(error).__name__, retry)
+                stopping.wait(retry)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def main() -> int:
+    """Run the writer until SIGTERM, and return the exit status."""
+    configure_logging()
+    try:
+        settings = read_service_settings(os.environ)
+    except ConfigurationError as error:
+        logger.error("writer: %s", error)
+        return 1
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
+
+    def connect() -> psycopg.Connection:
+        return psycopg.connect(settings.database_url, autocommit=True)
+
+    run(Redis.from_url(settings.redis_url), connect, stopping=stopping)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
