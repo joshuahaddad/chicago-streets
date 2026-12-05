@@ -11,8 +11,7 @@ header or an unknown `.txt` file refuses the feed rather than loading part of it
 that the zip lacks loads no rows, as GTFS makes most files optional. Other files (CTA's licence page)
 count towards the feed ID and get no table.
 
-`parse_time`, `parse_date`, `parse_int`, `parse_float` and `parse_text` convert CTA's text: an empty
-field is null, times are seconds from the start of the service day and can pass 24:00.
+Each column converts with a `parse_` function from `ingest/utils.py`.
 """
 
 import csv
@@ -28,47 +27,12 @@ import psycopg
 from psycopg import sql
 
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError
+from chicago_streets.ingest.utils import parse_date, parse_float, parse_int, parse_text, parse_time
 
-# GTFS writes a service date as YYYYMMDD.
-DATE_FORMAT = "%Y%m%d"
 # Bytes read at a time when hashing a file.
 HASH_CHUNK = 1 << 20
 # calendar_dates' exception_type for a date added to a service (2 removes one).
 SERVICE_ADDED = 1
-
-
-def parse_text(value: str) -> str | None:
-    """A text field: an empty one is null."""
-    return value or None
-
-
-def parse_int(value: str) -> int | None:
-    """An integer field: an empty one is null."""
-    return int(value) if value else None
-
-
-def parse_float(value: str) -> float | None:
-    """A decimal field: an empty one is null."""
-    return float(value) if value else None
-
-
-def parse_date(value: str) -> date | None:
-    """A service date, written YYYYMMDD: an empty one is null."""
-    return datetime.strptime(value, DATE_FORMAT).date() if value else None
-
-
-def parse_time(value: str) -> int | None:
-    """A stop time, written H:MM:SS from the start of the service day, as seconds: an empty one is null.
-
-    The hour can pass 24 (25:30:00 is 91800), so it is not a time of day.
-
-    Raises:
-        ValueError: not three numbers separated by colons.
-    """
-    if not value:
-        return None
-    hours, minutes, seconds = value.split(":")
-    return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
 
 
 type Column = tuple[str, Callable[[str], object]]

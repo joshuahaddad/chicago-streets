@@ -8,7 +8,7 @@ import pytest
 from conftest import GTFS_FILES, gtfs_zip
 
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError
-from chicago_streets.ingest.gtfs.load import LoadResult, feed_id, load_feed, parse_date, parse_time
+from chicago_streets.ingest.gtfs.load import LoadResult, feed_id, load_feed
 
 PUBLISHED_AT = datetime(2026, 11, 10, 15, 0, 0)
 FETCHED_AT = datetime(2026, 11, 11, 9, 0, 0)
@@ -72,18 +72,6 @@ def test_a_feed_id_changes_with_a_files_bytes_or_its_name(tmp_path):
 def test_a_feed_id_is_sha256_hex(tmp_path):
     with zipfile.ZipFile(gtfs_zip(tmp_path / "a.zip")) as archive:
         assert len(feed_id(archive)) == 64
-
-
-@pytest.mark.parametrize(
-    ("text", "seconds"),
-    [("08:15:00", 29700), ("8:15:00", 29700), ("25:30:00", 91800), ("", None)],
-)
-def test_a_stop_time_is_seconds_from_the_start_of_the_service_day(text, seconds):
-    assert parse_time(text) == seconds
-
-
-def test_a_service_date_is_read_from_yyyymmdd():
-    assert (parse_date("20261029"), parse_date("")) == (date(2026, 10, 29), None)
 
 
 def test_a_loaded_feed_has_its_rows_converted(conn, tmp_path):
