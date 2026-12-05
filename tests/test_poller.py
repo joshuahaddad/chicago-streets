@@ -1,11 +1,14 @@
 """Tests for chicago_streets.ingest.poller: when a group is polled next, and what one poll hands on (note 0004)."""
 
 import queue
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import httpx
 import psycopg
-from conftest import NO_DATA, POLLED_AT, body, gtfs_zip, vehicle
+from conftest import NO_DATA, POLLED_AT, body, gtfs_zip, polled, vehicle
+from redis import ConnectionError as RedisConnectionError
 from redis import Redis
 
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI
@@ -14,15 +17,26 @@ from chicago_streets.ingest.gtfs.load import load_feed
 from chicago_streets.ingest.gtfs.schedule import RouteTrips
 from chicago_streets.ingest.poller import (
     BLOCKED_UNTIL,
+    BUFFER_SIZE,
     LAST_REQUEST,
     MIN_GAP,
     NO_SCHEDULE_WAIT,
+    SEND_RETRY,
+    drain,
     groups,
+    load_groups,
+    main,
     next_request,
     poll,
     poll_id,
     request_count_key,
+    run,
+    send,
+    send_one,
+    start_times,
 )
+from chicago_streets.ingest.stream import STREAM
+from chicago_streets.ingest.utils import utc_now
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
 LIMIT = "Transaction limit for current day has been exceeded."
@@ -46,7 +60,7 @@ def no_database():
     raise psycopg.OperationalError("connection refused")
 
 
-def drain(buffer):
+def take_all(buffer):
     items = []
     while not buffer.empty():
         items.append(buffer.get_nowait())
@@ -103,7 +117,7 @@ def test_a_poll_hands_on_every_request_numbered_under_one_poll_id(redis):
 
     poll(client, redis, buffer, ("22",), dispatched_at=DISPATCHED_AT, connect=no_database)
 
-    handed_on = drain(buffer)
+    handed_on = take_all(buffer)
     assert [(p.poll_id, p.request_number) for p in handed_on] == [
         (poll_id(("22",), dispatched_at=DISPATCHED_AT), 1),
         (poll_id(("22",), dispatched_at=DISPATCHED_AT), 2),
@@ -185,7 +199,7 @@ def test_a_failed_poll_hands_on_its_requests_and_tries_again_after_min_gap(redis
 
     outcome = poll(client, redis, buffer, ("22",), dispatched_at=DISPATCHED_AT, connect=no_database)
 
-    assert [p.record.http_status for p in drain(buffer)] == [503] * 4
+    assert [p.record.http_status for p in take_all(buffer)] == [503] * 4
     assert outcome.next_at == DISPATCHED_AT + MIN_GAP
 
 
@@ -198,7 +212,7 @@ def test_the_daily_limit_blocks_polling_until_midnight_in_chicago(redis):
     midnight = datetime(2026, 11, 21, 6)  # Midnight in Chicago, in CST.
     assert outcome.blocked_until == midnight
     assert redis.get(BLOCKED_UNTIL) == midnight.isoformat().encode()
-    assert [p.record.error for p in drain(buffer)] == ["DailyLimitExceeded"]
+    assert [p.record.error for p in take_all(buffer)] == ["DailyLimitExceeded"]
 
 
 def test_a_rejected_key_stops_the_poller_after_handing_on_its_request(redis):
@@ -208,7 +222,7 @@ def test_a_rejected_key_stops_the_poller_after_handing_on_its_request(redis):
     outcome = poll(client, redis, buffer, ("22",), dispatched_at=DISPATCHED_AT, connect=no_database)
 
     assert outcome.stop
-    assert [p.record.error for p in drain(buffer)] == ["KeyRejected"]
+    assert [p.record.error for p in take_all(buffer)] == ["KeyRejected"]
 
 
 def test_a_poll_goes_on_when_redis_is_down():
@@ -218,4 +232,163 @@ def test_a_poll_goes_on_when_redis_is_down():
 
     poll(client, down, buffer, ("22",), dispatched_at=DISPATCHED_AT, connect=no_database)
 
-    assert [[v.vid for v in p.record.parsed] for p in drain(buffer)] == [["1"]]
+    assert [[v.vid for v in p.record.parsed] for p in take_all(buffer)] == [["1"]]
+
+
+# Start-up
+
+
+def test_a_group_is_due_min_gap_after_its_last_request_and_at_once_with_none(redis):
+    redis.hset(LAST_REQUEST, "22", DISPATCHED_AT.isoformat())
+
+    due, blocked_until = start_times(redis, [("22",), ("36",)], now=DISPATCHED_AT + timedelta(seconds=10))
+
+    assert due == {("22",): DISPATCHED_AT + MIN_GAP, ("36",): DISPATCHED_AT + timedelta(seconds=10)}
+    assert blocked_until is None
+
+
+def test_a_block_still_running_at_start_is_kept_and_a_past_one_ignored(redis):
+    redis.set(BLOCKED_UNTIL, (DISPATCHED_AT + timedelta(hours=1)).isoformat())
+    assert start_times(redis, [("22",)], now=DISPATCHED_AT)[1] == DISPATCHED_AT + timedelta(hours=1)
+
+    redis.set(BLOCKED_UNTIL, (DISPATCHED_AT - timedelta(hours=1)).isoformat())
+    assert start_times(redis, [("22",)], now=DISPATCHED_AT)[1] is None
+
+
+def test_every_group_waits_min_gap_when_redis_is_down_at_start():
+    down = Redis(host="localhost", port=1, socket_connect_timeout=0.1)
+
+    due, blocked_until = start_times(down, [("22",), ("36",)], now=DISPATCHED_AT)
+
+    assert due == {("22",): DISPATCHED_AT + MIN_GAP, ("36",): DISPATCHED_AT + MIN_GAP}
+    assert blocked_until is None
+
+
+def test_the_groups_are_read_again_until_postgres_answers(database, tmp_path):
+    with psycopg.connect(database, autocommit=True) as conn:
+        load_feed(conn, gtfs_zip(tmp_path / "a.zip"), published_at=None, fetched_at=datetime(2026, 11, 11))
+    attempts = []
+
+    def connect():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("connection refused")
+        return psycopg.connect(database, autocommit=True)
+
+    found = load_groups(connect, stopping=threading.Event(), clock=lambda: DISPATCHED_AT, retry=0.01)
+
+    assert (found, len(attempts)) == ([("22",)], 2)
+
+
+def test_reading_the_groups_ends_empty_when_the_poller_is_stopped():
+    stopping = threading.Event()
+    stopping.set()
+
+    assert load_groups(no_database, stopping=stopping, clock=lambda: DISPATCHED_AT, retry=0.01) == []
+
+
+# Sending to the stream
+
+
+class FlakyRedis:
+    """A Redis whose first `failures` XADDs fail as if it were down."""
+
+    def __init__(self, redis, failures):
+        self.redis = redis
+        self.failures = failures
+
+    def xadd(self, *args, **kwargs):
+        if self.failures:
+            self.failures -= 1
+            raise RedisConnectionError("down")
+        return self.redis.xadd(*args, **kwargs)
+
+
+def test_a_request_is_sent_again_until_redis_takes_it(redis):
+    waits = []
+
+    send_one(FlakyRedis(redis, failures=2), polled(vehicle()), sleep=waits.append)
+
+    assert (redis.xlen(STREAM), waits) == (1, [SEND_RETRY, SEND_RETRY])
+
+
+def test_draining_gives_up_after_its_wait_when_nothing_sends():
+    buffer = queue.Queue()
+    buffer.put(polled(vehicle()))
+
+    assert not drain(buffer, timeout=0.05)
+
+
+def test_draining_ends_once_the_sender_has_sent_everything(redis):
+    buffer = queue.Queue()
+    threading.Thread(target=send, args=(redis, buffer), daemon=True).start()
+    buffer.put(polled(vehicle()))
+
+    assert drain(buffer, timeout=5)
+    assert redis.xlen(STREAM) == 1
+
+
+# The loop
+
+
+def running(redis, handler, groups, *, stopping, connect=no_database):
+    """Run the poller loop on `groups`, with requests answered by `handler` and a sender to `redis`."""
+    buffer = queue.Queue(maxsize=BUFFER_SIZE)
+    threading.Thread(target=send, args=(redis, buffer), daemon=True).start()
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = CTABusAPI(http=http, key=KEY, settings=RetrySettings(), sleep=lambda seconds: None)
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        return run(client, redis, buffer, pool, groups, connect=connect, stopping=stopping, tick=0.01)
+
+
+def test_a_rejected_key_stops_the_loop_with_status_one_after_sending_its_request(redis):
+    def handler(request):
+        return answer(errors=[{"msg": "Invalid API access key supplied"}])
+
+    assert running(redis, handler, [("22",)], stopping=threading.Event()) == 1
+    assert redis.xlen(STREAM) == 1
+
+
+def test_a_stop_lets_the_poll_in_flight_finish_and_sends_it_with_status_zero(redis):
+    stopping = threading.Event()
+
+    def handler(request):
+        stopping.set()  # As SIGTERM does, while the request is out.
+        return answer(vehicle(vid="1", rt="22"))
+
+    assert running(redis, handler, [("22",)], stopping=stopping) == 0
+    assert redis.xlen(STREAM) == 1
+
+
+def test_only_groups_that_are_due_are_polled(redis):
+    redis.hset(LAST_REQUEST, "36", utc_now().isoformat())  # Polled just now, by a poller that restarted.
+    stopping = threading.Event()
+    polled_routes = []
+
+    def handler(request):
+        polled_routes.append(request.url.params["rt"])
+        return answer(vehicle(vid="1", rt=request.url.params["rt"]))
+
+    threading.Timer(0.3, stopping.set).start()
+    running(redis, handler, [("22",), ("36",)], stopping=stopping)
+
+    assert polled_routes == ["22"]  # Once: 22's next poll is at least MIN_GAP away.
+
+
+def test_nothing_is_polled_while_the_daily_limit_blocks(redis):
+    redis.set(BLOCKED_UNTIL, (utc_now() + timedelta(hours=1)).isoformat())
+    stopping = threading.Event()
+    requests = []
+
+    threading.Timer(0.2, stopping.set).start()
+    running(redis, lambda request: requests.append(request) or answer(), [("22",)], stopping=stopping)
+
+    assert requests == []
+
+
+def test_main_names_a_missing_setting_and_exits_one(monkeypatch, caplog):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
+
+    assert main() == 1
+    assert "REDIS_URL: not set" in caplog.text
