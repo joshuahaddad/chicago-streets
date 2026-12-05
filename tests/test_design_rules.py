@@ -1,4 +1,4 @@
-"""The rules in docs/Style.md and AGENTS.md that ruff and pyright cannot check, as tests.
+"""The code rules ruff and pyright cannot check, as tests.
 
 Each check reads source text and returns what breaks the rule, so a test can run it on the package and on a
 sample that shows it finds each form.
@@ -261,7 +261,7 @@ def test_the_todo_check_needs_an_issue_number():
 
 
 def test_no_tracked_file_holds_a_home_path_or_an_email():
-    # The repo is public (AGENTS.md: nothing personal goes in it).
+    # The repo is public: nothing personal goes in it.
     files = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
     bad = []
     for name in files:
