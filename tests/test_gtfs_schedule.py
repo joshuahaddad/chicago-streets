@@ -1,15 +1,43 @@
 """Reading the schedule in force: which feed covers a date as known at a time, and stop times as UTC (note 0003)."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 import psycopg
 import pytest
 from conftest import GTFS_FILES, gtfs_zip
 
 from chicago_streets.ingest.gtfs.load import load_feed
-from chicago_streets.ingest.gtfs.schedule import feed_in_force, stop_time_utc
+from chicago_streets.ingest.gtfs.schedule import RouteTrips, bus_routes, feed_in_force, next_departure, stop_time_utc
+from chicago_streets.ingest.utils import CHICAGO
 
 CALENDAR_HEADER = GTFS_FILES["calendar.txt"].splitlines()[0]
+FETCHED_AT = datetime(2026, 11, 11, 9)
+
+# The shared feed, plus X9: a weekday rush-hour route on its own service (no 26 Nov removal, no 2 Jan addition),
+# and a rail route the poller must not get. Route 22 runs at 08:15 and 25:20 on service 68201.
+ROUTES = GTFS_FILES["routes.txt"] + "50066,X9,X9,Ashland Express,3,,,\n50066,Red,,Red Line,1,,,\n"
+CALENDAR = GTFS_FILES["calendar.txt"] + "68202,1,1,1,1,1,0,0,20261029,20261231\n"
+TRIPS = GTFS_FILES["trips.txt"] + (
+    "X9,68202,6820000091,0,,,North,1,91\nX9,68202,6820000092,1,,,South,1,92\nRed,68201,6820000099,0,,,North,1,99\n"
+)
+STOP_TIMES = GTFS_FILES["stop_times.txt"] + (
+    "6820000091,07:00:00,07:00:00,1001,1,,0,0\n6820000091,07:30:00,07:30:00,1002,2,,0,9000\n"
+    "6820000092,17:00:00,17:00:00,1002,1,,0,0\n6820000092,17:30:00,17:30:00,1001,2,,0,9000\n"
+    "6820000099,06:00:00,06:00:00,1001,1,,0,0\n"
+)
+
+
+def utc(*local):
+    """A Chicago wall-clock time as naive UTC, so cases read in local time."""
+    return datetime(*local, tzinfo=CHICAGO).astimezone(UTC).replace(tzinfo=None)
+
+
+@pytest.fixture
+def feed(conn, tmp_path):
+    path = gtfs_zip(
+        tmp_path / "a.zip", routes_txt=ROUTES, calendar_txt=CALENDAR, trips_txt=TRIPS, stop_times_txt=STOP_TIMES
+    )
+    return load_feed(conn, path, published_at=None, fetched_at=FETCHED_AT).feed_id
 
 
 @pytest.fixture
@@ -70,3 +98,61 @@ def test_the_feed_in_force_is_the_newest_fetched_by_then_that_covers_the_date(
 )
 def test_a_stop_time_is_naive_utc_counted_from_noon_minus_twelve_hours(service_date, seconds, utc):
     assert stop_time_utc(service_date, seconds) == utc
+
+
+@pytest.mark.parametrize(
+    ("routes", "after", "expected"),
+    [
+        pytest.param(["22"], utc(2026, 11, 20, 10), utc(2026, 11, 21, 1, 20), id="tonight-past-24:00"),
+        pytest.param(["22"], utc(2026, 11, 21, 0, 30), utc(2026, 11, 21, 1, 20), id="yesterdays-trip-past-midnight"),
+        pytest.param(["22"], utc(2026, 11, 21, 1, 21), utc(2026, 11, 23, 8, 15), id="weekend-waits-for-monday"),
+        pytest.param(["22"], utc(2026, 11, 26, 1, 21), utc(2026, 11, 27, 8, 15), id="a-removed-date-is-skipped"),
+        pytest.param(["22"], utc(2026, 11, 20, 8, 15), utc(2026, 11, 20, 8, 15), id="a-departure-at-after-counts"),
+        pytest.param(["X9"], utc(2026, 11, 25, 12), utc(2026, 11, 25, 17), id="rush-route-waits-for-the-pm-rush"),
+        pytest.param(["22", "X9"], utc(2026, 11, 20, 6), utc(2026, 11, 20, 7), id="earliest-of-the-group"),
+        pytest.param(["22"], utc(2027, 1, 3, 2), None, id="nothing-after-the-feed-ends"),
+    ],
+)
+def test_the_next_departure_is_the_earliest_trip_start_at_or_after_a_time(conn, feed, routes, after, expected):
+    assert next_departure(conn, route_ids=routes, after=after) == expected
+
+
+def test_no_next_departure_without_a_feed(conn):
+    assert next_departure(conn, route_ids=["22"], after=utc(2026, 11, 20, 10)) is None
+
+
+def test_the_next_departure_looks_seven_service_days_ahead(conn, tmp_path):
+    # Service 68201 only on Saturday 2 January: from Christmas Day it is eight days out.
+    calendar = f"{CALENDAR_HEADER}\n68201,0,0,0,0,0,0,0,20261225,20261231\n"
+    load_feed(conn, gtfs_zip(tmp_path / "a.zip", calendar_txt=calendar), published_at=None, fetched_at=FETCHED_AT)
+    assert next_departure(conn, route_ids=["22"], after=utc(2026, 12, 25, 9)) is None
+    assert next_departure(conn, route_ids=["22"], after=utc(2026, 12, 27, 9)) == utc(2027, 1, 2, 8, 15)
+
+
+def test_each_service_date_uses_its_own_feed_in_force(conn, feed, tmp_path):
+    # Feed B, fetched 20 Nov, covers 23 Nov onwards and moves route 22's first trip to 09:00.
+    later = gtfs_zip(
+        tmp_path / "b.zip",
+        calendar_txt=f"{CALENDAR_HEADER}\n68201,1,1,1,1,1,0,0,20261123,20270228\n",
+        calendar_dates_txt="service_id,date,exception_type\n",
+        stop_times_txt=GTFS_FILES["stop_times.txt"].replace("08:15:00", "09:00:00"),
+    )
+    load_feed(conn, later, published_at=None, fetched_at=datetime(2026, 11, 20, 9))
+    assert next_departure(conn, route_ids=["22"], after=utc(2026, 11, 21, 12)) == utc(2026, 11, 23, 9)
+
+
+@pytest.mark.parametrize(
+    ("service_date", "expected"),
+    [
+        pytest.param(date(2026, 11, 20), [("22", 2), ("X9", 2)], id="a-weekday-ties-break-on-route"),
+        pytest.param(date(2026, 11, 26), [("X9", 2), ("22", 0)], id="22-removed-on-26-nov"),
+        pytest.param(date(2027, 1, 2), [("22", 2), ("X9", 0)], id="22-added-on-2-jan"),
+    ],
+)
+def test_bus_routes_are_ranked_by_the_days_trips(conn, feed, service_date, expected):
+    routes = bus_routes(conn, service_date=service_date, observed_at=utc(2026, 11, 20, 12))
+    assert routes == [RouteTrips(route_id=route, trips=trips) for route, trips in expected]
+
+
+def test_no_bus_routes_without_a_feed(conn):
+    assert bus_routes(conn, service_date=date(2026, 11, 20), observed_at=utc(2026, 11, 20, 12)) == []
