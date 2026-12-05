@@ -16,25 +16,45 @@ the request log can rebuild the count.
 `poll` runs in the poller's thread pool, one poll per thread, with one shared `httpx.Client`. It
 shares only Redis, whose commands are atomic, and the buffer, a `queue.Queue`. When the buffer is
 full, `poll` waits for room.
+
+`main` runs the poller as a process. `load_groups` reads the groups once, waiting for Postgres and a
+schedule. `start_times` reads from Redis when each group is due and any daily-limit block. `run` is the
+loop: every `TICK` it dispatches the groups that are due to the thread pool, unless a block is running
+or the buffer is full. The sender thread (`send`) moves the buffer to the stream, trying a request
+again every `SEND_RETRY` while Redis is down. On a stop (SIGTERM, or a rejected key) the loop
+dispatches nothing more, lets the polls in flight finish, and gives the buffer up to `DRAIN_WAIT` to
+reach the stream.
 """
 
 import json
 import logging
+import os
 import queue
-from collections.abc import Callable
+import signal
+import sys
+import threading
+import time as clock_time
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from typing import cast
 from uuid import UUID, uuid5
 
+import httpx
 import psycopg
 from redis import Redis, RedisError
 
-from chicago_streets.ingest.bus_tracker.client import CTABusAPI
+from chicago_streets.errors import ConfigurationError
+from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key
 from chicago_streets.ingest.bus_tracker.errors import CallError, DailyLimitExceeded, KeyRejected
 from chicago_streets.ingest.bus_tracker.records import RequestRecord
+from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
-from chicago_streets.ingest.gtfs.schedule import RouteTrips, next_departure
-from chicago_streets.ingest.utils import CHICAGO
+from chicago_streets.ingest.gtfs.schedule import RouteTrips, bus_routes, next_departure
+from chicago_streets.ingest.stream import add
+from chicago_streets.ingest.utils import CHICAGO, utc_now
 from chicago_streets.ingest.writer import PolledRequest
 
 logger = logging.getLogger(__name__)
@@ -47,6 +67,14 @@ GROUP_SIZE = 10  # The most routes one getvehicles request takes.
 MIN_GAP = timedelta(seconds=30)
 REPORT_EVERY = timedelta(seconds=30)  # About how often a bus reports.
 NO_SCHEDULE_WAIT = timedelta(hours=1)
+
+BUFFER_SIZE = 2000  # About an hour of requests, at 13 groups every 30 s.
+TICK = 1.0  # Seconds between the loop's looks at what is due.
+SEND_RETRY = 1.0  # Seconds between tries of one request while Redis is down.
+DRAIN_WAIT = 30.0  # Seconds the buffer gets to reach the stream on a stop.
+
+DATABASE_URL_VARIABLE = "DATABASE_URL"
+REDIS_URL_VARIABLE = "REDIS_URL"
 
 LAST_REQUEST = "poller:last_request"  # A hash: a group's routes, joined by commas, to its last dispatch.
 BLOCKED_UNTIL = "poller:blocked_until"
@@ -183,3 +211,187 @@ def hand_on(buffer: queue.Queue[PolledRequest], records: tuple[RequestRecord[Veh
     """Put each request on `buffer`, numbered from 1 in the order sent, waiting while the buffer is full."""
     for number, record in enumerate(records, start=1):
         buffer.put(PolledRequest(poll_id=poll_id, request_number=number, record=record))
+
+
+def send(redis: Redis, buffer: queue.Queue[PolledRequest]) -> None:
+    """The sender thread: add each request in `buffer` to the stream, in order, for as long as the process runs."""
+    while True:
+        polled = buffer.get()
+        send_one(redis, polled)
+        buffer.task_done()
+
+
+def send_one(redis: Redis, polled: PolledRequest, *, sleep: Callable[[float], None] = clock_time.sleep) -> None:
+    """Add one request to the stream, trying again every `SEND_RETRY` while Redis is down.
+
+    Only the first failure of an outage is logged.
+    """
+    down = False
+    while True:
+        try:
+            add(redis, polled)
+        except RedisError as error:
+            if not down:
+                logger.warning("redis: stream not written (%s); trying every %s s", type(error).__name__, SEND_RETRY)
+                down = True
+            sleep(SEND_RETRY)
+            continue
+        if down:
+            logger.info("redis: stream written again")
+        return
+
+
+def drain(buffer: queue.Queue[PolledRequest], *, timeout: float) -> bool:
+    """Wait up to `timeout` seconds for every request in `buffer` to be sent. Returns whether they were."""
+    waiter = threading.Thread(target=buffer.join, daemon=True)
+    waiter.start()
+    waiter.join(timeout)
+    return not waiter.is_alive()
+
+
+def load_groups(
+    connect: Callable[[], psycopg.Connection],
+    *,
+    stopping: threading.Event,
+    clock: Callable[[], datetime] = utc_now,
+    retry: float = MIN_GAP.total_seconds(),
+) -> list[Group]:
+    """Today's bus routes in groups, read again every `retry` seconds until Postgres answers with a schedule.
+
+    Empty if `stopping` is set first.
+    """
+    while not stopping.is_set():
+        now = clock()
+        today = now.replace(tzinfo=UTC).astimezone(CHICAGO).date()
+        try:
+            with connect() as conn:
+                routes = bus_routes(conn, service_date=today, observed_at=now)
+        except psycopg.Error as error:
+            # The type only: a connection error's message can echo the connection string.
+            logger.warning("groups: Postgres failed (%s); trying again in %s s", type(error).__name__, retry)
+        else:
+            if routes:
+                found = groups(routes)
+                logger.info("groups: %d routes in %d groups", len(routes), len(found))
+                return found
+            logger.warning("groups: no schedule covers %s; trying again in %s s", today.isoformat(), retry)
+        stopping.wait(retry)
+    return []
+
+
+def start_times(redis: Redis, groups: list[Group], *, now: datetime) -> tuple[dict[Group, datetime], datetime | None]:
+    """When each group is first due, and the end of a daily-limit block still running at `now`.
+
+    A group is due `MIN_GAP` after its last request, or at once with none. If Redis is down, every
+    group waits `MIN_GAP`.
+    """
+    try:
+        # redis-py types replies for every protocol at once; this client doesn't decode, so they are bytes.
+        last = cast("dict[bytes, bytes]", redis.hgetall(LAST_REQUEST))
+        blocked = cast("bytes | None", redis.get(BLOCKED_UNTIL))
+    except RedisError as error:
+        logger.warning("redis: start times not read (%s); waiting %s", type(error).__name__, MIN_GAP)
+        return {group: now + MIN_GAP for group in groups}, None
+    due: dict[Group, datetime] = {}
+    for group in groups:
+        sent = last.get(group_key(group).encode())
+        due[group] = now if sent is None else datetime.fromisoformat(sent.decode()) + MIN_GAP
+    blocked_until = None if blocked is None else datetime.fromisoformat(blocked.decode())
+    return due, blocked_until if blocked_until is not None and blocked_until > now else None
+
+
+def run(
+    api: CTABusAPI,
+    redis: Redis,
+    buffer: queue.Queue[PolledRequest],
+    pool: ThreadPoolExecutor,
+    groups: list[Group],
+    *,
+    connect: Callable[[], psycopg.Connection],
+    stopping: threading.Event,
+    clock: Callable[[], datetime] = utc_now,
+    tick: float = TICK,
+    drain_wait: float = DRAIN_WAIT,
+) -> int:
+    """Poll `groups` as they fall due until `stopping` is set or a poll stops the poller.
+
+    Returns:
+        The exit status: 1 after a rejected key, else 0.
+    """
+    due, blocked_until = start_times(redis, groups, now=clock())
+    in_flight: dict[Future[PollOutcome], Group] = {}
+    status = 0
+    while not stopping.is_set():
+        for future in [future for future in in_flight if future.done()]:
+            group = in_flight.pop(future)
+            outcome = future.result()
+            due[group] = outcome.next_at
+            blocked_until = outcome.blocked_until or blocked_until
+            if outcome.stop:
+                status = 1
+                stopping.set()
+        now = clock()
+        if blocked_until is not None and now >= blocked_until:
+            blocked_until = None
+        if not stopping.is_set() and blocked_until is None and not buffer.full():
+            busy = set(in_flight.values())
+            for group in groups:
+                if group not in busy and due[group] <= now:
+                    future = pool.submit(poll, api, redis, buffer, group, dispatched_at=now, connect=connect)
+                    in_flight[future] = group
+        stopping.wait(tick)
+    wait_for(in_flight)
+    if not drain(buffer, timeout=drain_wait):
+        logger.error("stop: %d requests not sent to the stream in %s s", buffer.qsize(), drain_wait)
+    return status
+
+
+@dataclass(frozen=True, kw_only=True)
+class Settings:
+    """What the poller needs from its host: where Postgres and Redis are. The key file is `read_key`'s."""
+
+    database_url: str
+    redis_url: str
+
+
+def read_settings(environ: Mapping[str, str]) -> Settings:
+    """The poller's settings from `environ`.
+
+    Raises:
+        ConfigurationError: a variable isn't set. The message names the variable, never a value.
+    """
+    for variable in (DATABASE_URL_VARIABLE, REDIS_URL_VARIABLE):
+        if variable not in environ:
+            raise ConfigurationError(f"{variable}: not set")
+    return Settings(database_url=environ[DATABASE_URL_VARIABLE], redis_url=environ[REDIS_URL_VARIABLE])
+
+
+def main() -> int:
+    """Run the poller until SIGTERM or a rejected key, and return the exit status."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        settings = read_settings(os.environ)
+        key = read_key(os.environ)
+    except (ConfigurationError, OSError) as error:
+        logger.error("poller: %s", error if isinstance(error, ConfigurationError) else type(error).__name__)
+        return 1
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
+
+    def connect() -> psycopg.Connection:
+        return psycopg.connect(settings.database_url, autocommit=True)
+
+    found = load_groups(connect, stopping=stopping)
+    if not found:
+        return 0
+    redis = Redis.from_url(settings.redis_url)
+    buffer: queue.Queue[PolledRequest] = queue.Queue(maxsize=BUFFER_SIZE)
+    threading.Thread(target=send, args=(redis, buffer), daemon=True, name="sender").start()
+    # The client is closed only after the pool has shut down, so no thread is using it.
+    with httpx.Client() as http, ThreadPoolExecutor(max_workers=len(found)) as pool:
+        api = CTABusAPI(http=http, key=key, settings=RetrySettings())
+        return run(api, redis, buffer, pool, found, connect=connect, stopping=stopping)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
