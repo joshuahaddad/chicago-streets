@@ -1,7 +1,8 @@
-"""Shared test setup: paths, the Bus Tracker records and bodies more than one test file builds, Postgres and Redis."""
+"""Shared test setup: paths, the Bus Tracker records and bodies and the GTFS feeds tests build, Postgres and Redis."""
 
 import json
 import uuid
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -142,6 +143,47 @@ def polled(*vehicles, poll_id=POLL, request_number=1):
             parsed=parse_vehicles(raw, polled_at=POLLED_AT).records,
         ),
     )
+
+
+# A small GTFS feed in CTA's layout: one route, two trips, one past midnight. Every .txt file of CTA's feed, and the
+# licence page that comes with it.
+GTFS_FILES = {
+    "agency.txt": "agency_id,agency_name,agency_url,agency_timezone,agency_lang,agency_phone,agency_fare_url\n"
+    "50066,Chicago Transit Authority,http://transitchicago.com,America/Chicago,en,1-888-YOURCTA,\n",
+    "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+    "68201,1,1,1,1,1,0,0,20261029,20261231\n",
+    "calendar_dates.txt": "service_id,date,exception_type\n68201,20261126,2\n68201,20270102,1\n",
+    "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n",
+    "routes.txt": "agency_id,route_id,route_short_name,route_long_name,route_type,route_url,route_color,"
+    "route_text_color\n"
+    "50066,22,22,Clark,3,http://www.transitchicago.com/bus/22/,565a5c,ffffff\n",
+    "shapes.txt": "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n"
+    "68205432,41.88,-87.63,1,0\n68205432,41.89,-87.63,2,3650\n",
+    "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign,pickup_type,"
+    "shape_dist_traveled\n"
+    "6820000001,08:15:00,08:15:00,1001,1,Howard,0,0\n"
+    "6820000001,08:21:30,08:21:30,1002,2,Howard,0,3650\n"
+    "6820000002,25:20:00,25:20:00,1001,1,,0,0\n"
+    "6820000002,25:30:00,25:30:00,1002,2,,0,3650\n",
+    "stops.txt": "stop_id,stop_code,stop_name,stop_desc,stop_lat,stop_lon,location_type,parent_station,"
+    "wheelchair_boarding\n"
+    "1001,1001,Clark & Example,,41.88,-87.63,0,,1\n1002,1002,Clark & Second,,41.89,-87.63,0,,1\n",
+    "transfers.txt": "from_stop_id,to_stop_id,transfer_type\n1001,1002,0\n",
+    "trips.txt": "route_id,service_id,trip_id,direction_id,block_id,shape_id,direction,wheelchair_accessible,"
+    "schd_trip_id\n"
+    "22,68201,6820000001,0,682000000701,68205432,North,1,1\n"
+    "22,68201,6820000002,0,682000000701,68205432,North,1,2\n",
+    "developers_license_agreement.htm": "<html><body>Licence</body></html>\n",
+}
+
+
+def gtfs_zip(path, files=GTFS_FILES, **replace):
+    """Write a feed zip at `path` holding `files`, with any file replaced by keyword (`stops_txt="..."`)."""
+    contents = {**files, **{name.replace("_txt", ".txt"): text for name, text in replace.items()}}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in contents.items():
+            archive.writestr(name, text)
+    return path
 
 
 @pytest.fixture(scope="session")
