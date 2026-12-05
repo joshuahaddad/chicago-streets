@@ -6,11 +6,16 @@ ValueError when a required field is missing or malformed, so a parser can drop a
 The `parse_` functions take one CSV field as text, as GTFS writes it: an empty field is null, and a
 malformed one raises ValueError. `parse_time` reads a GTFS stop time as seconds from the start of the
 service day, which can pass 24:00.
+
+`CHICAGO` is the timezone CTA's local times are in.
 """
 
 from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
+# The timezone of every local time CTA sends: Bus Tracker's timestamps and GTFS's service days.
+CHICAGO = ZoneInfo("America/Chicago")
 # GTFS writes a service date as YYYYMMDD.
 DATE_FORMAT = "%Y%m%d"
 

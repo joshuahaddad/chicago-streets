@@ -11,9 +11,9 @@ readers that aren't specific to Bus Tracker.
 
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
-from zoneinfo import ZoneInfo
 
-CHICAGO = ZoneInfo("America/Chicago")
+from chicago_streets.ingest.utils import CHICAGO
+
 TIMESTAMP_FORMAT = "%Y%m%d %H:%M:%S"  # Every call passes tmres=s.
 UNIX_EPOCH = datetime(1970, 1, 1)
 
