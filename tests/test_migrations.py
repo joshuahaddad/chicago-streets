@@ -7,6 +7,8 @@ import dataclasses
 
 import psycopg
 import pytest
+from alembic.config import main as alembic_cli
+from conftest import REPO
 
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
 
@@ -145,3 +147,16 @@ def test_a_gtfs_row_must_belong_to_a_loaded_feed(database, name):
             (f"gtfs_{name}",),
         ).fetchall()
     assert references == [("gtfs_feed",)]
+
+
+def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):
+    # As the migrate service runs it: `alembic upgrade head` in the repo, DATABASE_URL as psycopg writes it.
+    conninfo = postgres.get_connection_url(driver=None)
+    monkeypatch.setenv("DATABASE_URL", conninfo)
+    monkeypatch.chdir(REPO)
+
+    alembic_cli(argv=["upgrade", "head"])
+    try:
+        assert "positions" in primary_keys(conninfo)
+    finally:
+        alembic_cli(argv=["downgrade", "base"])

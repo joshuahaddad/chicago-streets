@@ -1,11 +1,13 @@
 """Tests for chicago_streets.ingest.stream: the poller's requests through a Redis Stream to the writer's commit."""
 
 import dataclasses
+import threading
+import time
 
 import psycopg
 import pytest
 from conftest import EVERY_FIELD, polled, vehicle
-from redis import ResponseError
+from redis import Redis, ResponseError
 
 from chicago_streets.ingest.stream import (
     CONSUMER,
@@ -19,6 +21,8 @@ from chicago_streets.ingest.stream import (
     decode,
     encode,
     ensure_group,
+    main,
+    run,
     write_entry,
 )
 from chicago_streets.ingest.writer import write_request
@@ -158,3 +162,74 @@ def test_a_redis_error_other_than_an_existing_group_is_raised(redis):
 
     with pytest.raises(ResponseError, match="WRONGTYPE"):
         ensure_group(redis)
+
+
+# The writer process
+
+
+def until(condition, timeout=5.0):
+    """Wait up to `timeout` seconds for `condition()` to hold."""
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.01)
+
+
+def writing(redis, connect, *, retry=0.01):
+    """The writer loop in a thread; returns its stop event and thread."""
+    stopping = threading.Event()
+    thread = threading.Thread(target=run, args=(redis, connect), kwargs={"stopping": stopping, "retry": retry})
+    thread.start()
+    return stopping, thread
+
+
+def test_the_writer_writes_what_the_stream_holds_until_stopped(redis, database, conn):
+    add(redis, polled(vehicle(vid="8123")))
+    stopping, thread = writing(redis, lambda: psycopg.connect(database, autocommit=True))
+
+    until(lambda: positions(conn) == ["8123"])
+    stopping.set()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert stream_state(redis) == {"stream": 0, "pending": 0, "dead": 0}
+
+
+def test_the_writer_connects_again_after_postgres_fails(redis, database, conn):
+    add(redis, polled(vehicle(vid="8123")))
+    attempts = []
+
+    def connect():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("connection refused")
+        return psycopg.connect(database, autocommit=True)
+
+    stopping, thread = writing(redis, connect)
+    until(lambda: positions(conn) == ["8123"])
+    stopping.set()
+    thread.join(timeout=5)
+
+    assert len(attempts) == 2
+
+
+def test_the_writer_waits_while_redis_is_down():
+    down = Redis(host="localhost", port=1, socket_connect_timeout=0.1)
+    stopping, thread = writing(down, no_database)
+
+    stopping.set()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+
+
+def no_database():
+    raise psycopg.OperationalError("connection refused")
+
+
+def test_main_names_a_missing_setting_and_exits_one(monkeypatch, caplog):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://example")
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
+    assert main() == 1
+    assert "REDIS_URL: not set" in caplog.text

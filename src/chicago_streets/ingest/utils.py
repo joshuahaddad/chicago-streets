@@ -8,11 +8,19 @@ malformed one raises ValueError. `parse_time` reads a GTFS stop time as seconds 
 service day, which can pass 24:00.
 
 `CHICAGO` is the timezone CTA's local times are in, and `utc_now` is our own clock, naive UTC.
+
+`read_service_settings` reads what the poller and the writer need from their host: where Postgres and
+Redis are. `configure_logging` sets up every ingest process's logging, keeping request URLs out of it.
 """
 
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from chicago_streets.errors import ConfigurationError
 
 # The timezone of every local time CTA sends: Bus Tracker's timestamps and GTFS's service days.
 CHICAGO = ZoneInfo("America/Chicago")
@@ -70,3 +78,37 @@ def parse_time(value: str) -> int | None:
 def utc_now() -> datetime:
     """Our own clock, timezone-naive UTC."""
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+DATABASE_URL_VARIABLE = "DATABASE_URL"
+REDIS_URL_VARIABLE = "REDIS_URL"
+
+
+@dataclass(frozen=True, kw_only=True)
+class ServiceSettings:
+    """Where a long-running ingest process finds Postgres and Redis."""
+
+    database_url: str
+    redis_url: str
+
+
+def read_service_settings(environ: Mapping[str, str]) -> ServiceSettings:
+    """The settings from `environ`.
+
+    Raises:
+        ConfigurationError: a variable isn't set. The message names the variable, never a value.
+    """
+    for variable in (DATABASE_URL_VARIABLE, REDIS_URL_VARIABLE):
+        if variable not in environ:
+            raise ConfigurationError(f"{variable}: not set")
+    return ServiceSettings(database_url=environ[DATABASE_URL_VARIABLE], redis_url=environ[REDIS_URL_VARIABLE])
+
+
+def configure_logging() -> None:
+    """Log at INFO to stderr, as every ingest process does, but httpx and httpcore only from WARNING.
+
+    httpx logs each request's URL at INFO, and a Bus Tracker URL holds the API key.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)

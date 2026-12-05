@@ -1,0 +1,99 @@
+# The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller, plus the
+# GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
+#
+# `.env` (untracked) sets POSTGRES_PASSWORD, CTA_BUS_TRACKER_KEY_FILE (the key file's path on the host)
+# and KEY_FILE_UID (the uid that owns that file, so the poller can read it).
+
+name: chicago-streets
+
+x-environment: &environment
+  DATABASE_URL: postgresql://chicago:${POSTGRES_PASSWORD:?set in .env}@postgres:5432/chicago_streets
+  REDIS_URL: redis://redis:6379/0
+
+x-ingest: &ingest
+  build: .
+  image: chicago-streets-ingest
+  environment: *environment
+
+services:
+  postgres:
+    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    environment:
+      POSTGRES_USER: chicago
+      POSTGRES_DB: chicago_streets
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "chicago", "-d", "chicago_streets"]
+      interval: 5s
+    restart: unless-stopped
+
+  redis:
+    image: redis:8@sha256:b80ef1faddf9f0770ea4ee3da03b9d826dc3e566d541a5ae6c833acf80307212
+    # Every XADD is on disk before Redis confirms it (note 0004).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+    restart: unless-stopped
+
+  migrate:
+    <<: *ingest
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  writer:
+    <<: *ingest
+    command: ["python", "-m", "chicago_streets.ingest.stream"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  poller:
+    <<: *ingest
+    command: ["python", "-m", "chicago_streets.ingest.poller"]
+    environment:
+      <<: *environment
+      CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key
+    user: ${KEY_FILE_UID:?set in .env}
+    secrets:
+      - bus_tracker_key
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # A rejected key exits 1 and would fail the same way again: give up after 3 restarts.
+    restart: on-failure:3
+    # A stop lets polls in flight finish (a call's deadline is 25 s) and drains the buffer (30 s).
+    stop_grace_period: 60s
+
+  gtfs-fetch:
+    <<: *ingest
+    profiles: ["fetch"]
+    command: ["python", "-m", "chicago_streets.ingest.gtfs.fetch"]
+    environment:
+      <<: *environment
+      GTFS_ARCHIVE_DIR: /archive
+    volumes:
+      - gtfs-archive:/archive
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+secrets:
+  bus_tracker_key:
+    file: ${CTA_BUS_TRACKER_KEY_FILE:?set in .env}
+
+volumes:
+  postgres:
+  redis:
+  gtfs-archive:

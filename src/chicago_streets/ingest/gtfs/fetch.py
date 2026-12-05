@@ -31,7 +31,7 @@ import psycopg
 from chicago_streets.errors import ChicagoStreetsError, ConfigurationError
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFetchError
 from chicago_streets.ingest.gtfs.load import LoadResult, feed_id, load_feed
-from chicago_streets.ingest.utils import utc_now
+from chicago_streets.ingest.utils import configure_logging, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ def fetch_and_load(
 
 def main() -> int:
     """Run one fetch, report it on stderr, and return the exit status."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
     try:
         settings = read_settings(os.environ)
         with client() as http, psycopg.connect(settings.database_url, autocommit=True) as conn:
