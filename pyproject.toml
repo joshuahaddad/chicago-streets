@@ -50,7 +50,7 @@ line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
-# TID251 bans the APIs below, in src/ only: the Gates section of docs/Style.md.
+# TID251 bans the APIs below in src/. The other code rules no lint covers are tests/test_design_rules.py.
 select = [
     "E", # pycodestyle block
     "W", 
@@ -68,12 +68,20 @@ select = [
     "T20",
     "TID251",   
     "C90", # complexity
+    "PLC0415", # imports at the top of the module
+    "ERA001", # no commented-out code
+    "D100", # every module in src/ has a docstring
+    "D104",
 ]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"collections.namedtuple".msg = "use a frozen dataclass constructed by keyword (Style: Gates)"
-"typing.NamedTuple".msg = "use a frozen dataclass constructed by keyword (Style: Gates)"
-"subprocess".msg = "run a program only through the module that owns its interface (Style: Gates)"
+# A namedtuple is built and unpacked by position, so a new or reordered field silently changes what callers get.
+"collections.namedtuple".msg = "use a frozen dataclass constructed by keyword"
+"typing.NamedTuple".msg = "use a frozen dataclass constructed by keyword"
+# To call a program, make one module its owner and exempt that module below, with a comment naming the program.
+"subprocess".msg = "run a program only through the module that owns its interface"
+# Reflection hides a renamed or moved class until it runs; a fixed table fails at import.
+"importlib".msg = "dispatch through a fixed table ({\"name\": Class}), not by reflecting over a module's names"
 
 [tool.ruff.format]
 quote-style = "double"
@@ -81,7 +89,7 @@ indent-style = "space"
 
 [tool.ruff.lint.per-file-ignores]
 "!tests/**" = ["T20"]
-"!src/**" = ["ANN", "TID251", "S101", "S603", "S607"]
+"!src/**" = ["ANN", "TID251", "S101", "S603", "S607", "PLC0415", "D100", "D104"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

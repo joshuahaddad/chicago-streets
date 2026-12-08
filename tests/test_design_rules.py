@@ -1,10 +1,36 @@
-"""The Gates in docs/Style.md that ruff cannot check: every dataclass in src/ is frozen and keyword-only."""
+"""The code rules ruff and pyright cannot check, as tests.
+
+Each check reads source text and returns what breaks the rule, so a test can run it on the package and on a
+sample that shows it finds each form.
+"""
 
 import ast
+import importlib
+import inspect
+import pkgutil
+import re
+import subprocess
 
 from conftest import REPO
 
+import chicago_streets
+from chicago_streets.errors import ChicagoStreetsError
+
 PACKAGE = REPO / "src" / "chicago_streets"
+# Functions that may exit, read the environment or configure logging: a command's entry point, and the one
+# function every main() calls to set logging up.
+MAIN = "main"
+LOGGING_SETUP = "configure_logging"
+LOGGING_CONFIG_CALLS = {"basicConfig", "dictConfig", "fileConfig", "addHandler", "setLevel"}
+TODO = re.compile(r"\b(TODO|FIXME|XXX)\b")
+ISSUE = re.compile(r"#\d+")
+# A path into someone's home directory, but not a URL segment such as `.../sites/x/home/page.html`.
+HOME_PATH = re.compile(r"(?:^|[\s\"'`(=:])(?:/home/\w|/Users/\w|~/)")
+EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b")
+
+
+def package_sources():
+    return {path.relative_to(REPO): path.read_text() for path in PACKAGE.rglob("*.py")}
 
 
 def unfrozen_dataclasses(source):
@@ -27,12 +53,99 @@ def unfrozen_dataclasses(source):
     return bad
 
 
-def test_every_dataclass_is_frozen_and_keyword_only():
-    bad = [
-        f"{path.relative_to(REPO)}: {name}"
-        for path in PACKAGE.rglob("*.py")
-        for name in unfrozen_dataclasses(path.read_text())
+def private_module_functions(source):
+    """The module-level functions in `source` whose name starts with an underscore."""
+    return [
+        node.name
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith("_")
     ]
+
+
+def enclosing_functions(tree):
+    """{node: name of the innermost function around it, or None at module level}, for every node in `tree`."""
+    owner = {}
+
+    def visit(node, function):
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) else function
+            owner[child] = inner
+            visit(child, inner)
+
+    visit(tree, None)
+    return owner
+
+
+def is_main_guard(node):
+    """True for `if __name__ == "__main__":`."""
+    test = node.test if isinstance(node, ast.If) else None
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "__main__"
+    )
+
+
+def attribute_name(node):
+    """`exit` for `sys.exit`, `environ` for `os.environ`; None for anything that isn't an attribute or name."""
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def calls_outside(source, names, allowed):
+    """(line, name) for each call of one of `names`, or use of `os.environ`, outside a function in `allowed`.
+
+    A module-level `if __name__ == "__main__":` block counts as `main`.
+    """
+    tree = ast.parse(source)
+    owner = enclosing_functions(tree)
+    guarded = {id(n) for guard in tree.body if is_main_guard(guard) for n in ast.walk(guard)}
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = attribute_name(node.func)
+        elif isinstance(node, ast.Attribute) and node.attr == "environ":
+            name = "environ"
+        else:
+            continue
+        if name in names and owner.get(node) not in allowed and not (MAIN in allowed and id(node) in guarded):
+            bad.append((node.lineno, name))
+    return sorted(set(bad))
+
+
+def loggers_not_by_module_name(source):
+    """Lines that call `getLogger` with anything but `__name__`, outside the logging set-up function."""
+    tree = ast.parse(source)
+    owner = enclosing_functions(tree)
+    bad = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and attribute_name(node.func) == "getLogger"):
+            continue
+        by_module = len(node.args) == 1 and isinstance(node.args[0], ast.Name) and node.args[0].id == "__name__"
+        if not by_module and owner.get(node) != LOGGING_SETUP:
+            bad.append(node.lineno)
+    return bad
+
+
+def todos_without_an_issue(text):
+    """The line numbers in `text` with a TODO, FIXME or XXX that cites no issue (`#43`)."""
+    return [n for n, line in enumerate(text.splitlines(), 1) if TODO.search(line) and not ISSUE.search(line)]
+
+
+def personal_details(text):
+    """(line number, what) for each home-directory path or email address in `text`."""
+    found = []
+    for n, line in enumerate(text.splitlines(), 1):
+        found += [(n, "home path")] * bool(HOME_PATH.search(line)) + [(n, "email")] * bool(EMAIL.search(line))
+    return found
+
+
+def test_every_dataclass_is_frozen_and_keyword_only():
+    # Frozen: a function it is passed to can't change it. Keyword-only: a call can't swap two same-typed fields.
+    bad = [f"{path}: {name}" for path, source in package_sources().items() for name in unfrozen_dataclasses(source)]
     assert bad == []
 
 
@@ -50,3 +163,121 @@ class C: pass
 class D: pass
 """
     assert unfrozen_dataclasses(source) == ["A", "B", "C"]
+
+
+def test_no_module_level_function_has_a_leading_underscore():
+    bad = [f"{path}: {name}" for path, source in package_sources().items() for name in private_module_functions(source)]
+    assert bad == []
+
+
+def test_the_underscore_check_skips_methods_and_nested_functions():
+    source = """
+def _helper(): pass
+async def _fetch(): pass
+def public():
+    def _inner(): pass
+class A:
+    def _method(self): pass
+"""
+    assert private_module_functions(source) == ["_helper", "_fetch"]
+
+
+def test_only_main_exits_and_reads_the_environment():
+    bad = [
+        f"{path}:{line} {name}"
+        for path, source in package_sources().items()
+        for line, name in calls_outside(source, {"exit", "environ", "getenv"}, {MAIN})
+    ]
+    assert bad == []
+
+
+def test_only_main_configures_logging():
+    bad = [
+        f"{path}:{line} {name}"
+        for path, source in package_sources().items()
+        for line, name in calls_outside(source, LOGGING_CONFIG_CALLS, {MAIN, LOGGING_SETUP})
+    ]
+    bad += [
+        f"{path}:{line} getLogger"
+        for path, source in package_sources().items()
+        for line in loggers_not_by_module_name(source)
+    ]
+    assert bad == []
+
+
+def test_the_main_checks_find_each_form():
+    source = """
+import logging, os, sys
+TOKEN = os.environ["X"]
+logger = logging.getLogger(__name__)
+other = logging.getLogger("httpx")
+def run():
+    sys.exit(1)
+    os.getenv("Y")
+    logging.basicConfig()
+def configure_logging():
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+def main():
+    os.environ.get("Z")
+    logging.basicConfig()
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+    exits = calls_outside(source, {"exit", "environ", "getenv"}, {MAIN})
+    logging_calls = calls_outside(source, LOGGING_CONFIG_CALLS, {MAIN, LOGGING_SETUP})
+    assert (exits, logging_calls, loggers_not_by_module_name(source)) == (
+        [(3, "environ"), (7, "exit"), (8, "getenv")],
+        [(9, "basicConfig")],
+        [5],
+    )
+
+
+def test_every_exception_derives_from_the_package_base():
+    # Importing every module also shows that none does work at import time: none needs the environment.
+    bad = []
+    for info in pkgutil.walk_packages(chicago_streets.__path__, "chicago_streets."):
+        module = importlib.import_module(info.name)
+        for name, value in inspect.getmembers(module, inspect.isclass):
+            defined_here = value.__module__ == module.__name__
+            if defined_here and issubclass(value, BaseException) and not issubclass(value, ChicagoStreetsError):
+                bad.append(f"{module.__name__}.{name}")
+    assert bad == []
+
+
+def test_every_todo_cites_an_issue():
+    paths = [*PACKAGE.rglob("*.py"), *(REPO / "tests").glob("*.py")]
+    bad = [
+        f"{p.relative_to(REPO)}:{n}"
+        for p in paths
+        if p.name != __file__.split("/")[-1]
+        for n in todos_without_an_issue(p.read_text())
+    ]
+    assert bad == []
+
+
+def test_the_todo_check_needs_an_issue_number():
+    assert todos_without_an_issue("x = 1  # TODO: retry\ny = 2  # TODO(#43): retry\nz = 3  # FIXME later") == [1, 3]
+
+
+def test_no_tracked_file_holds_a_home_path_or_an_email():
+    # The repo is public: nothing personal goes in it.
+    files = subprocess.run(["git", "ls-files"], cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
+    bad = []
+    for name in files:
+        path = REPO / name
+        if name == "uv.lock" or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            text = path.read_text()
+        except UnicodeDecodeError:
+            continue
+        bad += [f"{name}:{line} {what}" for line, what in personal_details(text)]
+    assert bad == []
+
+
+def test_the_personal_details_check_finds_paths_and_emails_but_not_urls():
+    # Built from parts, so this file doesn't hold what the scan looks for.
+    home, tilde, at = "/" + "home", "~" + "/", "@" + "example.com"
+    text = f"see {home}/alice/key\nopen {tilde}notes\nhttps://example.org/sites/x{home}/page.html\nmail a.b{at}\n"
+    assert personal_details(text) == [(1, "home path"), (2, "home path"), (4, "email")]
