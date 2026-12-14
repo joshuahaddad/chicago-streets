@@ -8,7 +8,7 @@ The ingest services poll Bus Tracker's vehicle positions and store them in Postg
 | `redis` | Redis 8, `appendonly yes`, `appendfsync always` | unless stopped |
 | `migrate` | `alembic upgrade head`, once, before the writer and the poller | none |
 | `writer` | [`ingest/stream.py`](../src/chicago_streets/ingest/stream.py) `main`: the stream into Postgres | unless stopped |
-| `poller` | [`ingest/poller.py`](../src/chicago_streets/ingest/poller.py) `main`: Bus Tracker onto the stream | on failure, 3 times; 60 s to stop |
+| `poller` | [`ingest/poller.py`](../src/chicago_streets/ingest/poller.py) `main`: Bus Tracker onto the stream | unless stopped; 60 s to stop |
 | `gtfs-fetch` | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `main`: one fetch and load of the schedule | only when run |
 
 ## Setup
@@ -29,5 +29,9 @@ docker compose up -d poller
 ```
 
 The poller reads its route groups once, at start; restart it to pick up a new schedule. `docker compose stop poller` lets the polls in flight finish and gives its buffer 30 s to reach the stream.
+
+At start the poller logs each group's last request, so a gap shows in its own log. Every stop logs one line, `stop: <cause>; <drain outcome>; exit <status>`: the signal (SIGTERM, SIGINT), `key rejected`, or `unhandled <type>`.
+
+A rejected key exits 1. Redis keeps a short hash of that key (`poller:key_rejected`), so when Compose starts the poller again with the same key, it logs when CTA rejected it and waits without polling. To recover, replace the key file and run `docker compose restart poller`.
 
 Logs never hold a request URL, because a Bus Tracker URL holds the key: `configure_logging` in [`ingest/utils.py`](../src/chicago_streets/ingest/utils.py) logs httpx only from WARNING.

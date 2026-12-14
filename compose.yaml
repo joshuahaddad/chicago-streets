@@ -71,8 +71,10 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-    # A rejected key exits 1 and would fail the same way again: give up after 3 restarts.
-    restart: on-failure:3
+    # Back after any exit, as the other services are: with on-failure, a daemon restart's SIGTERM (exit 0)
+    # left the poller down for 47 h (#55). A rejected key still doesn't loop: the poller exits 1 and keeps
+    # a hash of the key in Redis, and a poller started with that key waits for a stop without polling.
+    restart: unless-stopped
     # A stop lets polls in flight finish (a call's deadline is 25 s) and drains the buffer (30 s).
     stop_grace_period: 60s
 
