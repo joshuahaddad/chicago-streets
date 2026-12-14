@@ -1,16 +1,21 @@
 """Tests for chicago_streets.ingest.poller: when a group is polled next, and what one poll hands on (note 0004)."""
 
+import logging
+import os
 import queue
+import signal
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import httpx
 import psycopg
+import pytest
 from conftest import NO_DATA, POLLED_AT, body, gtfs_zip, polled, vehicle
 from redis import ConnectionError as RedisConnectionError
 from redis import Redis
 
+from chicago_streets.ingest import poller
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 from chicago_streets.ingest.gtfs.load import load_feed
@@ -18,10 +23,12 @@ from chicago_streets.ingest.gtfs.schedule import RouteTrips
 from chicago_streets.ingest.poller import (
     BLOCKED_UNTIL,
     BUFFER_SIZE,
+    KEY_REJECTED,
     LAST_REQUEST,
     MIN_GAP,
     NO_SCHEDULE_WAIT,
     SEND_RETRY,
+    Stopped,
     drain,
     groups,
     load_groups,
@@ -29,6 +36,8 @@ from chicago_streets.ingest.poller import (
     next_request,
     poll,
     poll_id,
+    rejected_at,
+    remember_rejection,
     request_count_key,
     run,
     send,
@@ -341,22 +350,22 @@ def running(redis, handler, groups, *, stopping, connect=no_database):
         return run(client, redis, buffer, pool, groups, connect=connect, stopping=stopping, tick=0.01)
 
 
-def test_a_rejected_key_stops_the_loop_with_status_one_after_sending_its_request(redis):
+def test_a_rejected_key_stops_the_loop_after_sending_its_request(redis):
     def handler(request):
         return answer(errors=[{"msg": "Invalid API access key supplied"}])
 
-    assert running(redis, handler, [("22",)], stopping=threading.Event()) == 1
+    assert running(redis, handler, [("22",)], stopping=threading.Event()) == Stopped(key_rejected=True)
     assert redis.xlen(STREAM) == 1
 
 
-def test_a_stop_lets_the_poll_in_flight_finish_and_sends_it_with_status_zero(redis):
+def test_a_stop_lets_the_poll_in_flight_finish_and_sends_it(redis):
     stopping = threading.Event()
 
     def handler(request):
         stopping.set()  # As SIGTERM does, while the request is out.
         return answer(vehicle(vid="1", rt="22"))
 
-    assert running(redis, handler, [("22",)], stopping=stopping) == 0
+    assert running(redis, handler, [("22",)], stopping=stopping) == Stopped()
     assert redis.xlen(STREAM) == 1
 
 
@@ -392,3 +401,115 @@ def test_main_names_a_missing_setting_and_exits_one(monkeypatch, caplog):
 
     assert main() == 1
     assert "REDIS_URL: not set" in caplog.text
+
+
+def test_the_loop_stops_on_an_exception_it_does_not_expect_and_still_sends_what_was_polled(redis, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("not for the log")
+
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        monkeypatch.setattr(poller, "poll", boom)  # The next dispatch fails.
+        return answer(vehicle(vid="1", rt="22"))
+
+    ended = running(redis, handler, [("22",), ("36",)], stopping=threading.Event())
+
+    assert isinstance(ended.error, RuntimeError)
+    assert (ended.key_rejected, ended.unsent) == (False, 0)
+
+
+def test_start_logs_each_groups_last_request_and_how_long_ago(redis, caplog):
+    caplog.set_level(logging.INFO)
+    redis.hset(LAST_REQUEST, "22", (DISPATCHED_AT - timedelta(hours=47, minutes=3)).isoformat())
+
+    start_times(redis, [("22",), ("36",)], now=DISPATCHED_AT)
+
+    assert "start: group 22: last request 2026-11-18T15:13:00 UTC, 1 day, 23:03:00 ago" in caplog.text
+    assert "start: group 36: no request recorded" in caplog.text
+
+
+def test_a_rejected_key_is_remembered_for_that_key_only(redis):
+    remember_rejection(redis, KEY, at=DISPATCHED_AT)
+
+    assert rejected_at(redis, KEY) == DISPATCHED_AT
+    assert rejected_at(redis, "another-fake-key") is None
+    assert KEY.encode() not in redis.hgetall(KEY_REJECTED).values()
+
+
+# The process: main, from its environment, with Bus Tracker answered by a fake transport
+
+
+@pytest.fixture
+def service(redis, redis_server, monkeypatch, tmp_path, caplog):
+    """main's environment on the test Redis, one group, signal handlers put back after; returns `serve(handler)`.
+
+    `serve` runs main with Bus Tracker answered by `handler` and returns its exit status.
+    """
+    key_file = tmp_path / "key"
+    key_file.write_text(KEY)
+    url = f"redis://{redis_server.get_container_host_ip()}:{redis_server.get_exposed_port(6379)}/0"
+    monkeypatch.setenv("REDIS_URL", url)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
+    monkeypatch.setenv("CTA_BUS_TRACKER_KEY_FILE", str(key_file))
+    monkeypatch.setattr(poller, "load_groups", lambda connect, *, stopping: [("22",)])
+    caplog.set_level(logging.INFO)
+    saved = {each: signal.getsignal(each) for each in (signal.SIGTERM, signal.SIGINT)}
+    client = httpx.Client
+
+    def serve(handler):
+        monkeypatch.setattr(poller.httpx, "Client", lambda: client(transport=httpx.MockTransport(handler)))
+        return main()
+
+    yield serve
+    for each, handler in saved.items():
+        signal.signal(each, handler)
+
+
+def sigterm():
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def test_sigterm_logs_the_signal_and_exits_zero_after_sending_what_was_polled(service, redis, caplog):
+    def handler(request):
+        sigterm()  # As Docker's stop does, while the request is out.
+        return answer(vehicle(vid="1", rt="22"))
+
+    assert service(handler) == 0
+    assert "stop: SIGTERM; every request sent to the stream; exit 0" in caplog.text
+    assert redis.xlen(STREAM) == 1
+
+
+def test_a_rejected_key_logs_and_exits_one_and_is_remembered(service, redis, caplog):
+    def handler(request):
+        return answer(errors=[{"msg": "Invalid API access key supplied"}])
+
+    assert service(handler) == 1
+    assert "stop: key rejected; every request sent to the stream; exit 1" in caplog.text
+    assert rejected_at(redis, KEY) is not None
+
+
+def test_a_key_already_rejected_is_not_sent_and_the_poller_waits_for_a_stop(service, redis, caplog):
+    remember_rejection(redis, KEY, at=DISPATCHED_AT)
+    requests = []
+    threading.Timer(0.2, sigterm).start()
+
+    assert service(lambda request: requests.append(request) or answer()) == 1
+    assert requests == []
+    assert "CTA rejected this key at 2026-11-20T14:16:00 UTC; not polling" in caplog.text
+    assert "stop: SIGTERM while waiting for a new key; nothing polled; exit 1" in caplog.text
+
+
+def test_an_unhandled_exception_logs_its_type_but_not_its_message_and_exits_one(service, monkeypatch, caplog):
+    message = "https://example.invalid/?key=" + "not-for-the-log"  # Built, so the frame's source line differs.
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(poller, "poll", boom)
+
+    assert service(lambda request: answer()) == 1
+    assert "stop: unhandled RuntimeError; every request sent to the stream; exit 1" in caplog.text
+    assert "unhandled RuntimeError, raised at:" in caplog.text
+    assert "not-for-the-log" not in caplog.text

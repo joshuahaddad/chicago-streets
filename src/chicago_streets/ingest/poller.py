@@ -18,14 +18,21 @@ shares only Redis, whose commands are atomic, and the buffer, a `queue.Queue`. W
 full, `poll` waits for room.
 
 `main` runs the poller as a process. `load_groups` reads the groups once, waiting for Postgres and a
-schedule. `start_times` reads from Redis when each group is due and any daily-limit block. `run` is the
-loop: every `TICK` it dispatches the groups that are due to the thread pool, unless a block is running
-or the buffer is full. The sender thread (`send`) moves the buffer to the stream, trying a request
-again every `SEND_RETRY` while Redis is down. On a stop (SIGTERM, or a rejected key) the loop
-dispatches nothing more, lets the polls in flight finish, and gives the buffer up to `DRAIN_WAIT` to
-reach the stream.
+schedule. `start_times` reads from Redis when each group is due and any daily-limit block, and logs each
+group's last request, so a gap shows in the poller's own log. `run` is the loop: every `TICK` it
+dispatches the groups that are due to the thread pool, unless a block is running or the buffer is full.
+The sender thread (`send`) moves the buffer to the stream, trying a request again every `SEND_RETRY`
+while Redis is down. On a stop (SIGTERM or SIGINT, a rejected key, or an exception the loop doesn't
+expect) the loop dispatches nothing more, lets the polls in flight finish, and gives the buffer up to
+`DRAIN_WAIT` to reach the stream.
+
+Every way out of `main` logs one line, `stop: <cause>; <drain outcome>; exit <status>`. A rejected key
+exits 1, and Redis keeps a short SHA-256 of that key (`KEY_REJECTED`). Compose restarts the poller
+whatever its exit status, so a poller that starts with a key already rejected doesn't poll: it logs when
+the key was rejected and waits for a stop. A new key file and a restart start polling again.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +41,7 @@ import signal
 import sys
 import threading
 import time as clock_time
+import traceback
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for
@@ -54,7 +62,13 @@ from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
 from chicago_streets.ingest.gtfs.schedule import RouteTrips, bus_routes, next_departure
 from chicago_streets.ingest.stream import add
-from chicago_streets.ingest.utils import CHICAGO, configure_logging, read_service_settings, utc_now
+from chicago_streets.ingest.utils import (
+    CHICAGO,
+    ServiceSettings,
+    configure_logging,
+    read_service_settings,
+    utc_now,
+)
 from chicago_streets.ingest.writer import PolledRequest
 
 logger = logging.getLogger(__name__)
@@ -75,6 +89,7 @@ DRAIN_WAIT = 30.0  # Seconds the buffer gets to reach the stream on a stop.
 
 LAST_REQUEST = "poller:last_request"  # A hash: a group's routes, joined by commas, to its last dispatch.
 BLOCKED_UNTIL = "poller:blocked_until"
+KEY_REJECTED = "poller:key_rejected"  # A hash: `key`, a short SHA-256 of the key CTA rejected, and `at`, when.
 COUNT_KEPT = timedelta(days=2)
 
 type Group = tuple[str, ...]
@@ -87,6 +102,18 @@ class PollOutcome:
     next_at: datetime
     blocked_until: datetime | None = None
     stop: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class Stopped:
+    """How `run` ended: by a rejected key, by an exception it didn't expect, or else by a stop from outside.
+
+    `unsent` is the number of requests the drain left in the buffer.
+    """
+
+    key_rejected: bool = False
+    error: Exception | None = None
+    unsent: int = 0
 
 
 def groups(routes: list[RouteTrips]) -> list[Group]:
@@ -246,6 +273,11 @@ def drain(buffer: queue.Queue[PolledRequest], *, timeout: float) -> bool:
     return not waiter.is_alive()
 
 
+def unsent_after_drain(buffer: queue.Queue[PolledRequest], *, timeout: float) -> int:
+    """Drain `buffer` for up to `timeout` seconds, and return how many requests were not sent."""
+    return 0 if drain(buffer, timeout=timeout) else buffer.unfinished_tasks
+
+
 def load_groups(
     connect: Callable[[], psycopg.Connection],
     *,
@@ -292,9 +324,23 @@ def start_times(redis: Redis, groups: list[Group], *, now: datetime) -> tuple[di
     due: dict[Group, datetime] = {}
     for group in groups:
         sent = last.get(group_key(group).encode())
-        due[group] = now if sent is None else datetime.fromisoformat(sent.decode()) + MIN_GAP
+        last_request = None if sent is None else datetime.fromisoformat(sent.decode())
+        log_last_request(group, last_request, now=now)
+        due[group] = now if last_request is None else last_request + MIN_GAP
     blocked_until = None if blocked is None else datetime.fromisoformat(blocked.decode())
-    return due, blocked_until if blocked_until is not None and blocked_until > now else None
+    if blocked_until is not None and blocked_until > now:
+        logger.warning("start: daily limit blocks polling until %s UTC", blocked_until.isoformat())
+        return due, blocked_until
+    return due, None
+
+
+def log_last_request(group: Group, last_request: datetime | None, *, now: datetime) -> None:
+    """Log when `group` was last requested and how long ago, so a gap shows in the poller's own log."""
+    if last_request is None:
+        logger.info("start: group %s: no request recorded", group_key(group))
+        return
+    ago = timedelta(seconds=int((now - last_request).total_seconds()))
+    logger.info("start: group %s: last request %s UTC, %s ago", group_key(group), last_request.isoformat(), ago)
 
 
 def run(
@@ -309,15 +355,40 @@ def run(
     clock: Callable[[], datetime] = utc_now,
     tick: float = TICK,
     drain_wait: float = DRAIN_WAIT,
-) -> int:
-    """Poll `groups` as they fall due until `stopping` is set or a poll stops the poller.
+) -> Stopped:
+    """Poll `groups` as they fall due until `stopping` is set, a poll stops the poller, or an exception.
 
-    Returns:
-        The exit status: 1 after a rejected key, else 0.
+    Whatever ends it, the polls in flight finish and the buffer gets `drain_wait` seconds to reach the stream.
     """
-    due, blocked_until = start_times(redis, groups, now=clock())
     in_flight: dict[Future[PollOutcome], Group] = {}
-    status = 0
+    key_rejected, error = False, None
+    try:
+        key_rejected = poll_until_stopped(
+            api, redis, buffer, pool, groups, in_flight, connect=connect, stopping=stopping, clock=clock, tick=tick
+        )
+    except Exception as caught:  # Any exception: the stop line names its type, and the poller exits 1.
+        error = caught
+        stopping.set()
+    wait_for(in_flight)
+    return Stopped(key_rejected=key_rejected, error=error, unsent=unsent_after_drain(buffer, timeout=drain_wait))
+
+
+def poll_until_stopped(
+    api: CTABusAPI,
+    redis: Redis,
+    buffer: queue.Queue[PolledRequest],
+    pool: ThreadPoolExecutor,
+    groups: list[Group],
+    in_flight: dict[Future[PollOutcome], Group],
+    *,
+    connect: Callable[[], psycopg.Connection],
+    stopping: threading.Event,
+    clock: Callable[[], datetime],
+    tick: float,
+) -> bool:
+    """`run`'s loop, which adds each poll it dispatches to `in_flight`. Returns whether a key was rejected."""
+    due, blocked_until = start_times(redis, groups, now=clock())
+    key_rejected = False
     while not stopping.is_set():
         for future in [future for future in in_flight if future.done()]:
             group = in_flight.pop(future)
@@ -325,7 +396,7 @@ def run(
             due[group] = outcome.next_at
             blocked_until = outcome.blocked_until or blocked_until
             if outcome.stop:
-                status = 1
+                key_rejected = True
                 stopping.set()
         now = clock()
         if blocked_until is not None and now >= blocked_until:
@@ -337,37 +408,112 @@ def run(
                     future = pool.submit(poll, api, redis, buffer, group, dispatched_at=now, connect=connect)
                     in_flight[future] = group
         stopping.wait(tick)
-    wait_for(in_flight)
-    if not drain(buffer, timeout=drain_wait):
-        logger.error("stop: %d requests not sent to the stream in %s s", buffer.qsize(), drain_wait)
+    return key_rejected
+
+
+def key_fingerprint(key: str) -> str:
+    """A short SHA-256 of `key`: enough to tell one key from another, never the key."""
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def remember_rejection(redis: Redis, key: str, *, at: datetime) -> None:
+    """Keep in Redis that CTA rejected `key` at `at` (naive UTC)."""
+    remember(lambda: redis.hset(KEY_REJECTED, mapping={"key": key_fingerprint(key), "at": at.isoformat()}))
+
+
+def rejected_at(redis: Redis, key: str) -> datetime | None:
+    """When CTA rejected `key`, if Redis keeps that it did. None for another key, or if Redis is down."""
+    try:
+        marker = cast("dict[bytes, bytes]", redis.hgetall(KEY_REJECTED))
+    except RedisError as error:
+        logger.warning("redis: rejected key not read (%s)", type(error).__name__)
+        return None
+    if marker.get(b"key") != key_fingerprint(key).encode() or b"at" not in marker:
+        return None
+    return datetime.fromisoformat(marker[b"at"].decode())
+
+
+def stop_line(cause: str, *, status: int, unsent: int | None = None) -> int:
+    """Log the one line every way out of `main` leaves, naming its cause, and return `status`.
+
+    `unsent` is the drain's outcome: None when nothing was polled, so there was nothing to drain.
+    """
+    if unsent is None:
+        drained = "nothing polled"
+    elif unsent == 0:
+        drained = "every request sent to the stream"
+    else:
+        drained = f"{unsent} requests not sent to the stream in {DRAIN_WAIT:g} s"
+    logger.log(logging.INFO if status == 0 else logging.ERROR, "stop: %s; %s; exit %d", cause, drained, status)
     return status
 
 
-def main() -> int:
-    """Run the poller until SIGTERM or a rejected key, and return the exit status."""
-    configure_logging()
-    try:
-        settings = read_service_settings(os.environ)
-        key = read_key(os.environ)
-    except (ConfigurationError, OSError) as error:
-        logger.error("poller: %s", error if isinstance(error, ConfigurationError) else type(error).__name__)
-        return 1
-    stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
+def log_unhandled(error: Exception) -> None:
+    """Log an exception's type and frames, but not its message, which can hold a request URL and so the key."""
+    frames = "".join(traceback.format_tb(error.__traceback__))
+    logger.error("unhandled %s, raised at:\n%s", type(error).__name__, frames.rstrip())
+
+
+def serve(settings: ServiceSettings, key: str, *, stopping: threading.Event, received: list[str]) -> int:
+    """Poll until a stop, and return the exit status. `received` names the signals that set `stopping`."""
+
+    def stopped_by() -> str:
+        return received[0] if received else "stop requested"
 
     def connect() -> psycopg.Connection:
         return psycopg.connect(settings.database_url, autocommit=True)
 
+    redis = Redis.from_url(settings.redis_url)
+    rejected = rejected_at(redis, key)
+    if rejected is not None:
+        logger.error(
+            "start: CTA rejected this key at %s UTC; not polling. Replace the key file and restart the poller.",
+            rejected.isoformat(),
+        )
+        while not stopping.wait(TICK):
+            pass
+        return stop_line(f"{stopped_by()} while waiting for a new key", status=1)
     found = load_groups(connect, stopping=stopping)
     if not found:
-        return 0
-    redis = Redis.from_url(settings.redis_url)
+        return stop_line(f"{stopped_by()} before the first poll", status=0)
     buffer: queue.Queue[PolledRequest] = queue.Queue(maxsize=BUFFER_SIZE)
     threading.Thread(target=send, args=(redis, buffer), daemon=True, name="sender").start()
     # The client is closed only after the pool has shut down, so no thread is using it.
     with httpx.Client() as http, ThreadPoolExecutor(max_workers=len(found)) as pool:
         api = CTABusAPI(http=http, key=key, settings=RetrySettings())
-        return run(api, redis, buffer, pool, found, connect=connect, stopping=stopping)
+        ended = run(api, redis, buffer, pool, found, connect=connect, stopping=stopping)
+    if ended.error is not None:
+        log_unhandled(ended.error)
+        return stop_line(f"unhandled {type(ended.error).__name__}", status=1, unsent=ended.unsent)
+    if ended.key_rejected:
+        remember_rejection(redis, key, at=utc_now())
+        return stop_line("key rejected", status=1, unsent=ended.unsent)
+    return stop_line(stopped_by(), status=0, unsent=ended.unsent)
+
+
+def main() -> int:
+    """Run the poller until SIGTERM, SIGINT or a rejected key, and return the exit status."""
+    configure_logging()
+    try:
+        settings = read_service_settings(os.environ)
+        key = read_key(os.environ)
+    except (ConfigurationError, OSError) as error:
+        cause = error if isinstance(error, ConfigurationError) else type(error).__name__
+        return stop_line(f"configuration: {cause}", status=1)
+    stopping = threading.Event()
+    received: list[str] = []
+
+    def on_signal(signum: int, frame: object) -> None:
+        received.append(signal.Signals(signum).name)
+        stopping.set()
+
+    for each in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(each, on_signal)
+    try:
+        return serve(settings, key, stopping=stopping, received=received)
+    except Exception as error:  # Outside the loop: groups, Redis or the HTTP client failed in a way not expected.
+        log_unhandled(error)
+        return stop_line(f"unhandled {type(error).__name__}", status=1)
 
 
 if __name__ == "__main__":
