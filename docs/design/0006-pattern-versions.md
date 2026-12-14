@@ -28,7 +28,7 @@ Measured on 2026-12-13:
 
 **A version is a run of identical content, and it's timed by when it was seen.**
 
-- `pattern_version`, keyed by (`pid`, `first_seen`): `last_seen`, the content hash, `rtdir`, `dtrid`.
+- `pattern_version`, keyed by (`pid`, `first_seen`): `last_seen`, the content hash, `rtdir`, `dtrid`, `ln`.
 - `pattern_point`, keyed by (`pid`, `first_seen`, `seq`): `typ`, `stpid`, `stpnm`, `lat`, `lon`, `pdist`. Waypoints are stored too, with `pdist` null.
 - A fetch whose hash matches the `pid`'s latest version only moves that version's `last_seen`. A different hash inserts a new version, even if it equals an older one: A, then B, then A again is three versions. The hash detects a change. It isn't the key.
 - The fetch time is taken before the request.
@@ -36,9 +36,11 @@ Measured on 2026-12-13:
 
 **A position joins as of its time, and the gaps stay unknown.** A position on `pid` p at time t takes p's version with `first_seen` ≤ t ≤ `last_seen`. A position between one version's `last_seen` and the next one's `first_seen` gets no version: CTA changed the pattern somewhere in that window, and nothing says when. #52 stores that, the way it stores `bracket_s`, and doesn't guess. When sweeps fail, `last_seen` stops moving and the window grows, which shows in the data.
 
-**The first fetch is backdated.** Positions from Dec 5 on came before any pattern was stored, and CTA serves only current patterns, so those versions can't be rebuilt. A `pid`'s first version takes `first_seen` from its first position. That's an assumption, and a sanity check guards it (open question 1).
+**The first fetch is backdated.** Positions from Dec 5 on came before any pattern was stored, and CTA serves only current patterns, so those versions can't be rebuilt. A `pid`'s first version takes `first_seen` from its first position. That's an assumption, and a sanity check guards it: a position whose `pdist` is past the end of its pattern shows a pattern that has since changed.
 
-**`ln` isn't stored** (but see open question 1).
+**`ln` is kept** on `pattern_version`. It's the end of the pattern, which the backdating check needs.
+
+**The as-of lookup is a plain view in #51's migration, `position_version`.** It pairs each position with the `pattern_version` of its `pid` whose `first_seen` ≤ `tmstmp` ≤ `last_seen`, or with none when the position falls in a gap. Every consumer then shares one definition of "which version, or unknown". It's a plain view, so Postgres inlines it and a caller's filters still reach `positions`' indexes: not a function, and not materialized.
 
 **Detours are stored as ordinary `pid`s**, with `dtrid` kept on the version. The `dtrpt` points and `getdetours` are left to their own tables later. #52 needs neither.
 
@@ -48,7 +50,7 @@ Measured on 2026-12-13:
 - A changed fetch adds a version.
 - The fetch time is taken before the request.
 - A race between two writers can't store bad data.
-- Seed versions A, B, A of one `pid`. Each position joins to the right version, and positions in the gaps get none.
+- Seed versions A, B, A of one `pid`. Each position joins to the right version, and positions in the gaps get none, through the view.
 
 ## Alternatives
 
@@ -67,8 +69,6 @@ Measured on 2026-12-13:
 
 ## Open questions
 
-1. **The backdating check.** A position whose `pdist` is past the end of its pattern shows a pattern that has since changed. That needs `ln` or the last stop's `pdist`, which is a reason to keep `ln`.
-2. **Where the as-of lookup lives.** A view or function from #51, which the join test above exercises, or a query inside #52.
-3. **The fetch time for `first_seen`.** It's taken before the request, so a pattern that changes during a request gets a `first_seen` a few seconds early.
-4. **Detour tables.** `dtrpt` and `getdetours` (`ver`, `startdt`, `enddt`) in a follow-up, if a later model needs them. `getdetours`' `ver` could also replace the sweep as the signal for detour `pid`s.
-5. **Measured in the build:** the watcher's query on `positions` has an index or a time bound, and every `pid` seen so far gets a version (the issue's checks).
+1. **The fetch time for `first_seen`.** It's taken before the request, so a pattern that changes during a request gets a `first_seen` a few seconds early.
+2. **Detour tables.** `dtrpt` and `getdetours` (`ver`, `startdt`, `enddt`) in a follow-up, if a later model needs them. `getdetours`' `ver` could also replace the sweep as the signal for detour `pid`s.
+3. **Measured in the build:** the watcher's query on `positions` has an index or a time bound, and every `pid` seen so far gets a version (the issue's checks).
