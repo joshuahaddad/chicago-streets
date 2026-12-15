@@ -32,7 +32,7 @@ Measured on 2026-12-13:
 - `pattern_point`, keyed by (`pid`, `first_seen`, `seq`): `typ`, `stpid`, `stpnm`, `lat`, `lon`, `pdist`. Waypoints are stored too, with `pdist` null.
 - A fetch whose hash matches the `pid`'s latest version only moves that version's `last_seen`. A different hash inserts a new version, even if it equals an older one: A, then B, then A again is three versions. The hash detects a change. It isn't the key.
 - The fetch time is taken before the request.
-- A version and its points are split into two tables. Otherwise every point row would carry `first_seen`, `last_seen`, the hash and `rtdir`, and each hourly sweep would update about 45,000 point rows to record one fact per `pid`.
+- A version and its points are split into two tables. Otherwise every point row would carry `first_seen`, `last_seen`, the hash and `rtdir`, and each hourly sweep would update about 156,000 point rows to record one fact per `pid`. That count was measured on 2026-12-13: 742 versions hold 155,719 points.
 
 **A position joins as of its time, and the gaps stay unknown.** A position on `pid` p at time t takes p's version with `first_seen` ≤ t ≤ `last_seen`. A position between one version's `last_seen` and the next one's `first_seen` gets no version: CTA changed the pattern somewhere in that window, and nothing says when. #52 stores that, the way it stores `bracket_s`, and doesn't guess. When sweeps fail, `last_seen` stops moving and the window grows, which shows in the data.
 
