@@ -67,7 +67,7 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 - The rebuild deletes that `stsd` and inserts it again in one transaction. It is idempotent, and readers never see half a day.
 - `positions` is indexed on `(vid, tmstmp)`, so the rebuild reads a `tmstmp` window for the day (its start plus about 30 h) and then filters on `stsd`.
 
-**Columns (draft):** `vid`, `stsd`, `stst`, `pid` and pattern version, `seq`, `stpid`, `arrived_at`, `departed_at`, `bracket_s`.
+**Columns (draft):** `vid`, `stsd`, `stst`, `pid` and pattern version, `seq`, `stpid`, `arrived_at`, `departed_at`, `bracket_s`, `pattern_gap_s`, `pattern_backfilled`.
 
 ## How the labels are checked
 
