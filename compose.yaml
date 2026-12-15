@@ -1,8 +1,8 @@
-# The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller, plus the
-# GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
+# The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller; note 0006's
+# pattern watcher; and the GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
 #
 # `.env` (untracked) sets POSTGRES_PASSWORD, CTA_BUS_TRACKER_KEY_FILE (the key file's path on the host)
-# and KEY_FILE_UID (the uid that owns that file, so the poller can read it).
+# and KEY_FILE_UID (the uid that owns that file, so the poller and the watcher can read it).
 
 name: chicago-streets
 
@@ -77,6 +77,26 @@ services:
     restart: unless-stopped
     # A stop lets polls in flight finish (a call's deadline is 25 s) and drains the buffer (30 s).
     stop_grace_period: 60s
+
+  # The only writer of patterns (note 0006): new pids every 5 minutes, every stored pid every hour. It
+  # writes its requests and patterns to Postgres itself, and counts its requests in Redis.
+  watcher:
+    <<: *ingest
+    command: ["python", "-m", "chicago_streets.ingest.watcher"]
+    environment:
+      <<: *environment
+      CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key
+    user: ${KEY_FILE_UID:?set in .env}
+    secrets:
+      - bus_tracker_key
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    # A stop ends the pass after the call in flight, whose deadline is 25 s.
+    stop_grace_period: 30s
 
   gtfs-fetch:
     <<: *ingest

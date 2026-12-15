@@ -1,6 +1,6 @@
 """The schema the migrations in migrations/versions build.
 
-Design note 0004's request log, raw bodies and positions, and note 0003's GTFS feeds.
+Design note 0004's request log, raw bodies and positions, note 0003's GTFS feeds and note 0006's pattern versions.
 """
 
 import dataclasses
@@ -41,7 +41,7 @@ def columns(conninfo, table):
     return dict(rows)
 
 
-def test_each_table_is_keyed_by_the_request_the_observation_or_the_feed(database):
+def test_each_table_is_keyed_by_the_request_the_observation_the_feed_or_the_version(database):
     assert primary_keys(database) == {
         "alembic_version": ["version_num"],
         "gtfs_agency": ["feed_id", "agency_id"],
@@ -55,6 +55,8 @@ def test_each_table_is_keyed_by_the_request_the_observation_or_the_feed(database
         "gtfs_stops": ["feed_id", "stop_id"],
         "gtfs_transfers": ["feed_id", "from_stop_id", "to_stop_id"],
         "gtfs_trips": ["feed_id", "trip_id"],
+        "pattern_point": ["pid", "first_seen", "seq"],
+        "pattern_version": ["pid", "first_seen"],
         "positions": ["vid", "tmstmp"],
         "raw_body": ["poll_id", "request_number"],
         "request_log": ["poll_id", "request_number"],
@@ -147,6 +149,100 @@ def test_a_gtfs_row_must_belong_to_a_loaded_feed(database, name):
             (f"gtfs_{name}",),
         ).fetchall()
     assert references == [("gtfs_feed",)]
+
+
+def insert_version(conn, first_seen, last_seen, pid=5432):
+    conn.execute(
+        """
+        INSERT INTO pattern_version (pid, first_seen, last_seen, content_hash, rtdir, dtrid, ln)
+        VALUES (%s, %s, %s, repeat('a', 64), 'Northbound', NULL, 3650.0)
+        """,
+        (pid, first_seen, last_seen),
+    )
+
+
+def test_a_pattern_version_keeps_its_times_hash_direction_detour_and_length(database):
+    assert columns(database, "pattern_version") == {
+        "pid": "integer",
+        "first_seen": "timestamp without time zone",
+        "last_seen": "timestamp without time zone",
+        "content_hash": "text",
+        "rtdir": "text",
+        "dtrid": "text",
+        "ln": "double precision",
+    }
+
+
+def test_a_pattern_point_has_the_fields_of_a_point(database):
+    assert columns(database, "pattern_point").keys() == {
+        "pid",
+        "first_seen",
+        "seq",
+        "typ",
+        "stpid",
+        "stpnm",
+        "lat",
+        "lon",
+        "pdist",
+    }
+
+
+@pytest.mark.parametrize(
+    ("first_seen", "last_seen"),
+    [
+        ("2026-12-05 12:00:00", "2026-12-05 13:00:00"),  # Inside the stored version.
+        ("2026-12-05 09:00:00", "2026-12-05 10:00:00"),  # Ends where the stored version starts.
+        ("2026-12-05 11:00:00", "2026-12-05 10:00:00"),  # Ends before it starts.
+    ],
+)
+def test_a_pids_versions_cannot_overlap_or_run_backwards(database, first_seen, last_seen):
+    with psycopg.connect(database) as conn:
+        insert_version(conn, "2026-12-05 10:00:00", "2026-12-05 14:00:00")
+        with pytest.raises(psycopg.errors.IntegrityError):
+            insert_version(conn, first_seen, last_seen)
+
+
+def test_another_pids_version_may_cover_the_same_time(database):
+    with psycopg.connect(database) as conn:
+        insert_version(conn, "2026-12-05 10:00:00", "2026-12-05 14:00:00")
+        insert_version(conn, "2026-12-05 10:00:00", "2026-12-05 14:00:00", pid=5433)
+
+
+@pytest.mark.parametrize(
+    ("typ", "stpid", "pdist", "allowed"),
+    [("S", "1001", 0.0, True), ("W", None, None, True), ("S", "1001", None, False), ("W", None, 0.0, False)],
+)
+def test_a_stop_has_a_stop_id_and_pdist_and_a_waypoint_has_neither(database, typ, stpid, pdist, allowed):
+    insert = """
+        INSERT INTO pattern_point (pid, first_seen, seq, typ, stpid, stpnm, lat, lon, pdist)
+        VALUES (5432, '2026-12-05 10:00:00', 1, %s, %s, %s, 41.88, -87.63, %s)
+    """
+    with psycopg.connect(database) as conn:
+        insert_version(conn, "2026-12-05 10:00:00", "2026-12-05 14:00:00")
+        if allowed:
+            conn.execute(insert, (typ, stpid, stpid and "Clark & Example", pdist))
+        else:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(insert, (typ, stpid, stpid and "Clark & Example", pdist))
+
+
+def test_a_point_must_belong_to_a_stored_version(database):
+    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.ForeignKeyViolation):
+        conn.execute("""
+            INSERT INTO pattern_point (pid, first_seen, seq, typ, lat, lon)
+            VALUES (5432, '2026-12-05 10:00:00', 1, 'W', 41.88, -87.63)
+        """)
+
+
+def test_position_version_is_a_plain_view_with_every_position_column(database):
+    with psycopg.connect(database) as conn:
+        kinds = conn.execute(
+            "SELECT relname, relkind FROM pg_class WHERE relname IN ('position_version', 'pattern_version')"
+        ).fetchall()
+    assert dict(kinds) == {"position_version": "v", "pattern_version": "r"}
+    view = columns(database, "position_version")
+    assert view.keys() == {*columns(database, "positions"), "version_first_seen"}
+    assert view["version_first_seen"] == "timestamp without time zone"
 
 
 def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):
