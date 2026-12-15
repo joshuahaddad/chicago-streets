@@ -51,6 +51,12 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 
 **Each stop event stores the length of its bracket**, the seconds between the two pings it was interpolated from. A 10-minute gap across three stops still gets times, but the bus could have passed the first of them up to about 8.5 minutes later than the interpolated time, if it sat in traffic without reporting. #54 chooses a cutoff or a weighting from the bracket length. Nothing is dropped here.
 
+**Each stop event stores `pattern_gap_s`**, how long its pattern went unconfirmed around the event: the seconds between the last successful fetch of its `pid` at or before the event and the first successful fetch after it. A fetch with the same content moves a version's `last_seen` across any outage (note 0006), so a stop event's pattern can have gone unchecked for a long time around it. `pattern_gap_s` sits next to `bracket_s`, and nothing is dropped here either.
+
+**Each stop event stores `pattern_backfilled`**, true when the event comes before the later of two times: its `pid`'s first successful fetch, and the watcher's first sweep at 2026-12-15 02:20 UTC. That covers the history from Dec 5 that note 0006 backdates, and the 23 h deployment gap from 2026-12-14 03:12 to 2026-12-15 02:20 UTC. We count that gap as backfilled too, because it's history from before the watcher ran, and it's allowed through while clean data is scarce.
+
+**#54's baseline cutoff drops stop events with `pattern_gap_s` over 2 hours**, two hourly sweeps. Backfilled events are allowed through for now, because nearly all data so far comes before the watcher ran: 15,056,771 of 15,184,340 positions on 2026-12-15. Once there's enough clean data, backfilled events are excluded too.
+
 **Detours.** A stop event is looked for only on the pattern the bus is on. Stops a detour skips get no row: predicting a skipped stop is out of scope. When a run changes `pid` between two pings, the stop on both patterns joins them. The distance is counted in two parts, from the first ping to the stop on the old pattern and from the stop to the second ping on the new one, and the time is interpolated over the total.
 
 **Unmatched runs are labeled.** The label needs only the pings and the pattern, never GTFS.
@@ -61,7 +67,7 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 - The rebuild deletes that `stsd` and inserts it again in one transaction. It is idempotent, and readers never see half a day.
 - `positions` is indexed on `(vid, tmstmp)`, so the rebuild reads a `tmstmp` window for the day (its start plus about 30 h) and then filters on `stsd`.
 
-**Columns (draft):** `vid`, `stsd`, `stst`, `pid` and pattern version, `seq`, `stpid`, `arrived_at`, `departed_at`, `bracket_s`.
+**Columns (draft):** `vid`, `stsd`, `stst`, `pid` and pattern version, `seq`, `stpid`, `arrived_at`, `departed_at`, `bracket_s`, `pattern_gap_s`, `pattern_backfilled`.
 
 ## How the labels are checked
 
@@ -78,12 +84,14 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 - **The schedule's time as the terminal departure.** That would label a bus that left 4 minutes late as on time, and the model would learn the timetable.
 - **A boolean low-confidence flag on gaps.** It fixes a cutoff before #54 has measured anything. The bracket length keeps the choice open.
 - **Dropping runs with no trip number or GTFS match.** That would remove routes 50, 35, 81, J14 and 15 entirely.
+- **A gap rule in the pattern store.** A fetch more than 2 h after a version's `last_seen` would start a new version, so an outage would stay unknown, as a gap between versions. It would have dropped all 1,989,451 positions in a 23 h deployment gap with no pattern change behind it. And detours change the `pid`, not the content, so the rule would mostly catch outages, not changes. `pattern_gap_s` keeps the outage visible and leaves the cutoff to #54.
 
 ## Tradeoffs
 
 - Interpolation assumes constant speed between two pings, so a mid-route departure lands somewhere inside the dwell, later than the arrival and earlier than the actual departure. The error is bounded by the bracket, which is stored.
 - The 70 mph cap and the running max can drop a good ping that follows a bad one. The bracket then grows, and that's visible.
 - A table means a rebuild after late pings, where a view would need none. In exchange, training reads are cheap and a day's labels don't change between two reads.
+- `pattern_gap_s` and the 2 h cutoff assume patterns change slowly. A pattern changed in place inside an unchecked window would give its stops a silently wrong `pdist`, and so wrong departure times, with nothing in the row to show it but the gap's length.
 
 ## Open questions
 
@@ -93,3 +101,5 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 4. **Speed limits.** Posted limits per segment could replace the flat 70 mph cap.
 5. **GTFS-realtime.** If CTA's feed gives trip IDs in the static format, the trip match becomes a join (note 0003, open question 2).
 6. **The 50 runs a day with a backwards jump over 2,000 ft.** What they are: a GPS fault, a reset, or a second trip under one `stst`. The cleaning handles them either way. The build should look at a few.
+7. **Enough clean data.** When there's enough data after the watcher started to exclude backfilled events. And after a few weeks of sweeps, how to count `changed` outcomes, a `pid`'s versions after its first, to test the assumption that patterns change slowly.
+8. **A successful fetch of a `pid`.** `pattern_gap_s` is computed from `request_log` (`call = 'getpatterns'`, the `pid`s in `params`, `request_start_time`, `error`, `raw_body`). A request can succeed while one `pid` in it fails or returns no data. The build should count a fetch as successful for a `pid` only when the request has no error and its body holds that `pid`'s pattern. The detail is left to the build.
