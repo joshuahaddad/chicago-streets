@@ -25,12 +25,13 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 
 **One model, and its label is the departure.** A rider has to be at the stop before the bus leaves, so departure is what matters at every stop. Arrival is stored as well but isn't a label. A rider who waits indoors and wants the arrival is a later product question, not a second model now.
 
-**A run is one vehicle on one scheduled trip: `(vid, stsd, stst)`.** A stop event is a run plus the pattern's `seq`.
+**A run is one vehicle on one scheduled trip: `(vid, stsd, stst)`.** A stop event is a run plus the stop's `stpid` and its `visit`: one row per physical departure.
 
 - `tatripid` is unusable (see Context).
 - `origtatripno` is empty on whole routes, and one trip number can belong to two buses on a day.
 - `vid` has to be in the key. Without it, a run would mix two buses' pings, and an interpolation between them gives a time neither bus was there.
-- `seq`, not `stpid`, because a pattern can visit a stop twice (route 43).
+- `visit` is the 1-based count of that `stpid`'s visits within the run, counted in pattern order while walking the run. Route 43 visits a stop twice, so `stpid` alone isn't enough.
+- `seq` isn't in the key, because it's per pattern. A run that changes `pid` would give the stop at the switch a `seq` on each pattern, and so two rows for one departure. With `stpid` and `visit` it gets one, and no reader has to remove duplicates. `seq` and `pid` stay as columns.
 - A run can contain more than one `pid`.
 - A run keyed this way agreed with `origtatripno` wherever there was one (1 exception in 17,714). It needs no trip number, so the unnamed routes get labels too.
 - A bus moved to another trip gets a new `stst`, so it starts a new run.
@@ -57,7 +58,7 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 
 **#54's baseline cutoff drops stop events with `pattern_gap_s` over 2 hours**, two hourly sweeps. Backfilled events are allowed through for now, because nearly all data so far comes before the watcher ran: 15,056,771 of 15,184,340 positions on 2026-12-15. Once there's enough clean data, backfilled events are excluded too.
 
-**Detours.** A stop event is looked for only on the pattern the bus is on. Stops a detour skips get no row: predicting a skipped stop is out of scope. When a run changes `pid` between two pings, the stop on both patterns joins them. The distance is counted in two parts, from the first ping to the stop on the old pattern and from the stop to the second ping on the new one, and the time is interpolated over the total.
+**Detours.** A stop event is looked for only on the pattern the bus is on. Stops a detour skips get no row: predicting a skipped stop is out of scope. When a run changes `pid` between two pings, the stop on both patterns joins them. The distance is counted in two parts, from the first ping to the stop on the old pattern and from the stop to the second ping on the new one, and the time is interpolated over the total. That stop's row stores the new `pid`, its pattern version and its `seq` on the new pattern, and `pattern_gap_s` and `pattern_backfilled` come from the new `pid`. The label is the departure, and the bus departs on the new pattern.
 
 **Unmatched runs are labeled.** The label needs only the pings and the pattern, never GTFS.
 
@@ -67,7 +68,7 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 - The rebuild deletes that `stsd` and inserts it again in one transaction. It is idempotent, and readers never see half a day.
 - `positions` is indexed on `(vid, tmstmp)`, so the rebuild reads a `tmstmp` window for the day (its start plus about 30 h) and then filters on `stsd`.
 
-**Columns (draft):** `vid`, `stsd`, `stst`, `pid` and pattern version, `seq`, `stpid`, `arrived_at`, `departed_at`, `bracket_s`, `pattern_gap_s`, `pattern_backfilled`.
+**Columns:** `vid`, `stsd`, `stst`, `stpid`, `visit` (the key), `pid` and pattern version (`pattern_version`'s `first_seen`), `seq`, `arrived_at`, `departed_at`, `bracket_s`, `pattern_gap_s`, `pattern_backfilled`.
 
 ## How the labels are checked
 
@@ -75,6 +76,15 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 - **Order.** Departures don't decrease in `seq` within a run. The cleaning guarantees this, so it's a test.
 - **Coverage.** The share of a run's pattern stops with no label, by route. Skipped detour stops and gaps both show up here; the bracket length tells them apart.
 - **Sizing** is measured on a recorded day in the build, once #51 has stored patterns.
+
+Measured in the build, on Thursday 2026-12-10 (2.11M positions, 18,809 runs), on a copy of the day in a scratch database:
+
+- **Sizing.** 1,081,078 stop events, about 57 a run. Monday 2026-12-14 gave 1,072,834. The two days take 607 MB with the key, about 300 MB a day.
+- **Rebuild time.** 37–43 s for one day: about 9 s to read the positions, 11 s to label the runs, 3 s for `pattern_gap_s` and `pattern_backfilled`, and the rest to delete and insert.
+- **Coverage.** 5.9% of the runs' pattern stops have no label (67,591 of 1,148,669). Every one is at the edge of a run, none between two labels: 19,213 before a run's first label, 17,317 at the last stop, 15,807 after the last label, and 15,254 on the 292 runs with no label at all. 40 of those runs are on `502458` (X49), which has no stored pattern. By route, from 1.4% (35) to 32% (192). The loss is at a run's edges, so routes with few stops a run lose the largest share.
+- **Brackets.** Median 32 s, 99th percentile 152 s. 3,145 events (0.3%) come from a bracket over 10 minutes.
+- **Delay steps.** `match_trip` matched 17,234 of the 18,809 runs. Joined to the trip's stop times by `stpid` and `visit`, the step between neighbouring stops' delays is 14 s at the median, 44 s at the 90th percentile, 138 s at the 99th and 437 s at the 99.9th. A spike, a step one way and the next step back, both over 2 minutes, happens 85 times in 74 runs, and twice over 5 minutes. They repeat at the same few stops (316 and 17646 on route 192, 15369 on route 8, 4847 on route 147), which points at those stops' schedule times or `pdist`, not at single bad pings.
+- **Backwards jumps over 2,000 ft** (open question 6): 24 in 23 runs on Dec 10, 38 in 36 runs on Dec 14.
 
 ## Alternatives
 
@@ -96,10 +106,12 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 ## Open questions
 
 1. **Storing the GTFS trip match.** Whether `arrivals` stores the matched `trip_id`, or computes it at check time as note 0003 chose, which keeps it right when a feed arrives late. Runs on six-digit `pid`s have no GTFS shape, so some runs never match. They can't take part in the delay-step check.
-2. **The stop event's key when a run changes `pid`.** `seq` is per pattern. Which pattern's `seq` the stop at the switch takes, about 1 run a day.
+2. **The stop event's key when a run changes `pid`.** `seq` is per pattern. Which pattern's `seq` the stop at the switch takes, about 1 run a day. Answered: the key is `(vid, stsd, stst, stpid, visit)`, and the stop at the switch takes the new pattern's `pid`, version and `seq` (see Decisions).
 3. **Inference with a dropped ping** (for #53/#54): use the last good ping, or extrapolate at the speed of the two before it. Both are options for a backtest.
 4. **Speed limits.** Posted limits per segment could replace the flat 70 mph cap.
 5. **GTFS-realtime.** If CTA's feed gives trip IDs in the static format, the trip match becomes a join (note 0003, open question 2).
-6. **The 50 runs a day with a backwards jump over 2,000 ft.** What they are: a GPS fault, a reset, or a second trip under one `stst`. The cleaning handles them either way. The build should look at a few.
+6. **The 50 runs a day with a backwards jump over 2,000 ft.** What they are: a GPS fault, a reset, or a second trip under one `stst`. The cleaning handles them either way. The build should look at a few. Looked at on Dec 10: none was a single bad ping. Two kinds:
+   - **The bus reports the trip while it drives to the trip's start.** `pdist` falls steadily, then sits at 0 at the terminal, and the trip starts. Bus 4364's run at 18:58 started at 30,403 ft and fell to 12,317 ft in 6 minutes, then sat at 0. The running max keeps the first ping, so the trip's real pings are dropped until they pass it: that run has no label before `seq` 127, and its first label has a 2,315 s bracket. 33 runs on Dec 10 start at least 2,000 ft ahead of where they later are.
+   - **The bus finishes and reappears later under the same `stst`.** It reaches the end of the pattern, goes quiet for 30 to 60 minutes, and sends a few pings mid-pattern, probably on its next trip. The cleaning drops them, and the run's labels are already complete.
 7. **Enough clean data.** When there's enough data after the watcher started to exclude backfilled events. And after a few weeks of sweeps, how to count `changed` outcomes, a `pid`'s versions after its first, to test the assumption that patterns change slowly.
 8. **A successful fetch of a `pid`.** `pattern_gap_s` is computed from `request_log` (`call = 'getpatterns'`, the `pid`s in `params`, `request_start_time`, `error`, `raw_body`). A request can succeed while one `pid` in it fails or returns no data. The build should count a fetch as successful for a `pid` only when the request has no error and its body holds that `pid`'s pattern. The detail is left to the build.
