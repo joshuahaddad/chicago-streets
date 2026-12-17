@@ -4,6 +4,7 @@ Every pattern and ping here is made up. The tests on a recorded day are in test_
 """
 
 import json
+import math
 import random
 import uuid
 from datetime import date, datetime, timedelta
@@ -17,20 +18,29 @@ from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.pattern_store import write_request
 from chicago_streets.labels import arrivals
-from chicago_streets.labels.arrivals import MAX_SPEED, Ping, Stop, label_run, main, rebuild_day, trip_start
+from chicago_streets.labels.arrivals import MAX_SPEED, Ping, Stop, label_run, main, placed, rebuild_day, trip_start
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
 V1 = datetime(2026, 12, 1)  # A pattern version's first_seen.
 V2 = datetime(2026, 12, 2)
+HOME = (41.88, -87.63)  # Where every made-up stop and ping is, unless a test moves it.
 
 
 def stops(*points, seq_step=1):
     """A pattern's stops from (stpid, pdist) pairs, numbered from `seq_step` in steps of `seq_step`."""
-    return tuple(Stop(seq=seq_step * (n + 1), stpid=stpid, pdist=pdist) for n, (stpid, pdist) in enumerate(points))
+    return tuple(
+        Stop(seq=seq_step * (n + 1), stpid=stpid, pdist=pdist, lat=HOME[0], lon=HOME[1])
+        for n, (stpid, pdist) in enumerate(points)
+    )
 
 
-def ping(seconds, pdist, *, pid=1, version=V1):
-    return Ping(tmstmp=T0 + timedelta(seconds=seconds), pid=pid, version=version, pdist=pdist)
+def ping(seconds, pdist, *, pid=1, version=V1, at=HOME):
+    return Ping(tmstmp=T0 + timedelta(seconds=seconds), pid=pid, version=version, pdist=pdist, lat=at[0], lon=at[1])
+
+
+def east(feet):
+    """A point `feet` east of HOME."""
+    return (HOME[0], HOME[1] + feet / (364_000 * math.cos(math.radians(HOME[0]))))
 
 
 def seconds(at):
@@ -111,6 +121,90 @@ def test_a_ping_with_no_pattern_version_is_set_aside():
     pings = [ping(0, 800), ping(20, 1000, version=None), ping(40, 1150)]
 
     assert times(label_run(pings, ONE_STOP)) == [("1000", 22.857, 22.857, 40.0)]
+
+
+# Pings that aren't where their pdist says
+
+
+def test_a_bus_that_waits_elsewhere_at_pdist_0_and_then_at_the_terminal_departs_from_the_terminal():
+    # Bus 7946 on 2026-12-10: at 0 ft eight miles away, quiet for 54 minutes, then at 0 ft at the first stop.
+    away = [ping(30 * n, 0, at=east(42_000)) for n in range(4)]
+    terminal = [ping(3300 + 30 * n, 0) for n in range(5)]
+    trip = [ping(3450, 600), ping(3480, 1300)]
+
+    events = label_run(away + terminal + trip, EVERY_1000)
+
+    assert placed(away + terminal + trip, EVERY_1000) == terminal + trip
+    assert times(events)[0] == ("S0", None, 3420.0, 30.0)
+
+
+def test_a_ping_at_pdist_0_away_from_the_first_stop_is_set_aside_whatever_the_gap():
+    # Bus 1171 on 2026-12-10: at the first stop, then 6 minutes later 5,000 ft up the route still reporting 0 ft.
+    pings = [ping(0, 0), ping(359, 0, at=east(5000)), ping(390, 5829, at=east(5800)), ping(420, 6742, at=east(6700))]
+
+    events = label_run(pings, EVERY_1000)
+
+    # Kept, the stale 0 would put the first stop's departure at 359 s.
+    assert times(events)[0] == ("S0", None, 0.0, 390.0)
+
+
+def test_a_stale_ping_after_a_silence_is_set_aside():
+    # Bus 8214 on 2026-12-10: after 30 minutes the first ping repeats the last distance, miles from the last place.
+    pings = [ping(0, 1000), ping(30, 1500), ping(1830, 1500, at=east(9000)), ping(1860, 10000, at=east(9100))]
+
+    events = label_run(pings, EVERY_1000)
+
+    # Kept, it would drop the 10,000 ft ping as too fast and the run would end at 1,500 ft.
+    assert placed(pings, EVERY_1000) == [pings[0], pings[1], pings[3]]
+    assert times(events)[1] == ("S2", 137.647, 137.647, 1830.0)
+
+
+def test_the_pings_after_a_stale_one_are_set_aside_while_their_pdist_stays_frozen():
+    pings = [
+        ping(0, 1000),
+        ping(30, 1500),
+        ping(1830, 1500, at=east(9000)),
+        ping(1860, 1520, at=east(9300)),
+        ping(1890, 10000, at=east(9400)),
+    ]
+
+    assert placed(pings, EVERY_1000) == [pings[0], pings[1], pings[4]]
+
+
+def test_a_parked_bus_whose_position_drifts_across_a_silence_is_kept():
+    pings = [ping(0, 5000), ping(30, 5000), ping(330, 5000, at=east(800)), ping(360, 5600)]
+
+    assert placed(pings, EVERY_1000) == pings
+
+
+def test_a_bus_that_creeps_forward_at_the_terminal_and_goes_back_departs_from_its_last_ping_there():
+    pings = [
+        ping(0, 0),
+        ping(30, 0),
+        ping(60, 40),
+        ping(90, 40),
+        ping(120, 0),
+        ping(150, 0),
+        ping(180, 600),
+        ping(210, 1300),
+    ]
+
+    events = label_run(pings, EVERY_1000)
+
+    # The first departure is at 30 s, 0 ft to 40 ft; the bus goes back to the stop and leaves at 150 s.
+    assert trip_start(pings, EVERY_1000) == 1
+    assert times(events)[0] == ("S0", None, 150.0, 30.0)
+
+
+def test_a_mid_route_ping_at_pdist_0_is_not_the_start():
+    # Bus 8270 on 2026-12-10: 11 minutes quiet, then 0 ft two miles up the route, then 13,304 ft.
+    pings = [ping(0, 0), ping(78, 65), ping(110, 748, at=east(550)), ping(767, 0, at=east(12_274))]
+    pings += [ping(793, 13304, at=east(12_500)), ping(823, 14255, at=east(13_400))]
+
+    events = label_run(pings, EVERY_1000)
+
+    assert times(events)[0] == ("S0", None, 0.0, 78.0)
+    assert [e.stpid for e in events][-1] == "S14"
 
 
 # Where the trip starts
@@ -274,7 +368,7 @@ def pattern_record(pid, stop_records):
         "ln": 3000.0,
         "rtdir": "Eastbound",
         "pt": [
-            {"seq": n + 1, "lat": 41.9, "lon": -87.7 + n / 1000, "typ": "S", "stpid": stpid, "stpnm": f"Stop {stpid}",
+            {"seq": n + 1, "lat": 41.88, "lon": -87.63 + n / 1000, "typ": "S", "stpid": stpid, "stpnm": f"Stop {stpid}",
              "pdist": pdist}
             for n, (stpid, pdist) in enumerate(stop_records)
         ],

@@ -7,7 +7,7 @@ are skipped.
 """
 
 import os
-from datetime import date
+from datetime import date, datetime
 
 import psycopg
 import pytest
@@ -94,3 +94,25 @@ def test_runs_that_drive_to_their_first_stop_under_the_trip_are_labeled_from_tha
         (DAY,),
     ).fetchall()
     assert first == [("4364", 4524, 1), ("8391", 1970, 3)]
+
+
+def test_pings_not_where_their_pdist_says_are_set_aside_and_a_creep_at_the_terminal_is_not_the_start(conn):
+    rows = conn.execute(
+        """
+        SELECT vid, seq, departed_at, bracket_s FROM arrivals
+        WHERE stsd = %s AND (vid, stst, seq) IN (('7946', 57060, 1), ('1171', 71790, 1), ('8214', 43680, 196),
+                                                 ('8625', 63480, 1))
+        ORDER BY vid
+        """,
+        (DAY,),
+    ).fetchall()
+    assert rows == [
+        # A stale 0 ft, 5,000 ft up the route after 6 minutes quiet, is set aside: the bus left at its last ping there.
+        ("1171", 1, datetime(2026, 12, 11, 1, 59, 50), 390.0),
+        # The pings at 0 ft eight miles away are set aside, and the bus leaves from the terminal.
+        ("7946", 1, datetime(2026, 12, 10, 21, 52, 21), 41.0),
+        # After 33 minutes quiet, a ping repeating 42,232 ft miles on is set aside: the stops between share the gap.
+        ("8214", 196, datetime(2026, 12, 10, 19, 13, 10, 415577), 1999.0),
+        # Creeping 90-123 ft at the terminal and going back to 0 ft for 28 minutes isn't the start.
+        ("8625", 1, datetime(2026, 12, 11, 0, 14, 29), 42.0),
+    ]

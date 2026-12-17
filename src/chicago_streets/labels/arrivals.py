@@ -5,12 +5,22 @@ The rules are in docs/design/0005-stop-departures.md. A run is one vehicle on on
 
 - A ping is placed on its pattern version, which `position_version` joins as of the ping's time. A ping with
   no version is set aside: without a pattern its `pdist` can't be placed against any stop.
-- The trip starts at the ping before the run's first `TRIP_START_STOPS` stop departures in a row, and the pings
-  before it are set aside. A departure is a stop between two pings on one pattern version, at or past the first
-  and before the second. "In a row" is a running max: a ping below the last one starts the count again from
-  it, and a ping more than 70 mph on is skipped. A bus that reports the trip while it drives to the trip's
-  first stop, its `pdist` falling, so starts at its last ping there. A run that never has that many departures
-  starts at its first ping.
+- A ping that isn't where its `pdist` says is set aside, before anything below looks at it:
+  - At or before the pattern's first stop, a ping farther than `START_RADIUS` from that stop isn't at the start
+    of the trip: CTA holds `pdist` at 0 while a bus is anywhere before its route.
+  - Past the first stop, a stale ping: it comes `STALE_GAP` or more after the run's last ping on the same
+    pattern version, its `pdist` is within `STALE_PDIST` of that ping's, and it has moved more than
+    `STALE_DISTANCE` from it. The pings after it are set aside too while their `pdist` stays within
+    `STALE_PDIST` of that ping's and they're still more than `STALE_DISTANCE` from it.
+- The trip starts at the later of two pings, and the pings before it are set aside:
+  - the ping before the run's first `TRIP_START_STOPS` stop departures in a row. A departure is a stop between
+    two pings on one pattern version, at or past the first and before the second. "In a row" is a running max:
+    a ping below the last one starts the count again from it, and a ping more than 70 mph on is skipped. A bus
+    that reports the trip while it drives to the trip's first stop, its `pdist` falling, so starts at its last
+    ping there.
+  - the last ping at or before the first stop, before the run first goes past its second stop, on the run's
+    first pattern version: a bus that creeps forward at the terminal and goes back to the stop hasn't left.
+  A run with neither starts at its first ping.
 - Pings are cleaned in time order. A ping is dropped when its distance is below the last kept ping's (the
   running max), or when it implies more than 70 mph from the last kept ping.
 - When the run changes pattern between the last kept ping and the next, the stop on both patterns joins
@@ -35,6 +45,7 @@ import argparse
 import bisect
 import itertools
 import logging
+import math
 import os
 import sys
 import time
@@ -57,6 +68,15 @@ logger = logging.getLogger(__name__)
 MAX_SPEED = 70 * 5280 / 3600
 # A run's trip starts at its first this many stop departures in a row. Measured on 2026-12-10 and 12-14 (note 0005).
 TRIP_START_STOPS = 1
+# Feet in a degree of latitude.
+FEET_PER_DEGREE = 364_000
+# A ping at or before a pattern's first stop and farther than this from it, in feet, isn't at the trip's start.
+START_RADIUS = 1500
+# A ping after a silence this long whose pdist is within STALE_PDIST feet of the last ping's, while it has moved
+# more than STALE_DISTANCE feet, is stale. Measured on 2026-12-10 and 12-14 (note 0005).
+STALE_GAP = timedelta(seconds=120)
+STALE_PDIST = 50
+STALE_DISTANCE = 1500
 # How far past a service day's start its runs' positions are read: trips start up to about 26.6 h in.
 WINDOW = timedelta(hours=30)
 # The watcher's first sweep. A stop event before it, or before its pid's first successful fetch, is backfilled.
@@ -65,11 +85,14 @@ WATCHER_FIRST_SWEEP = datetime(2026, 12, 15, 2, 20)
 type PatternKey = tuple[int, datetime]  # (pid, version first_seen)
 
 POSITIONS = """
-    SELECT vid, stst, tmstmp, pid, pdist, version_first_seen FROM position_version
+    SELECT vid, stst, tmstmp, pid, pdist, version_first_seen, lat, lon FROM position_version
     WHERE tmstmp >= %s AND tmstmp < %s AND stsd = %s AND stst IS NOT NULL
     ORDER BY vid, stst, tmstmp
 """
-STOPS = "SELECT pid, first_seen, seq, stpid, pdist FROM pattern_point WHERE typ = 'S' ORDER BY pid, first_seen, seq"
+STOPS = (
+    "SELECT pid, first_seen, seq, stpid, pdist, lat, lon FROM pattern_point WHERE typ = 'S' "
+    "ORDER BY pid, first_seen, seq"
+)
 # Every getpatterns request that got no error, with the pids it asked for. Its body says which it holds.
 FETCHES = """
     SELECT request_start_time, poll_id, request_number, params->>'pid' FROM request_log
@@ -89,12 +112,14 @@ COPY_ROWS = """
 
 @dataclass(frozen=True, kw_only=True)
 class Ping:
-    """One position of a run: when, on which pattern version (None in a gap between versions), how far along."""
+    """One position of a run: when, on which pattern version (None in a gap between versions), how far along, where."""
 
     tmstmp: datetime
     pid: int
     version: datetime | None
     pdist: float
+    lat: float
+    lon: float
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -104,6 +129,8 @@ class Stop:
     seq: int
     stpid: str
     pdist: float
+    lat: float
+    lon: float
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -168,6 +195,67 @@ def find_join(
             if stop.stpid == old[i].stpid and stop.pdist <= before:
                 return i, j
     return None
+
+
+def feet_apart(a: Ping, lat: float, lon: float) -> float:
+    """The distance in feet from a ping to a point, flat: the points are at most a few miles apart."""
+    north = (lat - a.lat) * FEET_PER_DEGREE
+    east = (lon - a.lon) * FEET_PER_DEGREE * math.cos(math.radians(a.lat))
+    return math.hypot(north, east)
+
+
+def placed(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> list[Ping]:
+    """A run's pings that are where their `pdist` says: versionless and misplaced pings set aside (see the module
+    docstring)."""
+    kept: list[Ping] = []
+    frozen: Ping | None = None  # The last ping before a stale one, while the pings after it stay stale.
+    for ping in pings:
+        if ping.version is None or (ping.pid, ping.version) not in patterns:
+            continue
+        first = patterns[(ping.pid, ping.version)][0]
+        if ping.pdist <= first.pdist:
+            frozen = None
+            if feet_apart(ping, first.lat, first.lon) <= START_RADIUS:
+                kept.append(ping)
+            continue
+        if frozen is not None and stale(frozen, ping):
+            continue
+        frozen = None
+        last = kept[-1] if kept else None
+        if last is not None and ping.tmstmp - last.tmstmp >= STALE_GAP and stale(last, ping):
+            frozen = last
+            continue
+        kept.append(ping)
+    return kept
+
+
+def stale(last: Ping, ping: Ping) -> bool:
+    """True when `ping`, on `last`'s pattern version, has `last`'s pdist but has moved away from it."""
+    return (
+        (ping.pid, ping.version) == (last.pid, last.version)
+        and abs(ping.pdist - last.pdist) <= STALE_PDIST
+        and feet_apart(ping, last.lat, last.lon) > STALE_DISTANCE
+    )
+
+
+def first_stop_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> int:
+    """The index of the run's last ping at or before its first stop, before it first goes past its second stop,
+    on its first pattern version; 0 when it has none."""
+    if not pings or pings[0].version is None:
+        return 0
+    key = (pings[0].pid, pings[0].version)
+    stops = patterns[key]
+    if len(stops) < 2:
+        return 0
+    last = 0
+    for i, ping in enumerate(pings):
+        if (ping.pid, ping.version) != key:
+            return 0
+        if i and pings[i - 1].pdist <= stops[1].pdist < ping.pdist:
+            return last
+        if ping.pdist <= stops[0].pdist:
+            last = i
+    return 0
 
 
 def trip_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> int:
@@ -241,8 +329,9 @@ def label_run(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop
     """The stop events of one run, in the order the run walks its stops (see the module docstring)."""
     events: list[StopEvent] = []
     visits: Counter[str] = Counter()
-    pings = list(pings)
-    for track in clean(pings[trip_start(pings, patterns) :], patterns):
+    pings = placed(pings, patterns)
+    start = max(trip_start(pings, patterns), first_stop_start(pings, patterns))
+    for track in clean(pings[start:], patterns):
         alongs = [k.along for k in track.kept]
         for segment in track.segments:
             stops = patterns[segment.key]
@@ -341,7 +430,9 @@ def read_patterns(conn: psycopg.Connection) -> dict[PatternKey, tuple[Stop, ...]
     """Every stored pattern version's stops, in `seq` order."""
     rows = conn.execute(STOPS).fetchall()
     return {
-        key: tuple(Stop(seq=seq, stpid=stpid, pdist=pdist) for _, _, seq, stpid, pdist in group)
+        key: tuple(
+            Stop(seq=seq, stpid=stpid, pdist=pdist, lat=lat, lon=lon) for _, _, seq, stpid, pdist, lat, lon in group
+        )
         for key, group in itertools.groupby(rows, key=lambda row: (row[0], row[1]))
     }
 
@@ -368,7 +459,10 @@ def rebuild_day(conn: psycopg.Connection, stsd: date) -> DayResult:
     runs = 0
     for (vid, stst), group in itertools.groupby(positions, key=lambda row: (row[0], row[1])):
         runs += 1
-        pings = (Ping(tmstmp=t, pid=pid, version=version, pdist=pdist) for _, _, t, pid, pdist, version in group)
+        pings = (
+            Ping(tmstmp=t, pid=pid, version=version, pdist=pdist, lat=lat, lon=lon)
+            for _, _, t, pid, pdist, version, lat, lon in group
+        )
         rows += [
             (
                 stsd,
