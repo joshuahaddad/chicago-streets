@@ -16,7 +16,8 @@ from chicago_streets.ingest import writer
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.pattern_store import write_request
-from chicago_streets.labels.arrivals import MAX_SPEED, Ping, Stop, label_run, main, rebuild_day
+from chicago_streets.labels import arrivals
+from chicago_streets.labels.arrivals import MAX_SPEED, Ping, Stop, label_run, main, rebuild_day, trip_start
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
 V1 = datetime(2026, 12, 1)  # A pattern version's first_seen.
@@ -82,9 +83,11 @@ def test_a_ten_minute_gap_across_three_stops_still_gives_times_and_stores_the_br
 
 def test_a_ping_that_goes_backwards_is_dropped():
     # Kept, the 300 ft ping would put the 600 ft stop at 75 s.
-    events = label_run([ping(0, 0), ping(30, 500), ping(60, 300), ping(90, 900)], {(1, V1): stops(("S", 600.0))})
+    pattern = {(1, V1): stops(("S0", 0.0), ("S", 600.0))}
 
-    assert times(events) == [("S", 45.0, 45.0, 60.0)]
+    events = label_run([ping(0, 0), ping(30, 500), ping(60, 300), ping(90, 900)], pattern)
+
+    assert times(events) == [("S0", None, 0.0, 30.0), ("S", 45.0, 45.0, 60.0)]
 
 
 def test_a_ping_that_jumps_ahead_too_fast_is_dropped_and_the_next_is_measured_from_the_last_good_one():
@@ -108,6 +111,75 @@ def test_a_ping_with_no_pattern_version_is_set_aside():
     pings = [ping(0, 800), ping(20, 1000, version=None), ping(40, 1150)]
 
     assert times(label_run(pings, ONE_STOP)) == [("1000", 22.857, 22.857, 40.0)]
+
+
+# Where the trip starts
+
+
+EVERY_1000 = {(1, V1): stops(*((f"S{n}", 1000.0 * n) for n in range(32)))}
+
+
+def test_a_run_that_drives_to_its_first_stop_under_the_trip_starts_at_its_last_ping_there():
+    # Bus 4364's run on 2026-12-10: 30,403 ft falling to 12,317 ft, then 0 at the first stop, then the trip.
+    deadhead = [ping(0, 30403), ping(120, 25010), ping(240, 18890), ping(360, 12317), ping(420, 0), ping(450, 0)]
+    trip = [ping(480, 600), ping(510, 1300), ping(540, 2100)]
+
+    events = label_run(deadhead + trip, EVERY_1000)
+
+    assert trip_start(deadhead + trip, EVERY_1000) == 5
+    # Kept, the 30,403 ft ping would drop every ping of the trip until it passed 30,403 ft.
+    # The pings before the start are set aside, so the first stop has no arrival, as at a layover.
+    assert times(events) == [("S0", None, 450.0, 30.0), ("S1", 497.143, 497.143, 30.0), ("S2", 536.25, 536.25, 30.0)]
+
+
+def test_a_run_that_drives_back_past_closely_spaced_stops_counts_none_of_them():
+    near = (("S0", 0.0), ("S1", 8934.0), ("S2", 9529.0), ("S3", 10747.0), ("S4", 11236.0), ("S5", 12000.0))
+    pattern = {(1, V1): stops(*near)}
+    deadhead = [ping(30 * n, 11400.0 - 800 * n) for n in range(14)] + [ping(420, 400), ping(450, 0), ping(480, 0)]
+    trip = [ping(510 + 30 * n, 900.0 * (n + 1)) for n in range(14)]
+
+    events = label_run(deadhead + trip, pattern)
+
+    assert trip_start(deadhead + trip, pattern) == 16
+    assert [(e.stpid, e.seq) for e in events] == [("S0", 1), ("S1", 2), ("S2", 3), ("S3", 4), ("S4", 5), ("S5", 6)]
+    assert times(events)[0] == ("S0", None, 480.0, 30.0)
+
+
+def test_a_run_first_seen_mid_trip_starts_at_its_first_ping():
+    pings = [ping(0, 5800), ping(30, 6300), ping(60, 6900)]
+
+    assert trip_start(pings, EVERY_1000) == 0
+    assert times(label_run(pings, EVERY_1000)) == [("S6", 12.0, 12.0, 30.0)]
+
+
+def test_a_ping_too_fast_from_the_last_is_skipped_and_does_not_move_the_start():
+    pings = [ping(0, 9790), ping(30, 13716), ping(60, 13830)]  # 13,716 ft is 89 mph on; 13,830 ft is 46 mph.
+
+    assert trip_start(pings, EVERY_1000) == 0
+    assert [e.stpid for e in label_run(pings, EVERY_1000)] == ["S10", "S11", "S12", "S13"]
+
+
+def test_a_run_with_no_stop_departure_starts_at_its_first_ping():
+    pings = [ping(0, 3100), ping(30, 2400), ping(60, 1500), ping(90, 1500)]
+
+    assert trip_start(pings, EVERY_1000) == 0
+    assert label_run(pings, EVERY_1000) == []
+
+
+def test_fewer_departures_in_a_row_than_the_rule_needs_keep_the_first_ping(monkeypatch):
+    monkeypatch.setattr(arrivals, "TRIP_START_STOPS", 3)
+    # Two departures, then a ping back: the count starts again and never reaches 3.
+    pings = [ping(0, 500), ping(30, 1500), ping(60, 2500), ping(90, 2400), ping(120, 2900)]
+
+    assert trip_start(pings, EVERY_1000) == 0
+    assert [e.stpid for e in label_run(pings, EVERY_1000)] == ["S1", "S2"]
+
+
+def test_three_departures_in_a_row_start_the_trip_before_the_first(monkeypatch):
+    monkeypatch.setattr(arrivals, "TRIP_START_STOPS", 3)
+    pings = [ping(0, 8000), ping(30, 7100), ping(60, 7500), ping(90, 8500), ping(120, 9200), ping(150, 10100)]
+
+    assert trip_start(pings, EVERY_1000) == 2
 
 
 # Detours

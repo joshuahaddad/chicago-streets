@@ -81,3 +81,16 @@ def test_every_stop_event_of_the_day_is_backfilled_with_no_pattern_gap(conn):
     assert conn.execute(
         "SELECT DISTINCT pattern_backfilled, pattern_gap_s FROM arrivals WHERE stsd = %s", (DAY,)
     ).fetchall() == [(True, None)]
+
+
+def test_runs_that_drive_to_their_first_stop_under_the_trip_are_labeled_from_that_stop(conn):
+    # Bus 4364 reported its 18:58 trip from 30,403 ft, falling to 0, and bus 8391 its 16:47 trip from 3,925 ft.
+    # Each one's first label is its pattern's first stop: 4524's seq 1 and 1970's seq 3.
+    first = conn.execute(
+        """
+        SELECT DISTINCT ON (vid) vid, pid, seq FROM arrivals
+        WHERE stsd = %s AND (vid, stst) IN (('4364', 68280), ('8391', 60420)) ORDER BY vid, departed_at
+        """,
+        (DAY,),
+    ).fetchall()
+    assert first == [("4364", 4524, 1), ("8391", 1970, 3)]

@@ -5,6 +5,12 @@ The rules are in docs/design/0005-stop-departures.md. A run is one vehicle on on
 
 - A ping is placed on its pattern version, which `position_version` joins as of the ping's time. A ping with
   no version is set aside: without a pattern its `pdist` can't be placed against any stop.
+- The trip starts at the ping before the run's first `TRIP_START_STOPS` stop departures in a row, and the pings
+  before it are set aside. A departure is a stop between two pings on one pattern version, at or past the first
+  and before the second. "In a row" is a running max: a ping below the last one starts the count again from
+  it, and a ping more than 70 mph on is skipped. A bus that reports the trip while it drives to the trip's
+  first stop, its `pdist` falling, so starts at its last ping there. A run that never has that many departures
+  starts at its first ping.
 - Pings are cleaned in time order. A ping is dropped when its distance is below the last kept ping's (the
   running max), or when it implies more than 70 mph from the last kept ping.
 - When the run changes pattern between the last kept ping and the next, the stop on both patterns joins
@@ -49,6 +55,8 @@ logger = logging.getLogger(__name__)
 
 # A ping that implies more than this from the last kept ping is dropped: 70 mph in feet a second.
 MAX_SPEED = 70 * 5280 / 3600
+# A run's trip starts at its first this many stop departures in a row. Measured on 2026-12-10 and 12-14 (note 0005).
+TRIP_START_STOPS = 1
 # How far past a service day's start its runs' positions are read: trips start up to about 26.6 h in.
 WINDOW = timedelta(hours=30)
 # The watcher's first sweep. A stop event before it, or before its pid's first successful fetch, is backfilled.
@@ -162,6 +170,31 @@ def find_join(
     return None
 
 
+def trip_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> int:
+    """The index of the ping the run's trip starts at, or 0 (see the module docstring)."""
+    last: tuple[int, Ping] | None = None
+    start, count = 0, 0
+    for i, ping in enumerate(pings):
+        if ping.version is None or (ping.pid, ping.version) not in patterns:
+            continue
+        key = (ping.pid, ping.version)
+        if last is not None:
+            j, previous = last
+            if key != (previous.pid, previous.version) or ping.pdist < previous.pdist:
+                count = 0
+            elif not keeps(Kept(tmstmp=previous.tmstmp, along=previous.pdist), tmstmp=ping.tmstmp, along=ping.pdist):
+                continue
+            else:
+                departed = sum(previous.pdist <= stop.pdist < ping.pdist for stop in patterns[key])
+                if departed and count == 0:
+                    start = j
+                count += departed
+                if count >= TRIP_START_STOPS:
+                    return start
+        last = (i, ping)
+    return 0
+
+
 def clean(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> list[Track]:
     """A run's pings, in time order, cleaned into tracks (see the module docstring)."""
     tracks: list[Track] = []
@@ -208,7 +241,8 @@ def label_run(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop
     """The stop events of one run, in the order the run walks its stops (see the module docstring)."""
     events: list[StopEvent] = []
     visits: Counter[str] = Counter()
-    for track in clean(pings, patterns):
+    pings = list(pings)
+    for track in clean(pings[trip_start(pings, patterns) :], patterns):
         alongs = [k.along for k in track.kept]
         for segment in track.segments:
             stops = patterns[segment.key]
