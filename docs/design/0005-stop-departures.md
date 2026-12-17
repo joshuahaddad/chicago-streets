@@ -79,10 +79,10 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 
 Measured in the build, on Thursday 2026-12-10 (2.11M positions, 18,809 runs), on a copy of the day in a scratch database:
 
-- **Sizing.** 1,081,485 stop events, about 57 a run. Monday 2026-12-14 gave 1,073,351. The two days take 607 MB with the key, about 300 MB a day.
-- **Rebuild time.** 37–43 s for one day: about 9 s to read the positions, 11 s to label the runs, 3 s for `pattern_gap_s` and `pattern_backfilled`, and the rest to delete and insert.
-- **Coverage.** 5.8% of the runs' pattern stops have no label (67,184 of 1,148,669). Every one is at the edge of a run, none between two labels: 18,867 before a run's first label, 17,320 at the last stop, 15,883 after the last label, and 15,114 on the 289 runs with no label at all. 40 of those runs are on `502458` (X49), which has no stored pattern. By route, from 1.4% (35) to 32% (192). The loss is at a run's edges, so routes with few stops a run lose the largest share.
-- **Brackets.** Median 32 s, 99th percentile 151 s. 3,140 events (0.3%) come from a bracket over 10 minutes.
+- **Sizing.** 1,081,844 stop events, about 57 a run. Monday 2026-12-14 gave 1,074,106. The two days take 607 MB with the key, about 300 MB a day.
+- **Rebuild time.** 37–53 s for one day: about 9 s to read the positions, 11 s to label the runs, 3 s for `pattern_gap_s` and `pattern_backfilled`, and the rest to delete and insert.
+- **Coverage.** 5.8% of the runs' pattern stops have no label (66,825 of 1,148,669). Every one is at the edge of a run, none between two labels: 19,097 before a run's first label, 17,319 at the last stop, 15,328 after the last label, and 15,081 on the 288 runs with no label at all. 40 of those runs are on `502458` (X49), which has no stored pattern. By route, from 1.4% (35) to 32% (192). The loss is at a run's edges, so routes with few stops a run lose the largest share.
+- **Brackets.** Median 32 s, 99th percentile 209 s. 5,770 events (0.5%) come from a bracket over 10 minutes, most of them stops in a silence that a stale ping used to squeeze into a short bracket.
 - **Delay steps.** `match_trip` matched 17,234 of the 18,809 runs. Joined to the trip's stop times by `stpid` and `visit`, the step between neighbouring stops' delays is 14 s at the median, 44 s at the 90th percentile, 138 s at the 99th and 437 s at the 99.9th. A spike, a step one way and the next step back, both over 2 minutes, happens 85 times in 74 runs, and twice over 5 minutes. They repeat at the same few stops (316 and 17646 on route 192, 15369 on route 8, 4847 on route 147), which points at those stops' schedule times or `pdist`, not at single bad pings.
 - **Backwards jumps over 2,000 ft** (open question 6): 24 in 23 runs on Dec 10, 38 in 36 runs on Dec 14.
 
@@ -132,6 +132,30 @@ Measured in the build, on Thursday 2026-12-10 (2.11M positions, 18,809 runs), on
 
      N = 1 fixes every deadhead that goes on to run its trip and loses no label anywhere. It also gains 231 and 256 labels on other runs, mostly the pattern's first stop, where the first pings sat a few hundred feet ahead of the next ones, and gives 257 and 255 other departures a shorter bracket (median 293 s to 50 s on Dec 10), where the run's first ping was set ahead of the next ones. From N = 2, a single ping going back a few feet between two departures restarts the count, and the run loses its real first labels. Bus 4364's run now has labels from `seq` 1. Their bracket is 1,090 s, a gap in that bus's own pings after it left.
 
+     **Pings that aren't where their `pdist` says.** Decided 2026-12-17, after comparing with the best monotone path (below). With lat/lon next to `pdist`, two faults show that the running max can't see:
+
+     - **A stale ping after a silence.** The first ping after a gap repeats the last `pdist` while the bus has moved miles. Kept, it anchors the running max, and every stop in the gap gets a time just after it, when the bus had long passed. It changes the labels of about 250 runs a day. A ping 2 minutes or more after the run's last ping on the same pattern version, with `pdist` within 50 ft of it and more than 1,500 ft away from it, is set aside. So are the pings after it while `pdist` stays frozen and the bus is still more than 1,500 ft away. Setting aside only the first one isn't enough: the next frozen ping anchors the running max instead (42 and 18 labels lost on Dec 10 and 14).
+     - **`pdist` 0 away from the start.** CTA holds `pdist` at 0 while a bus is anywhere before its route, so "unchanged and moved" can't tell a stale 0 from a bus that waited somewhere else and then drove to the terminal. At or before the first stop, a ping more than 1,500 ft from the first stop's location is set aside, whatever the gap.
+
+     Then the start: the trip starts at the later of the first stop departure and the last ping at or before the first stop before the run first passes its second stop, on its first pattern version. A bus that creeps forward a few feet at the terminal and goes back hasn't left. That's about 85 runs a day. 15 of 16 I looked at were right. The wrong one was a 0 ft ping mid-route (bus 8270), which the rule above now sets aside, so no speed check is added.
+
+     Measured on Dec 10 and Dec 14. With `pdist` unchanged across a gap of 2 minutes or more, the distance moved is under 1,000 ft (drift, a dwell) or over 2,000 ft (stale), with little between. The labels barely change for distances from 1,000 to 2,000 ft, or for gaps of 1 or 2 minutes; 5 minutes misses some. A 250 ft `pdist` tolerance starts losing labels. The distance from the first stop:
+
+     | from the first stop | labels lost against N = 1 (Dec 10 / Dec 14) |
+     |---|---|
+     | 300 ft | 490 / 360 |
+     | 500 ft | 320 / 198 |
+     | 1,000 ft | 241 / 118 |
+     | **1,500 ft** | 223 / 94 |
+     | 2,500 ft | 209 / 82 |
+
+     Under 1,500 ft, terminals where buses lay over around the block lose real first stops. At 1,500 ft the losses are 24 runs over the two days, and nearly all are labels made from a ping that wasn't there: 0 ft at a garage miles away, or 0 ft mid-route. About one a day is a real layover 2,100 ft from the first stop (route 67, `pid` 1464).
+
+     Against N = 1 (Dec 10 / Dec 14), 354 and 335 runs change: 582 and 849 labels gained, 223 and 94 lost. Brackets over 10 minutes go from 3,140 to 5,770 and from 3,506 to 6,390: short brackets with wrong times become long, honest ones. The known miss is bus 8532 at 87660 on Dec 10, whose `pdist` moved 229 ft over a 30-minute gap while the bus moved three and a half miles.
+
+     **The best monotone path, not chosen.** Per run, keep the pings that never go down, at 70 mph or less, covering the most `pdist`. On 22 runs where it disagreed with N = 1, it was right in 14, N = 1 in 5, and 3 were unclear. Nearly all of its wins were stale pings, which the rule above handles. It loses where it bridges a jump in `pdist` (route 30's loop, the end of a pattern) by dropping pings it saw, to get under 70 mph, and so gives times to stops the bus didn't run. And it searches the whole run, so it can't clean pings as they arrive, which inference will need. These rules look back at earlier pings, apart from the start, which waits for the second stop.
+
    - **The bus finishes and reappears later under the same `stst`.** It reaches the end of the pattern, goes quiet for 30 to 60 minutes, and sends a few pings mid-pattern, probably on its next trip. The cleaning drops them, and the run's labels are already complete.
 7. **Enough clean data.** When there's enough data after the watcher started to exclude backfilled events. And after a few weeks of sweeps, how to count `changed` outcomes, a `pid`'s versions after its first, to test the assumption that patterns change slowly.
 8. **A successful fetch of a `pid`.** `pattern_gap_s` is computed from `request_log` (`call = 'getpatterns'`, the `pid`s in `params`, `request_start_time`, `error`, `raw_body`). A request can succeed while one `pid` in it fails or returns no data. The build should count a fetch as successful for a `pid` only when the request has no error and its body holds that `pid`'s pattern. The detail is left to the build.
+9. **Position against `pdist` between stops.** Only stops store `pdist`, so a ping's position is checked against its `pdist` only at the first stop, and otherwise only against the last ping. A full check would need the pattern's geometry between stops. Bus 8532's 229 ft drift over 30 minutes is the known miss.
