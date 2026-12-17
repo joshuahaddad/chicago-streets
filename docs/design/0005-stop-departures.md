@@ -79,10 +79,10 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 
 Measured in the build, on Thursday 2026-12-10 (2.11M positions, 18,809 runs), on a copy of the day in a scratch database:
 
-- **Sizing.** 1,081,078 stop events, about 57 a run. Monday 2026-12-14 gave 1,072,834. The two days take 607 MB with the key, about 300 MB a day.
+- **Sizing.** 1,081,485 stop events, about 57 a run. Monday 2026-12-14 gave 1,073,351. The two days take 607 MB with the key, about 300 MB a day.
 - **Rebuild time.** 37–43 s for one day: about 9 s to read the positions, 11 s to label the runs, 3 s for `pattern_gap_s` and `pattern_backfilled`, and the rest to delete and insert.
-- **Coverage.** 5.9% of the runs' pattern stops have no label (67,591 of 1,148,669). Every one is at the edge of a run, none between two labels: 19,213 before a run's first label, 17,317 at the last stop, 15,807 after the last label, and 15,254 on the 292 runs with no label at all. 40 of those runs are on `502458` (X49), which has no stored pattern. By route, from 1.4% (35) to 32% (192). The loss is at a run's edges, so routes with few stops a run lose the largest share.
-- **Brackets.** Median 32 s, 99th percentile 152 s. 3,145 events (0.3%) come from a bracket over 10 minutes.
+- **Coverage.** 5.8% of the runs' pattern stops have no label (67,184 of 1,148,669). Every one is at the edge of a run, none between two labels: 18,867 before a run's first label, 17,320 at the last stop, 15,883 after the last label, and 15,114 on the 289 runs with no label at all. 40 of those runs are on `502458` (X49), which has no stored pattern. By route, from 1.4% (35) to 32% (192). The loss is at a run's edges, so routes with few stops a run lose the largest share.
+- **Brackets.** Median 32 s, 99th percentile 151 s. 3,140 events (0.3%) come from a bracket over 10 minutes.
 - **Delay steps.** `match_trip` matched 17,234 of the 18,809 runs. Joined to the trip's stop times by `stpid` and `visit`, the step between neighbouring stops' delays is 14 s at the median, 44 s at the 90th percentile, 138 s at the 99th and 437 s at the 99.9th. A spike, a step one way and the next step back, both over 2 minutes, happens 85 times in 74 runs, and twice over 5 minutes. They repeat at the same few stops (316 and 17646 on route 192, 15369 on route 8, 4847 on route 147), which points at those stops' schedule times or `pdist`, not at single bad pings.
 - **Backwards jumps over 2,000 ft** (open question 6): 24 in 23 runs on Dec 10, 38 in 36 runs on Dec 14.
 
@@ -111,7 +111,27 @@ Measured in the build, on Thursday 2026-12-10 (2.11M positions, 18,809 runs), on
 4. **Speed limits.** Posted limits per segment could replace the flat 70 mph cap.
 5. **GTFS-realtime.** If CTA's feed gives trip IDs in the static format, the trip match becomes a join (note 0003, open question 2).
 6. **The 50 runs a day with a backwards jump over 2,000 ft.** What they are: a GPS fault, a reset, or a second trip under one `stst`. The cleaning handles them either way. The build should look at a few. Looked at on Dec 10: none was a single bad ping. Two kinds:
-   - **The bus reports the trip while it drives to the trip's start.** `pdist` falls steadily, then sits at 0 at the terminal, and the trip starts. Bus 4364's run at 18:58 started at 30,403 ft and fell to 12,317 ft in 6 minutes, then sat at 0. The running max keeps the first ping, so the trip's real pings are dropped until they pass it: that run has no label before `seq` 127, and its first label has a 2,315 s bracket. 33 runs on Dec 10 start at least 2,000 ft ahead of where they later are.
+   - **The bus reports the trip while it drives to the trip's start.** `pdist` falls steadily, then sits at 0 at the terminal, and the trip starts. Bus 4364's run at 18:58 started at 30,403 ft and fell to 12,317 ft in 6 minutes, then sat at 0. Kept as the first ping, it dropped the trip's real pings until they passed it: no label before `seq` 127, and a 2,315 s bracket on the first. 33 runs on Dec 10 start at least 2,000 ft ahead of where they later are.
+
+     Decided 2026-12-16 (gate #52): **the trip starts where the run first departs a stop with `pdist` rising.** Before cleaning, find the first time the run departs `TRIP_START_STOPS` stops in a row: a stop is departed between two pings on one pattern version when it's at or past the first ping and before the second. A ping that goes back starts the count again, and one more than 70 mph on is skipped, as in cleaning. The trip starts at the ping before the first of those departures, so no stop is lost, and the pings before it are set aside. A run that never departs that many stops starts at its first ping, as before. This is done once, at the start of the run, not again after a `pid` change.
+
+     Why this and not "the last ping at `pdist` ≈ 0": that needs a ping at the first stop, and a run first seen mid-trip has none. This rule needs none. A deadhead whose `pdist` rises past stops would fool it.
+
+     `TRIP_START_STOPS` is 1, measured on Dec 10 and Dec 14 (deadheads: 33 and 39 runs; 5 and 9 of them never depart a stop at all, so no N can fix them, and they keep today's behaviour):
+
+     | N | runs whose start moves | deadheads fixed | other runs whose labels change | of those, runs that lose labels (labels) | runs with no N departures | stop events | unlabeled | brackets > 10 min |
+     |---|---|---|---|---|---|---|---|---|
+     | before | | | | | | 1,081,078 / 1,072,834 | 5.88% / 6.70% | 3,145 / 3,580 |
+     | 1 | 14,547 / 14,732 | 28 / 30 | 310 / 332 | 0 / 0 | 289 / 327 | +407 / +517 | 5.85% / 6.65% | 3,140 / 3,506 |
+     | 2 | 14,549 / 14,731 | 28 / 30 | 491 / 507 | 88 / 92 (88 / 92) | 339 / 379 | +317 / +424 | 5.86% / 6.66% | 3,125 / 3,499 |
+     | 3 | 14,547 / 14,724 | 27 / 29 | 511 / 526 | 107 / 111 (118 / 124) | 359 / 400 | +286 / +391 | 5.86% / 6.66% | 3,125 / 3,499 |
+     | 4 | 14,530 / 14,694 | 27 / 29 | 514 / 528 | 110 / 114 (126 / 132) | 381 / 438 | +278 / +382 | 5.86% / 6.66% | 3,125 / 3,499 |
+     | 5 | 14,495 / 14,665 | 27 / 29 | 515 / 528 | 113 / 114 (137 / 137) | 423 / 470 | +266 / +377 | 5.86% / 6.66% | 3,125 / 3,499 |
+
+     Most moved starts only set aside layover pings at the terminal before the last one there, which changes no label.
+
+     N = 1 fixes every deadhead that goes on to run its trip and loses no label anywhere. It also gains 231 and 256 labels on other runs, mostly the pattern's first stop, where the first pings sat a few hundred feet ahead of the next ones, and gives 257 and 255 other departures a shorter bracket (median 293 s to 50 s on Dec 10), where the run's first ping was set ahead of the next ones. From N = 2, a single ping going back a few feet between two departures restarts the count, and the run loses its real first labels. Bus 4364's run now has labels from `seq` 1. Their bracket is 1,090 s, a gap in that bus's own pings after it left.
+
    - **The bus finishes and reappears later under the same `stst`.** It reaches the end of the pattern, goes quiet for 30 to 60 minutes, and sends a few pings mid-pattern, probably on its next trip. The cleaning drops them, and the run's labels are already complete.
 7. **Enough clean data.** When there's enough data after the watcher started to exclude backfilled events. And after a few weeks of sweeps, how to count `changed` outcomes, a `pid`'s versions after its first, to test the assumption that patterns change slowly.
 8. **A successful fetch of a `pid`.** `pattern_gap_s` is computed from `request_log` (`call = 'getpatterns'`, the `pid`s in `params`, `request_start_time`, `error`, `raw_body`). A request can succeed while one `pid` in it fails or returns no data. The build should count a fetch as successful for a `pid` only when the request has no error and its body holds that `pid`'s pattern. The detail is left to the build.
