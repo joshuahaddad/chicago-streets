@@ -17,7 +17,6 @@ from chicago_streets.ingest import writer
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.pattern_store import write_request
-from chicago_streets.labels import arrivals
 from chicago_streets.labels.arrivals import MAX_SPEED, Ping, Stop, label_run, main, placed, rebuild_day, trip_start
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
@@ -117,8 +116,8 @@ def test_seventy_mph_is_kept_and_anything_faster_is_dropped():
     assert label_run([ping(0, 0), ping(30, fastest + 1)], pattern) == []
 
 
-def test_a_ping_with_no_pattern_version_is_set_aside():
-    pings = [ping(0, 800), ping(20, 1000, version=None), ping(40, 1150)]
+def test_a_ping_on_a_pattern_version_not_stored_is_set_aside():
+    pings = [ping(0, 800), ping(20, 1000, version=V2), ping(40, 1150)]
 
     assert times(label_run(pings, ONE_STOP)) == [("1000", 22.857, 22.857, 40.0)]
 
@@ -258,22 +257,6 @@ def test_a_run_with_no_stop_departure_starts_at_its_first_ping():
 
     assert trip_start(pings, EVERY_1000) == 0
     assert label_run(pings, EVERY_1000) == []
-
-
-def test_fewer_departures_in_a_row_than_the_rule_needs_keep_the_first_ping(monkeypatch):
-    monkeypatch.setattr(arrivals, "TRIP_START_STOPS", 3)
-    # Two departures, then a ping back: the count starts again and never reaches 3.
-    pings = [ping(0, 500), ping(30, 1500), ping(60, 2500), ping(90, 2400), ping(120, 2900)]
-
-    assert trip_start(pings, EVERY_1000) == 0
-    assert [e.stpid for e in label_run(pings, EVERY_1000)] == ["S1", "S2"]
-
-
-def test_three_departures_in_a_row_start_the_trip_before_the_first(monkeypatch):
-    monkeypatch.setattr(arrivals, "TRIP_START_STOPS", 3)
-    pings = [ping(0, 8000), ping(30, 7100), ping(60, 7500), ping(90, 8500), ping(120, 9200), ping(150, 10100)]
-
-    assert trip_start(pings, EVERY_1000) == 2
 
 
 # Detours
@@ -416,6 +399,10 @@ def recorded(database):
     fetch between those two."""
     run_positions(database, vid="8001", stst=25200, start="07:00:00")  # 13:00 UTC.
     run_positions(database, vid="8002", stst=32400, start="09:00:00")  # 15:00 UTC.
+    # Pid 9999 is never fetched, so this ping has no pattern version and is set aside.
+    unstored = vehicle(vid="8001", tmstmp="20261216 07:01:15", pid=9999, pdist=500, stsd=DAY.isoformat(), stst=25200)
+    with psycopg.connect(database, autocommit=True) as conn:
+        writer.write_request(conn, polled(unstored, poll_id=uuid.uuid5(uuid.NAMESPACE_URL, "unstored")))
     fetch(
         database, datetime(2026, 12, 16, 14), asked=[PID], held=[PID], first_positions={PID: datetime(2026, 12, 16, 13)}
     )
