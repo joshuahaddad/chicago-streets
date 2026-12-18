@@ -173,26 +173,19 @@ def placed(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]])
     """A run's pings that are where their `pdist` says, on stored pattern versions.
 
     At or before the first stop, a ping must be within `START_RADIUS` of it: CTA holds `pdist` at 0 wherever the
-    bus is before its route. Past it, a `stale` ping after `STALE_GAP` is set aside, and so are the pings after it
-    while they stay stale against the same ping.
+    bus is before its route. Past it, a `stale` ping after `STALE_GAP` is set aside. The pings after it are judged
+    against the same last kept ping, so frozen pings that follow are set aside too.
     """
     kept: list[Ping] = []
-    frozen: Ping | None = None  # The last ping before a stale one, while the pings after it stay stale.
     for ping in pings:
         if ping.key not in patterns:
             continue
         first = patterns[ping.key][0]
         if ping.pdist <= first.pdist:
-            frozen = None
             if feet_apart(ping, first.lat, first.lon) <= START_RADIUS:
                 kept.append(ping)
             continue
-        if frozen is not None and stale(frozen, ping):
-            continue
-        frozen = None
-        last = kept[-1] if kept else None
-        if last is not None and ping.tmstmp - last.tmstmp >= STALE_GAP and stale(last, ping):
-            frozen = last
+        if kept and ping.tmstmp - kept[-1].tmstmp >= STALE_GAP and stale(kept[-1], ping):
             continue
         kept.append(ping)
     return kept
