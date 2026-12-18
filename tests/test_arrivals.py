@@ -292,6 +292,14 @@ def test_a_run_that_changes_version_before_its_second_stop_starts_at_its_first_d
     assert times(label_run(pings, patterns))[0] == ("S0", None, 30.0, 30.0)
 
 
+def test_a_run_first_seen_mid_trip_that_sits_at_a_stop_keeps_the_stops_arrival():
+    # The first crossing is from the second 5,000 ft ping; the 4,800 ft ping before the bus got there gives S5's
+    # arrival.
+    pings = [ping(0, 4600), ping(30, 4800), ping(60, 5000), ping(90, 5000), ping(120, 5300)]
+
+    assert times(label_run(pings, EVERY_1000)) == [("S5", 60.0, 90.0, 30.0)]
+
+
 def test_a_run_that_never_departs_a_stop_gets_no_rows():
     pings = [ping(0, 3100), ping(30, 2400), ping(60, 1500), ping(90, 1500)]
 
