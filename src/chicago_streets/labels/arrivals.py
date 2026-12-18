@@ -225,18 +225,37 @@ def trip_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Sto
 
     A departure is a stop at or past one ping and before the next, on one pattern version. A ping more than
     70 mph on is skipped. A bus that drives to its first stop under the trip, `pdist` falling, starts at its last
-    ping there.
+    ping there. A bus that sat at the stop starts at its ping before it got there, so the stop keeps its arrival.
     """
     last = 0
     for i in range(1, len(pings)):
         previous, ping = pings[last], pings[i]
         if ping.key == previous.key and ping.pdist >= previous.pdist:
-            if not keeps(Kept(tmstmp=previous.tmstmp, along=previous.pdist), tmstmp=ping.tmstmp, along=ping.pdist):
+            if not within_speed(previous, ping):
                 continue
-            if any(previous.pdist <= stop.pdist < ping.pdist for stop in patterns[ping.key]):
-                return last
+            departed = [stop.pdist for stop in patterns[ping.key] if previous.pdist <= stop.pdist < ping.pdist]
+            if departed:
+                return before_arriving(pings, last, departed[0])
         last = i
     return 0
+
+
+def before_arriving(pings: Sequence[Ping], i: int, at: float) -> int:
+    """From `pings[i]` at `at` feet, back over the pings there to the one before them, if it's short of `at` on the
+    same pattern version and within 70 mph; `i` when `pings[i]` isn't at `at`."""
+    if pings[i].pdist != at:
+        return i
+    while i and pings[i - 1].key == pings[i].key and pings[i - 1].pdist == at:
+        i -= 1
+    before = pings[i - 1] if i else None
+    if before is not None and before.key == pings[i].key and before.pdist < at and within_speed(before, pings[i]):
+        return i - 1
+    return i
+
+
+def within_speed(previous: Ping, ping: Ping) -> bool:
+    """True when `ping` is at most 70 mph on from `previous`, both on one pattern version and `ping` not behind."""
+    return keeps(Kept(tmstmp=previous.tmstmp, along=previous.pdist), tmstmp=ping.tmstmp, along=ping.pdist)
 
 
 def clean(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> list[Track]:
