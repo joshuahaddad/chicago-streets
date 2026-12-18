@@ -1,6 +1,7 @@
 """The schema the migrations in migrations/versions build.
 
-Design note 0004's request log, raw bodies and positions, note 0003's GTFS feeds and note 0006's pattern versions.
+Design note 0004's request log, raw bodies and positions, note 0003's GTFS feeds, note 0006's pattern versions and
+note 0005's arrivals.
 """
 
 import dataclasses
@@ -44,6 +45,7 @@ def columns(conninfo, table):
 def test_each_table_is_keyed_by_the_request_the_observation_the_feed_or_the_version(database):
     assert primary_keys(database) == {
         "alembic_version": ["version_num"],
+        "arrivals": ["stsd", "vid", "stst", "stpid", "visit"],
         "gtfs_agency": ["feed_id", "agency_id"],
         "gtfs_calendar": ["feed_id", "service_id"],
         "gtfs_calendar_dates": ["feed_id", "service_id", "date"],
@@ -243,6 +245,51 @@ def test_position_version_is_a_plain_view_with_every_position_column(database):
     view = columns(database, "position_version")
     assert view.keys() == {*columns(database, "positions"), "version_first_seen"}
     assert view["version_first_seen"] == "timestamp without time zone"
+
+
+def test_an_arrival_keeps_the_note_0005_columns(database):
+    assert columns(database, "arrivals") == {
+        "stsd": "date",
+        "vid": "text",
+        "stst": "integer",
+        "stpid": "text",
+        "visit": "smallint",
+        "pid": "integer",
+        "version_first_seen": "timestamp without time zone",
+        "seq": "integer",
+        "arrived_at": "timestamp without time zone",
+        "departed_at": "timestamp without time zone",
+        "bracket_s": "double precision",
+        "pattern_gap_s": "double precision",
+        "pattern_backfilled": "boolean",
+    }
+
+
+def test_an_arrival_must_name_a_stored_stop(database):
+    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.ForeignKeyViolation):
+        conn.execute("""
+            INSERT INTO arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, departed_at, bracket_s,
+                                  pattern_backfilled)
+            VALUES ('2026-12-10', '8123', 29700, '1001', 1, 5432, '2026-12-05 10:00', 1, '2026-12-10 14:00', 30, true)
+        """)
+
+
+@pytest.mark.parametrize(
+    ("visit", "arrived_at", "bracket_s"),
+    [(0, None, 30), (1, None, 0), (1, "2026-12-10 14:01", 30)],
+    ids=["visit 0", "bracket 0", "arrival after departure"],
+)
+def test_an_arrival_checks_its_visit_bracket_and_order(database, visit, arrived_at, bracket_s):
+    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(
+            """
+            INSERT INTO arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at,
+                                  bracket_s, pattern_backfilled)
+            VALUES ('2026-12-10', '8123', 29700, '1001', %s, 5432, '2026-12-05 10:00', 1, %s, '2026-12-10 14:00', %s,
+                    true)
+            """,
+            (visit, arrived_at, bracket_s),
+        )
 
 
 def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):
