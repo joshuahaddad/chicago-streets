@@ -274,6 +274,24 @@ def test_an_arrival_must_name_a_stored_stop(database):
         """)
 
 
+@pytest.mark.parametrize(
+    ("visit", "arrived_at", "bracket_s"),
+    [(0, None, 30), (1, None, 0), (1, "2026-12-10 14:01", 30)],
+    ids=["visit 0", "bracket 0", "arrival after departure"],
+)
+def test_an_arrival_checks_its_visit_bracket_and_order(database, visit, arrived_at, bracket_s):
+    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(
+            """
+            INSERT INTO arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at,
+                                  bracket_s, pattern_backfilled)
+            VALUES ('2026-12-10', '8123', 29700, '1001', %s, 5432, '2026-12-05 10:00', 1, %s, '2026-12-10 14:00', %s,
+                    true)
+            """,
+            (visit, arrived_at, bracket_s),
+        )
+
+
 def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):
     # As the migrate service runs it: `alembic upgrade head` in the repo, DATABASE_URL as psycopg writes it.
     conninfo = postgres.get_connection_url(driver=None)

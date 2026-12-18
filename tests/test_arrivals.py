@@ -7,7 +7,7 @@ import json
 import math
 import random
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 import psycopg
 import pytest
@@ -17,7 +17,7 @@ from chicago_streets.ingest import writer
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.pattern_store import write_request
-from chicago_streets.labels.arrivals import MAX_SPEED, Ping, Stop, label_run, main, placed, rebuild_day, trip_start
+from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, main, placed, rebuild_day
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
 V1 = datetime(2026, 12, 1)  # A pattern version's first_seen.
@@ -158,6 +158,15 @@ def test_a_stale_ping_after_a_silence_is_set_aside():
     assert times(events)[1] == ("S2", 137.647, 137.647, 1830.0)
 
 
+def test_a_ping_is_stale_only_after_a_silence_of_stale_gap():
+    seconds = STALE_GAP.total_seconds()
+    pings = [ping(0, 1000), ping(30, 1500), ping(30 + seconds - 1, 1500, at=east(9000))]
+    silent = [ping(0, 1000), ping(30, 1500), ping(30 + seconds, 1500, at=east(9000))]
+
+    assert placed(pings, EVERY_1000) == pings
+    assert placed(silent, EVERY_1000) == silent[:2]
+
+
 def test_the_pings_after_a_stale_one_are_set_aside_while_their_pdist_stays_frozen():
     pings = [
         ping(0, 1000),
@@ -168,6 +177,15 @@ def test_the_pings_after_a_stale_one_are_set_aside_while_their_pdist_stays_froze
     ]
 
     assert placed(pings, EVERY_1000) == [pings[0], pings[1], pings[4]]
+
+
+def test_a_ping_on_another_pattern_version_is_never_stale():
+    # After a change with no stop on both patterns, 1,500 ft on the new pattern is another place.
+    patterns = {(1, V1): EVERY_1000[(1, V1)], (3, V2): stops(("X1", 0.0), ("X2", 2000.0))}
+    pings = [ping(0, 1000), ping(30, 1500), ping(330, 1500, pid=3, version=V2, at=east(9000))]
+    pings += [ping(360, 2500, pid=3, version=V2, at=east(10_000))]
+
+    assert [e.stpid for e in label_run(pings, patterns)] == ["S1", "X2"]
 
 
 def test_a_parked_bus_whose_position_drifts_across_a_silence_is_kept():
@@ -191,7 +209,6 @@ def test_a_bus_that_creeps_forward_at_the_terminal_and_goes_back_departs_from_it
     events = label_run(pings, EVERY_1000)
 
     # The first departure is at 30 s, 0 ft to 40 ft; the bus goes back to the stop and leaves at 150 s.
-    assert trip_start(pings, EVERY_1000) == 1
     assert times(events)[0] == ("S0", None, 150.0, 30.0)
 
 
@@ -219,7 +236,6 @@ def test_a_run_that_drives_to_its_first_stop_under_the_trip_starts_at_its_last_p
 
     events = label_run(deadhead + trip, EVERY_1000)
 
-    assert trip_start(deadhead + trip, EVERY_1000) == 5
     # Kept, the 30,403 ft ping would drop every ping of the trip until it passed 30,403 ft.
     # The pings before the start are set aside, so the first stop has no arrival, as at a layover.
     assert times(events) == [("S0", None, 450.0, 30.0), ("S1", 497.143, 497.143, 30.0), ("S2", 536.25, 536.25, 30.0)]
@@ -233,7 +249,6 @@ def test_a_run_that_drives_back_past_closely_spaced_stops_counts_none_of_them():
 
     events = label_run(deadhead + trip, pattern)
 
-    assert trip_start(deadhead + trip, pattern) == 16
     assert [(e.stpid, e.seq) for e in events] == [("S0", 1), ("S1", 2), ("S2", 3), ("S3", 4), ("S4", 5), ("S5", 6)]
     assert times(events)[0] == ("S0", None, 480.0, 30.0)
 
@@ -241,21 +256,45 @@ def test_a_run_that_drives_back_past_closely_spaced_stops_counts_none_of_them():
 def test_a_run_first_seen_mid_trip_starts_at_its_first_ping():
     pings = [ping(0, 5800), ping(30, 6300), ping(60, 6900)]
 
-    assert trip_start(pings, EVERY_1000) == 0
     assert times(label_run(pings, EVERY_1000)) == [("S6", 12.0, 12.0, 30.0)]
 
 
 def test_a_ping_too_fast_from_the_last_is_skipped_and_does_not_move_the_start():
-    pings = [ping(0, 9790), ping(30, 13716), ping(60, 13830)]  # 13,716 ft is 89 mph on; 13,830 ft is 46 mph.
+    # 9,000 ft is 73 mph on from 5,800 ft. Taken as the last ping, the step back to 6,300 ft would restart the
+    # search, and the trip would start at 6,900 ft and lose S6.
+    pings = [ping(0, 5800), ping(30, 9000), ping(60, 6300), ping(90, 6900), ping(120, 7500)]
 
-    assert trip_start(pings, EVERY_1000) == 0
-    assert [e.stpid for e in label_run(pings, EVERY_1000)] == ["S10", "S11", "S12", "S13"]
+    assert [e.stpid for e in label_run(pings, EVERY_1000)] == ["S6", "S7"]
 
 
-def test_a_run_with_no_stop_departure_starts_at_its_first_ping():
+def test_a_run_that_waits_just_past_its_first_stop_after_driving_there_starts_at_its_first_departure():
+    # As bus 4364, but laid over 50 ft past the first stop, so no ping is at or before it.
+    deadhead = [ping(0, 30403), ping(120, 25010), ping(240, 18890), ping(360, 12317), ping(420, 50), ping(450, 50)]
+    trip = [ping(480, 600), ping(510, 1300), ping(540, 2100)]
+
+    assert [e.stpid for e in label_run(deadhead + trip, EVERY_1000)] == ["S1", "S2"]
+
+
+def test_a_spike_on_the_drive_to_the_first_stop_does_not_start_the_trip():
+    # 20,000 ft is 175 mph on from 12,317 ft. Counted, it would start the trip at 12,317 ft and drop the trip's pings.
+    deadhead = [ping(0, 30403), ping(360, 12317), ping(390, 20000), ping(420, 50), ping(450, 50)]
+    trip = [ping(480, 600), ping(510, 1300), ping(540, 2100)]
+
+    assert [e.stpid for e in label_run(deadhead + trip, EVERY_1000)] == ["S1", "S2"]
+
+
+def test_a_run_that_changes_version_before_its_second_stop_starts_at_its_first_departure():
+    # The terminal creep rule reads the first version's stops, so it stands down and the creep at 30 s counts.
+    patterns = {(1, V1): EVERY_1000[(1, V1)], (1, V2): EVERY_1000[(1, V1)]}
+    pings = [ping(0, 0), ping(30, 0), ping(60, 40), ping(90, 40), ping(120, 0), ping(150, 0)]
+    pings += [ping(180, 600, version=V2), ping(210, 1300, version=V2)]
+
+    assert times(label_run(pings, patterns))[0] == ("S0", None, 30.0, 30.0)
+
+
+def test_a_run_that_never_departs_a_stop_gets_no_rows():
     pings = [ping(0, 3100), ping(30, 2400), ping(60, 1500), ping(90, 1500)]
 
-    assert trip_start(pings, EVERY_1000) == 0
     assert label_run(pings, EVERY_1000) == []
 
 
@@ -303,6 +342,34 @@ def test_a_change_with_no_stop_on_both_patterns_starts_the_run_again_from_the_ne
     assert times(events) == [("S1", None, 0.0, 30.0), ("S2", 27.273, 27.273, 30.0), ("X2", 84.0, 84.0, 30.0)]
 
 
+def test_a_change_of_pid_at_the_stop_on_both_patterns_joins_there():
+    pings = [ping(0, 0), ping(30, 1000), ping(60, 2000), ping(90, 2400, pid=2, version=V2)]
+    pings += [ping(120, 2900, pid=2, version=V2)]
+
+    events = label_run(pings, DETOUR)
+
+    assert [(e.pid, e.stpid) for e in events] == [(1, "S1"), (1, "S2"), (2, "S3"), (2, "D1")]
+    assert times(events)[2] == ("S3", 60.0, 60.0, 30.0)
+
+
+def test_a_stop_on_both_patterns_that_the_new_ping_has_not_reached_does_not_join_them():
+    # S2 is on both, but the first new ping is at 100 ft: the run starts again there.
+    pings = [ping(0, 0), ping(30, 500), ping(60, 100, pid=2, version=V2), ping(90, 1100, pid=2, version=V2)]
+
+    events = label_run(pings, DETOUR)
+
+    assert [(e.pid, e.stpid, seconds(e.departed_at)) for e in events] == [(1, "S1", 0.0), (2, "S2", 87.0)]
+
+
+def test_a_ping_too_fast_across_a_pid_change_is_dropped():
+    # 5,000 ft on the new pattern is 4,500 ft on from the last ping in 30 s, 102 mph.
+    pings = [ping(0, 0), ping(30, 500), ping(60, 5000, pid=2, version=V2), ping(120, 3000, pid=2, version=V2)]
+
+    events = label_run(pings, DETOUR)
+
+    assert times(events)[1] == ("S2", 48.0, 48.0, 90.0)
+
+
 # Visits and order
 
 
@@ -321,8 +388,9 @@ def test_a_pattern_that_visits_a_stop_twice_gives_visits_one_and_two():
     ]
 
 
-def test_departures_never_decrease_along_a_run_whatever_the_pings_do():
-    rng = random.Random(52)  # noqa: S311 - a repeatable walk, not a secret
+@pytest.mark.parametrize("seed", range(20))
+def test_departures_never_decrease_along_a_run_whatever_the_pings_do(seed):
+    rng = random.Random(seed)  # noqa: S311 - a repeatable walk, not a secret
     pattern = {(1, V1): stops(*((f"S{n}", 400.0 * n) for n in range(60)))}
     pdist = 0.0
     pings = []
@@ -332,7 +400,7 @@ def test_departures_never_decrease_along_a_run_whatever_the_pings_do():
 
     events = label_run(pings, pattern)
 
-    assert len(events) > 10
+    assert events
     departures = [e.departed_at for e in events]
     assert departures == sorted(departures)
     assert all(e.arrived_at is None or e.arrived_at <= e.departed_at for e in events)
@@ -358,10 +426,11 @@ def pattern_record(pid, stop_records):
     }  # fmt: skip
 
 
-def fetch(conninfo, started, *, asked, held=(), error=None, first_positions=None):
-    """Log one getpatterns request for the `asked` pids whose body holds the `held` ones, and store those."""
+def fetch(conninfo, started, *, asked, held=(), error=None, body=None, first_positions=None):
+    """Log one getpatterns request for the `asked` pids whose body holds the `held` ones (or is `body`), and store
+    those."""
     records = [pattern_record(pid, STOP_RECORDS) for pid in held]
-    raw = None if error else json.dumps({"bustime-response": {"ptr": records}}).encode()
+    raw = None if error else body or json.dumps({"bustime-response": {"ptr": records}}).encode()
     record = RequestRecord(
         request=RequestArgs(call="getpatterns", params={"pid": ",".join(map(str, asked))}),
         raw=raw,
@@ -381,12 +450,12 @@ def fetch(conninfo, started, *, asked, held=(), error=None, first_positions=None
         )
 
 
-def run_positions(conninfo, *, vid, stst, start):
-    """A run's pings every 30 s from `start` (local HH:MM:SS on DAY): a layover at 0 ft, then on past every stop."""
-    first = datetime.strptime(f"20261216 {start}", "%Y%m%d %H:%M:%S")
+def run_positions(conninfo, *, vid, stst, start, day=DAY):
+    """A run's pings every 30 s from `start` (local HH:MM:SS on `day`): a layover at 0 ft, then on past every stop."""
+    first = datetime.combine(day, time.fromisoformat(start))
     vehicles = [
         vehicle(vid=vid, tmstmp=(first + timedelta(seconds=30 * n)).strftime("%Y%m%d %H:%M:%S"), pid=PID,
-                pdist=pdist, stsd=DAY.isoformat(), stst=stst)
+                pdist=pdist, stsd=day.isoformat(), stst=stst)
         for n, pdist in enumerate([0, 0, 600, 1400, 2100, 3100])
     ]  # fmt: skip
     with psycopg.connect(conninfo, autocommit=True) as conn:
@@ -446,6 +515,38 @@ def test_a_rebuild_labels_each_run_and_takes_the_pattern_gap_from_successful_fet
     assert {r[11:] for r in first} == {(None, True)}
     # Between the 14:00 and 16:00 fetches: the failed request and the one whose body lacks the pid don't count.
     assert {r[11:] for r in second} == {(7200.0, False)}
+
+
+def test_fetches_outside_the_days_window_count_and_a_body_that_does_not_parse_does_not(database):
+    run_positions(database, vid="8002", stst=32400, start="09:00:00")  # 15:00 UTC.
+    fetch(
+        database, datetime(2026, 12, 15, 20), asked=[PID], held=[PID], first_positions={PID: datetime(2026, 12, 15, 19)}
+    )
+    fetch(database, datetime(2026, 12, 16, 14), asked=[PID], body=b"not json")
+    fetch(database, datetime(2026, 12, 17, 18), asked=[PID], held=[PID])
+
+    rebuild(database)
+
+    # From Dec 15 20:00 to Dec 17 18:00, both outside the day's [06:00, +30 h) window.
+    assert {r[11:] for r in stored(database)} == {(46 * 3600.0, False)}
+
+
+def test_an_event_after_the_first_fetch_but_before_the_watchers_first_sweep_is_backfilled(database):
+    # As on 2026-12-14: one fetch at 03:12, then none until the watcher's first sweep, the next day at 02:20.
+    day = date(2026, 12, 14)
+    run_positions(database, vid="8001", stst=25200, start="07:00:00", day=day)
+    fetch(
+        database,
+        datetime(2026, 12, 14, 3, 12),
+        asked=[PID],
+        held=[PID],
+        first_positions={PID: datetime(2026, 12, 14, 3)},
+    )
+    fetch(database, datetime(2026, 12, 15, 2, 20, 3), asked=[PID], held=[PID])
+
+    rebuild(database, day)
+
+    assert {r[11:] for r in stored(database)} == {(83_283.0, True)}
 
 
 def test_a_rebuild_of_a_day_is_idempotent_and_leaves_other_days_alone(recorded):
