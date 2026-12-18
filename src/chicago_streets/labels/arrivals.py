@@ -1,43 +1,9 @@
 """Stop departures from positions: the `arrivals` table, rebuilt one service day at a time.
 
-The rules are in docs/design/0005-stop-departures.md. A run is one vehicle on one scheduled trip, (`vid`,
-`stsd`, `stst`). `label_run` turns a run's pings into its stop events:
-
-- A ping is placed on its pattern version, which `position_version` joins as of the ping's time. A ping with
-  no version is set aside: without a pattern its `pdist` can't be placed against any stop.
-- A ping that isn't where its `pdist` says is set aside, before anything below looks at it:
-  - At or before the pattern's first stop, a ping farther than `START_RADIUS` from that stop isn't at the start
-    of the trip: CTA holds `pdist` at 0 while a bus is anywhere before its route.
-  - Past the first stop, a stale ping: it comes `STALE_GAP` or more after the run's last ping on the same
-    pattern version, its `pdist` is within `STALE_PDIST` of that ping's, and it has moved more than
-    `STALE_DISTANCE` from it. The pings after it are set aside too while their `pdist` stays within
-    `STALE_PDIST` of that ping's and they're still more than `STALE_DISTANCE` from it.
-- The trip starts at the later of two pings, and the pings before it are set aside:
-  - the ping before the run's first stop departure. A departure is a stop between two pings on one pattern
-    version, at or past the first and before the second; a ping more than 70 mph on is skipped. A bus that
-    reports the trip while it drives to the trip's first stop, its `pdist` falling, so starts at its last ping
-    there.
-  - the last ping at or before the first stop, before the run first goes past its second stop, on the run's
-    first pattern version: a bus that creeps forward at the terminal and goes back to the stop hasn't left.
-  A run with neither starts at its first ping.
-- Pings are cleaned in time order. A ping is dropped when its distance is below the last kept ping's (the
-  running max), or when it implies more than 70 mph from the last kept ping.
-- When the run changes pattern between the last kept ping and the next, the stop on both patterns joins
-  them: the first stop on the old pattern at or past the last kept ping that is also on the new pattern at or
-  before the next ping. Distance then runs on across the join, so cleaning and interpolation count it in
-  two parts, up to the stop on the old pattern and on from it on the new one. With no such stop, the run
-  starts again from that ping, and no stop gets a time from the two pings either side of the change.
-- A stop's departure is interpolated on distance between the last kept ping at or before the stop and the
-  kept ping after it; its arrival between the first kept ping at or past the stop and the kept ping before
-  it. A stop with no departure gets no row. `bracket_s` is the departure's two pings' spacing.
-- `visit` counts a stop's visits in the order the run walks its patterns' stops, so route 43's twice-visited
-  stop gets visits 1 and 2. A stop where the run changes pattern is walked once, on the new pattern.
-
-`rebuild_day` writes one service day: it reads positions by a `tmstmp` window (the day's start plus
-`WINDOW`), filters them on `stsd`, labels every run, adds `pattern_gap_s` and `pattern_backfilled` from
-the pattern fetches in `request_log`, and deletes and inserts the day in one transaction.
-
-`main` rebuilds the service days it is given (`python -m chicago_streets.labels.arrivals 2026-12-10`).
+The rules, and the measurements behind each threshold, are in docs/design/0005-stop-departures.md. A run is
+(`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't where their `pdist` says (`placed`), starts the
+trip at the later of `trip_start` and `first_stop_start`, cleans the rest (`clean`), and interpolates each stop's
+times on distance. `rebuild_day` replaces one service day, and `main` runs it for the days it is given.
 """
 
 import argparse
@@ -69,8 +35,7 @@ MAX_SPEED = 70 * 5280 / 3600
 FEET_PER_DEGREE = 364_000
 # A ping at or before a pattern's first stop and farther than this from it, in feet, isn't at the trip's start.
 START_RADIUS = 1500
-# A ping after a silence this long whose pdist is within STALE_PDIST feet of the last ping's, while it has moved
-# more than STALE_DISTANCE feet, is stale. Measured on 2026-12-10 and 12-14 (note 0005).
+# What makes a ping stale (see `stale`). Measured on 2026-12-10 and 12-14 (note 0005).
 STALE_GAP = timedelta(seconds=120)
 STALE_PDIST = 50
 STALE_DISTANCE = 1500
@@ -90,7 +55,6 @@ STOPS = (
     "SELECT pid, first_seen, seq, stpid, pdist, lat, lon FROM pattern_point WHERE typ = 'S' "
     "ORDER BY pid, first_seen, seq"
 )
-# Every getpatterns request that got no error, with the pids it asked for. Its body says which it holds.
 FETCHES = """
     SELECT request_start_time, poll_id, request_number, params->>'pid' FROM request_log
     WHERE call = 'getpatterns' AND error IS NULL ORDER BY request_start_time
@@ -206,8 +170,12 @@ def feet_apart(a: Ping, lat: float, lon: float) -> float:
 
 
 def placed(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> list[Ping]:
-    """A run's pings that are where their `pdist` says: versionless and misplaced pings set aside (see the module
-    docstring)."""
+    """A run's pings that are where their `pdist` says, on stored pattern versions.
+
+    At or before the first stop, a ping must be within `START_RADIUS` of it: CTA holds `pdist` at 0 wherever the
+    bus is before its route. Past it, a `stale` ping after `STALE_GAP` is set aside, and so are the pings after it
+    while they stay stale against the same ping.
+    """
     kept: list[Ping] = []
     frozen: Ping | None = None  # The last ping before a stale one, while the pings after it stay stale.
     for ping in pings:
@@ -241,7 +209,7 @@ def stale(last: Ping, ping: Ping) -> bool:
 
 def first_stop_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> int:
     """The index of the run's last ping at or before its first stop, before it first goes past its second stop,
-    on its first pattern version; 0 when it has none."""
+    on its first pattern version; 0 when it has none. A bus that creeps forward at the terminal hasn't left."""
     if not pings:
         return 0
     key = pings[0].key
@@ -260,7 +228,12 @@ def first_stop_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequen
 
 
 def trip_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> int:
-    """The index of the ping the run's trip starts at, or 0 (see the module docstring)."""
+    """The index of the ping before the run's first stop departure, or 0 when it has none.
+
+    A departure is a stop at or past one ping and before the next, on one pattern version. A ping more than
+    70 mph on is skipped. A bus that drives to its first stop under the trip, `pdist` falling, starts at its last
+    ping there.
+    """
     last = 0
     for i in range(1, len(pings)):
         previous, ping = pings[last], pings[i]
@@ -274,7 +247,11 @@ def trip_start(pings: Sequence[Ping], patterns: Mapping[PatternKey, Sequence[Sto
 
 
 def clean(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> list[Track]:
-    """A run's pings, in time order, cleaned into tracks (see the module docstring)."""
+    """A run's pings, in time order, cleaned into tracks.
+
+    A ping is kept when `keeps` says so against the last kept ping. At a change of pattern version, the run joins
+    at `find_join`'s stop and distance runs on across it; with no such stop, a new track starts.
+    """
     tracks: list[Track] = []
     kept: list[Kept] = []
     segments: list[Segment] = []
@@ -314,7 +291,11 @@ def interpolate(before: Kept, after: Kept, along: float) -> datetime:
 
 
 def label_run(pings: Iterable[Ping], patterns: Mapping[PatternKey, Sequence[Stop]]) -> list[StopEvent]:
-    """The stop events of one run, in the order the run walks its stops (see the module docstring)."""
+    """The stop events of one run, in the order it walks its stops.
+
+    A departure is interpolated between the last kept ping at or before the stop and the next one, an arrival
+    between the first kept ping at or past it and the one before. A stop with no departure gets no row.
+    """
     events: list[StopEvent] = []
     visits: Counter[str] = Counter()
     pings = placed(pings, patterns)
