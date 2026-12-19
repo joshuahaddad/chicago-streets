@@ -98,7 +98,7 @@ The stream adds a service and a second process to buy a write path where neither
 3. **Raw bodies offline**: the age at which they move, the format, and where they go.
 4. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
 5. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
-6. **Predictions**: their share of the daily budget, decided with S2's features.
+6. **Predictions**: their share of the daily budget, decided with S2's features. Decided for #54 (2026-12-18): a separate service, `ingest/cta_predictions.py`, asks by vehicle for every bus in service every 3 minutes, about 36,000 requests a day measured on 2026-12-17 (every 2 minutes would be about 54,000). It stops for the day once the day's count, all services together, reaches 90,000, and also when Redis can't be read.
 
 Settled in the build:
 
