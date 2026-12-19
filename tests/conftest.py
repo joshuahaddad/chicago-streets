@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from redis.exceptions import OutOfMemoryError
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
@@ -216,5 +217,32 @@ def redis(redis_server):
     client = redis_server.get_client()
     client.flushall()
     yield client
+    client.config_set("maxmemory", 0)  # A test that filled Redis (`fill`) leaves it capped.
     client.flushall()
     client.close()
+
+
+def fill(redis, add_one):
+    """Cap `redis` a few MB above what it holds, as compose.yaml caps it, and call `add_one` until it is full.
+
+    Redis refuses a write once its memory is over the cap (`noeviction`, Redis's default), with an OOM error.
+    Once it does, the cap is lowered by `FULL_BY`, so the memory Redis frees on its own (client buffers it
+    shrinks) doesn't make room: only taking entries out does. Fill it with entries the size of a real one
+    (`busy_request`): Redis's own bookkeeping grows by a few hundred KB while it warms up, which would
+    hide small ones.
+    """
+    redis.config_set("maxmemory", redis.info("memory")["used_memory"] + 2 * 1024 * 1024)
+    while True:
+        try:
+            add_one()
+        except OutOfMemoryError:
+            redis.config_set("maxmemory", redis.info("memory")["used_memory"] - FULL_BY)
+            return
+
+
+def busy_request(first_vid=8000):
+    """A request holding 100 vehicles: about 90 KB on the stream, as a request on busy routes is."""
+    return polled(*(vehicle(vid=str(first_vid + n)) for n in range(100)))
+
+
+FULL_BY = 1024 * 1024  # Bytes a filled Redis stays over its cap: more than the client buffers it frees.

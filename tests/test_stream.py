@@ -6,7 +6,7 @@ import time
 
 import psycopg
 import pytest
-from conftest import EVERY_FIELD, polled, vehicle
+from conftest import EVERY_FIELD, busy_request, fill, polled, vehicle
 from redis import Redis, ResponseError
 
 from chicago_streets.ingest.stream import (
@@ -211,6 +211,36 @@ def test_the_writer_connects_again_after_postgres_fails(redis, database, conn):
     thread.join(timeout=5)
 
     assert len(attempts) == 2
+
+
+def test_a_writer_started_on_a_full_redis_drains_it_and_redis_takes_entries_again(redis, database, conn):
+    ensure_group(redis)
+    fill(redis, lambda: add(redis, busy_request()))
+
+    stopping, thread = writing(redis, lambda: psycopg.connect(database, autocommit=True))
+    until(lambda: redis.xlen(STREAM) == 0)  # A full Redis refuses XGROUP CREATE, even for a group that exists.
+    stopping.set()
+    thread.join(timeout=5)
+    add(redis, busy_request())
+
+    assert len(positions(conn)) == 100
+    assert redis.xlen(STREAM) == 1
+
+
+def test_a_full_redis_leaves_an_entry_due_to_be_set_aside_pending_and_the_rest_go_on(redis, database, conn, caplog):
+    ensure_group(redis)
+    add(redis, polled(vehicle(vid="9999", rt="2\x002")))  # Postgres refuses it on every delivery.
+    for _ in range(MAX_DELIVERIES - 1):
+        consume(redis, conn, block_ms=BLOCK_MS)
+    fill(redis, lambda: add(redis, busy_request()))
+
+    stopping, thread = writing(redis, lambda: psycopg.connect(database, autocommit=True))
+    until(lambda: stream_state(redis) == {"stream": 0, "pending": 0, "dead": 1})
+    stopping.set()
+    thread.join(timeout=5)
+
+    assert len(positions(conn)) == 100
+    assert "Redis full, left pending" in caplog.text  # Set aside on a later pass, once entries behind it freed room.
 
 
 def test_the_writer_waits_while_redis_is_down():

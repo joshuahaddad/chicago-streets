@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 import httpx
 import psycopg
 import pytest
-from conftest import NO_DATA, POLLED_AT, body, gtfs_zip, polled, vehicle
+from conftest import NO_DATA, POLLED_AT, body, busy_request, fill, gtfs_zip, polled, vehicle
 from redis import ConnectionError as RedisConnectionError
 from redis import Redis
 
@@ -44,7 +44,7 @@ from chicago_streets.ingest.poller import (
     send_one,
     start_times,
 )
-from chicago_streets.ingest.stream import STREAM
+from chicago_streets.ingest.stream import STREAM, add
 from chicago_streets.ingest.utils import utc_now
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.
@@ -337,6 +337,20 @@ def test_draining_ends_once_the_sender_has_sent_everything(redis):
     assert redis.xlen(STREAM) == 1
 
 
+def test_a_full_redis_holds_the_sender_logged_once_until_there_is_room(redis, caplog):
+    fill(redis, lambda: add(redis, busy_request()))
+    held = redis.xlen(STREAM)
+    buffer = queue.Queue()
+    threading.Thread(target=send, args=(redis, buffer), daemon=True).start()
+    buffer.put(polled(vehicle()))
+
+    assert not drain(buffer, timeout=2.5 * SEND_RETRY)  # Refused at least twice, and still trying.
+    redis.config_set("maxmemory", 0)  # The writer has drained the stream.
+    assert drain(buffer, timeout=5 * SEND_RETRY)
+    assert redis.xlen(STREAM) == held + 1
+    assert caplog.text.count("stream not written (OutOfMemoryError)") == 1
+
+
 # The loop
 
 
@@ -382,6 +396,24 @@ def test_only_groups_that_are_due_are_polled(redis):
     running(redis, handler, [("22",), ("36",)], stopping=stopping)
 
     assert polled_routes == ["22"]  # Once: 22's next poll is at least MIN_GAP away.
+
+
+def test_nothing_is_polled_while_the_buffer_is_full(redis):
+    buffer = queue.Queue(maxsize=1)
+    buffer.put(polled(vehicle()))  # No sender: Redis is full, so the buffer stays full.
+    requests = []
+    stopping = threading.Event()
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: requests.append(request) or answer()))
+    client = CTABusAPI(http=http, key=KEY, settings=RetrySettings(), sleep=lambda seconds: None)
+
+    threading.Timer(0.2, stopping.set).start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ended = run(
+            client, redis, buffer, pool, [("22",)], connect=no_database, stopping=stopping, tick=0.01, drain_wait=0.01
+        )
+
+    assert requests == []
+    assert ended == Stopped(unsent=1)
 
 
 def test_nothing_is_polled_while_the_daily_limit_blocks(redis):

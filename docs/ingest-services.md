@@ -5,7 +5,7 @@ The ingest services poll Bus Tracker's vehicle positions and store them in Postg
 | Service | Runs | Restart |
 |---|---|---|
 | `postgres` | Postgres 18 | unless stopped |
-| `redis` | Redis 8, `appendonly yes`, `appendfsync always` | unless stopped |
+| `redis` | Redis 8, `appendonly yes`, `appendfsync always`, capped at 4 GB (`noeviction`) | unless stopped |
 | `migrate` | `alembic upgrade head`, once, before the writer and the poller | none |
 | `writer` | [`ingest/stream.py`](../src/chicago_streets/ingest/stream.py) `main`: the stream into Postgres | unless stopped |
 | `poller` | [`ingest/poller.py`](../src/chicago_streets/ingest/poller.py) `main`: Bus Tracker onto the stream | unless stopped; 60 s to stop |
