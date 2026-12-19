@@ -11,6 +11,11 @@ pending and is tried again on the next pass. Once it has been delivered `MAX_DEL
 moved to `DEAD_STREAM` with its error's class name, so one entry that can never be written doesn't
 block the ones behind it.
 
+Redis is capped (`maxmemory`, `noeviction`; see `compose.yaml`). A full Redis refuses `XADD` but still
+serves reads, acks and deletes, so the writer drains it as usual. Two writes of its own could block that
+drain, and neither does: making a group that exists, and moving an entry to `DEAD_STREAM`, which waits for
+a later pass.
+
 `main` runs the writer as a process (`python -m chicago_streets.ingest.stream`), and `run` is its
 loop: it makes the group, then makes passes until SIGTERM. When Postgres or Redis is down, it waits
 `RECONNECT_WAIT` and tries again, opening a new connection to Postgres.
@@ -34,6 +39,7 @@ from uuid import UUID
 
 import psycopg
 from redis import Redis, RedisError, ResponseError
+from redis.exceptions import OutOfMemoryError
 
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
@@ -101,12 +107,27 @@ def add(redis: Redis, polled: PolledRequest) -> None:
 
 
 def ensure_group(redis: Redis) -> None:
-    """Create the writers' group, and the stream if it doesn't exist. A group that exists is left as it is."""
+    """Create the writers' group, and the stream if it doesn't exist. A group that exists is left as it is.
+
+    A full Redis refuses `XGROUP CREATE` with an OOM error even when the group exists, so the group is
+    looked for then: a writer started while Redis is full must still drain the stream.
+    """
     try:
         redis.xgroup_create(STREAM, GROUP, id="0", mkstream=True)
+    except OutOfMemoryError:
+        if not has_group(redis):
+            raise
     except ResponseError as error:
         if not str(error).startswith("BUSYGROUP"):
             raise
+
+
+def has_group(redis: Redis) -> bool:
+    """Whether the stream exists and has the writers' group."""
+    if not redis.exists(STREAM):
+        return False
+    groups = cast("list[dict[str, object]]", redis.xinfo_groups(STREAM))
+    return any(group["name"] == GROUP.encode() for group in groups)
 
 
 def consume(redis: Redis, conn: psycopg.Connection, *, block_ms: int) -> int:
@@ -170,11 +191,16 @@ def write_entry(redis: Redis, conn: psycopg.Connection, entry_id: bytes, fields:
             type(error).__name__,
             DEAD_STREAM,
         )
-        with redis.pipeline(transaction=True) as pipe:
-            pipe.xadd(DEAD_STREAM, {**fields, b"error": type(error).__name__, b"source_id": entry_id})
-            pipe.xack(STREAM, GROUP, entry_id)
-            pipe.xdel(STREAM, entry_id)
-            pipe.execute()
+        try:
+            with redis.pipeline(transaction=True) as pipe:
+                pipe.xadd(DEAD_STREAM, {**fields, b"error": type(error).__name__, b"source_id": entry_id})
+                pipe.xack(STREAM, GROUP, entry_id)
+                pipe.xdel(STREAM, entry_id)
+                pipe.execute()
+        except OutOfMemoryError:
+            # A full Redis refuses the XADD, and the transaction with it. The entry stays pending and the
+            # pass goes on, so the entries behind it are written and free the memory it needs.
+            logger.warning("stream entry %s: Redis full, left pending until there is room in %s", entry_id, DEAD_STREAM)
         return False
     with redis.pipeline(transaction=True) as pipe:
         pipe.xack(STREAM, GROUP, entry_id)

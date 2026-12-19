@@ -37,6 +37,14 @@ What it builds on:
 
 **A stream entry is JSON, and leaves the stream once written.** The entry holds the stream record in one field: the body as base64, times as ISO strings, and each vehicle as `Vehicle.to_json_stored` writes it, so the stored format lives with the record type. The writer acks and deletes an entry together, once its transaction commits, so the stream holds only entries not yet written. A `MAXLEN` cap was rejected: a writer down long enough would lose entries not yet written.
 
+**The stream is bounded by memory, not by `MAXLEN`.** Redis runs with `maxmemory 4gb` and `noeviction` ([#50](https://github.com/joshuahaddad/chicago-streets/issues/50)). Without a cap, a long Postgres outage grows the stream until the host's OOM killer picks a process, and that may not be Redis.
+
+- An entry takes about 101 KB of Redis memory: 91.7 KB of JSON, 2.5 times its raw body (base64, plus the parsed vehicles). This was measured on 260 entries with the writer stopped, 2026-12-18. At about 35,000 requests a weekday that is about 4 GB a day, so the cap holds about a day of a Postgres outage.
+- At the cap, Redis refuses `XADD` with an OOM error (`OutOfMemoryError` in redis-py, a `RedisError`). The sender retries every second, as it does when Redis is down, and its one log line names the error. The poller's daily count and `last_request` writes are refused too, and they fail open. The buffer fills in about an hour, then `poll` blocks and no group is dispatched. Positions from then until the writer drains the stream are never fetched: CTA has no replay.
+- A full Redis still serves reads, acks and deletes, so the writer drains it as usual, and `XADD` succeeds again once a few entries are gone. Two of the writer's own writes would block that drain, and neither does. A full Redis refuses `XGROUP CREATE` even for a group that exists, so a writer started then looks for the group instead. It also refuses the move to `positions-dead`, so that entry stays pending and is moved on a later pass, once the entries behind it have made room.
+- The append-only file is bounded by the same cap. Redis rewrites it once it has doubled since the last rewrite (and is at least 64 MB), so at the cap it is at most about twice the stream, plus a new copy while a rewrite runs. The disk has 300 GB free. The rewrite's fork copies only the pages written while it runs (1.3 MB at the last rewrite), and `vm.overcommit_memory` is 1 on the host, so the fork of a full Redis isn't refused.
+- An alert on `XLEN positions`, normally 0, belongs with S4's observability work.
+
 **An entry that can never be written is set aside after 5 deliveries.** Such an entry (one Postgres refuses, or JSON that doesn't decode) would otherwise stay pending and block every entry behind it. After its 5th delivery the writer moves it to `positions-dead` with its error's class name, then acks and deletes it.
 
 - A delivery is counted on every read, whether or not Postgres answered. So the writer reads only after `SELECT 1` succeeds, and a lost connection (`OperationalError`) ends the pass and leaves the entry pending. Otherwise a Postgres outage would deliver every pending entry 5 times and set them all aside.
@@ -87,11 +95,10 @@ The stream adds a service and a second process to buy a write path where neither
 
 1. **The `poll_id` serialization**: how the arguments and dispatch time are written before hashing.
 2. **`min_gap`**, and the buffer's `maxsize` with what happens when it fills: drop the oldest, drop the newest, or stop polling.
-3. **A full Redis**: what `XADD` does when Redis hits its memory limit.
-4. **Raw bodies offline**: the age at which they move, the format, and where they go.
-5. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
-6. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
-7. **Predictions**: their share of the daily budget, decided with S2's features.
+3. **Raw bodies offline**: the age at which they move, the format, and where they go.
+4. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
+5. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
+6. **Predictions**: their share of the daily budget, decided with S2's features.
 
 Settled in the build:
 
@@ -99,3 +106,4 @@ Settled in the build:
 - **The schema** (#31). Tables `request_log`, `raw_body` and `positions` (not `position`, a SQL keyword). `poll_id` is a `uuid` made with `uuid5`, `params` is `jsonb`, and `positions` has a column for every `Vehicle` field.
 - **The writer** (#33). `write_request` commits one request's three inserts in one transaction.
 - **Stream retention** (#34). An entry is deleted once acked; no `MAXLEN`.
+- **A full Redis** (#50). Capped at 4 GB with `noeviction`; see the stream's bound above.
