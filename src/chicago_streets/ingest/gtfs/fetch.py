@@ -1,11 +1,16 @@
 """The daily fetch: download CTA's feed when it is newer than the newest loaded, keep it, and load it.
 
 The rules are in docs/design/0003-gtfs-schedule.md. `fetch_and_load` sends a GET with
-If-Modified-Since set to the newest `published_at` in `gtfs_feed`, so an unchanged feed costs one
-small request (a 304). A new zip is streamed to a temporary file in the archive directory, renamed
-`<feed_id>.zip`, and loaded with `load_feed`, which skips a feed ID already loaded. A zip is kept
-even when its load fails, so it can be loaded again without CTA. Nothing is retried: a failure ends
-the run, the last good feed stays in force, and the next day's run tries again.
+If-Modified-Since set to the newest `published_at` in `gtfs_feed` and `gtfs_feed_refused`, so an
+unchanged feed, or one already refused, costs one small request (a 304). A new zip is streamed to a
+temporary file in the archive directory, renamed `<feed_id>.zip`, and loaded with `load_feed`, which
+skips a feed ID already loaded. A zip is kept even when its load fails, so it can be loaded again
+without CTA. Nothing is retried: a failure ends the run and the last good feed stays in force.
+
+A failed download or a Postgres failure records nothing, so the next day's run tries again. A feed
+`load_feed` refuses (`GtfsFeedError`) is recorded in `gtfs_feed_refused` with CTA's `published_at`,
+so later runs get a 304 for it until CTA publishes a newer feed. To load a refused feed on purpose,
+call `load_feed` on its kept zip, or delete its row and let the next run fetch it again.
 
 `main` is the scheduled job's command, `python -m chicago_streets.ingest.gtfs.fetch`. It reads its
 settings from the environment (`read_settings`): `DATABASE_URL`, a libpq connection string, and
@@ -29,7 +34,7 @@ import httpx
 import psycopg
 
 from chicago_streets.errors import ChicagoStreetsError, ConfigurationError
-from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFetchError
+from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, GtfsFetchError
 from chicago_streets.ingest.gtfs.load import LoadResult, feed_id, load_feed
 from chicago_streets.ingest.utils import configure_logging, utc_now
 
@@ -41,7 +46,13 @@ TIMEOUT = 60
 DATABASE_URL_VARIABLE = "DATABASE_URL"
 ARCHIVE_DIR_VARIABLE = "GTFS_ARCHIVE_DIR"
 
-SELECT_NEWEST_PUBLISHED = "SELECT max(published_at) FROM gtfs_feed"
+# greatest() ignores nulls, so either table may be empty.
+SELECT_NEWEST_PUBLISHED = """
+    SELECT greatest((SELECT max(published_at) FROM gtfs_feed), (SELECT max(published_at) FROM gtfs_feed_refused))
+"""
+INSERT_REFUSED = """
+    INSERT INTO gtfs_feed_refused (feed_id, published_at, fetched_at, error, message) VALUES (%s, %s, %s, %s, %s)
+"""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -112,21 +123,27 @@ def download(http: httpx.Client, *, since: datetime | None, archive_dir: Path) -
 def fetch_and_load(
     conn: psycopg.Connection, http: httpx.Client, *, archive_dir: Path, now: datetime
 ) -> LoadResult | None:
-    """Fetch the feed if it is newer than the newest loaded, keep it, and load it with `now` as `fetched_at`.
+    """Fetch the feed if it is newer than the newest loaded or refused, keep it, and load it with `now` as `fetched_at`.
 
     Returns what the load did, or None when the server said nothing is newer.
 
     Raises:
-        GtfsFetchError: the download failed.
-        GtfsFeedError: the body isn't a zip, or the feed can't be loaded. A zip is still kept.
-        psycopg.Error: the load failed in Postgres.
+        GtfsFetchError: the download failed. Nothing is recorded.
+        GtfsFeedRefused: the feed can't be loaded. It is recorded in `gtfs_feed_refused`, and its zip kept.
+        GtfsFeedError: the body isn't a zip. Nothing is recorded or kept.
+        psycopg.Error: the load failed in Postgres. Nothing is recorded.
     """
     row = conn.execute(SELECT_NEWEST_PUBLISHED).fetchone()
     fetched = download(http, since=None if row is None else row[0], archive_dir=archive_dir)
     if fetched is None:
         return None
     path, published_at = fetched
-    return load_feed(conn, path, published_at=published_at, fetched_at=now)
+    try:
+        return load_feed(conn, path, published_at=published_at, fetched_at=now)
+    except GtfsFeedError as error:
+        # load_feed's transaction has rolled back, so this commits on its own. The zip is named by its feed ID.
+        conn.execute(INSERT_REFUSED, (path.stem, published_at, now, type(error).__name__, str(error)))
+        raise GtfsFeedRefused(str(error), feed_id=path.stem, published_at=published_at) from error
 
 
 def main() -> int:
@@ -136,6 +153,18 @@ def main() -> int:
         settings = read_settings(os.environ)
         with client() as http, psycopg.connect(settings.database_url, autocommit=True) as conn:
             result = fetch_and_load(conn, http, archive_dir=settings.archive_dir, now=utc_now())
+    except GtfsFeedRefused as error:
+        if error.published_at is None:
+            logger.error(
+                "gtfs fetch: refused feed %s: %s; CTA sent no Last-Modified, so it is fetched again tomorrow",
+                error.feed_id,
+                error,
+            )
+        else:
+            logger.error(
+                "gtfs fetch: refused feed %s: %s; it is skipped until CTA publishes a newer feed", error.feed_id, error
+            )
+        return 1
     except ChicagoStreetsError as error:
         logger.error("gtfs fetch: %s", error)
         return 1

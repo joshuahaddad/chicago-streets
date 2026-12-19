@@ -48,6 +48,13 @@ How live data joins the schedule: Bus Tracker's `rt` is GTFS's `route_id` and `s
 
 A bus route in the previous feed and missing from the new one is a warning to review, not a refusal: CTA retires routes. When a feed is refused, the as-of query keeps finding the newest feed that loaded.
 
+**A refused feed is recorded, so it isn't downloaded again** ([#49](https://github.com/joshuahaddad/chicago-streets/issues/49)). A load that fails rolls back its `gtfs_feed` row, so If-Modified-Since would still name the newest loaded feed, and CTA would serve the same 51 MB broken zip every day until it published a new one. So when `load_feed` raises `GtfsFeedError`, the fetch writes a row to `gtfs_feed_refused` after the rollback: the feed ID, CTA's `published_at`, `fetched_at`, and the error's class and message. If-Modified-Since becomes the newest `published_at` across both tables. It is CTA's time, not ours, because CTA compares it with its own Last-Modified. The run exits 1 and logs that the feed is skipped until CTA publishes a newer one.
+
+- Only a refusal is recorded. A failed download, a body that isn't a zip (likely a maintenance page) and a Postgres failure record nothing, because a retry the next day could fix them.
+- The refusals have their own table, not a status column on `gtfs_feed`, so the as-of queries stay unchanged and can't pick a refused feed. A row is one refusal, keyed by feed and `fetched_at`.
+- A feed sent with no Last-Modified is recorded with a null `published_at`, which doesn't move If-Modified-Since, so it is fetched and refused again each day. `fetched_at` is our clock and isn't used instead: if it ran ahead of CTA's, a newer feed would get a 304. CTA has sent Last-Modified on every fetch so far.
+- To load a refused feed on purpose, for example after `TABLES` accepts a new column, call `load_feed` on its kept zip, or delete its `gtfs_feed_refused` row so the next run fetches it again.
+
 **#5 owns the trip match, as a lookup computed when it's needed.** The lookup takes route, service date, scheduled start and `pid`, and returns the trip as of time T. Positions store its inputs, which `Vehicle` already carries. The match is not written onto positions at insert: a feed loaded later, backfilled or reloaded, would leave those matches wrong.
 
 **The poller schedules a route's first poll of the day from the schedule.** An empty route waits for its next first departure in the schedule in force, or an hour if no schedule is loaded. This is #4's decision; it is here because it makes the schedule a dependency of the poller.
