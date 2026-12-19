@@ -50,6 +50,7 @@ def test_each_table_is_keyed_by_the_request_the_observation_the_feed_or_the_vers
         "gtfs_calendar": ["feed_id", "service_id"],
         "gtfs_calendar_dates": ["feed_id", "service_id", "date"],
         "gtfs_feed": ["feed_id"],
+        "gtfs_feed_refused": ["feed_id", "fetched_at"],
         "gtfs_frequencies": ["feed_id", "trip_id", "start_time"],
         "gtfs_routes": ["feed_id", "route_id"],
         "gtfs_shapes": ["feed_id", "shape_id", "shape_pt_sequence"],
