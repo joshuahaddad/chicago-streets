@@ -1,5 +1,5 @@
 # The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller; note 0006's
-# pattern watcher; and the GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
+# pattern watcher; the predictions poller (#54); and the GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
 #
 # `.env` (untracked) sets POSTGRES_PASSWORD, CTA_BUS_TRACKER_KEY_FILE (the key file's path on the host)
 # and KEY_FILE_UID (the uid that owns that file, so the poller and the watcher can read it).
@@ -94,6 +94,27 @@ services:
   watcher:
     <<: *ingest
     command: ["python", "-m", "chicago_streets.ingest.watcher"]
+    environment:
+      <<: *environment
+      CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key
+    user: ${KEY_FILE_UID:?set in .env}
+    secrets:
+      - bus_tracker_key
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    # A stop ends the pass after the call in flight, whose deadline is 25 s.
+    stop_grace_period: 30s
+
+  # CTA's own predictions for every bus in service, every 3 minutes, as #54's benchmark. It writes its
+  # requests and raw bodies to Postgres itself, counts them in Redis, and stops for the day once the day's
+  # count across all services reaches 90,000, so the poller keeps its share of the key.
+  predictions:
+    <<: *ingest
+    command: ["python", "-m", "chicago_streets.ingest.cta_predictions"]
     environment:
       <<: *environment
       CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key
