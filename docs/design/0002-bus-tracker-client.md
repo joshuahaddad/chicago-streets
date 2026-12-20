@@ -30,6 +30,7 @@ The API's limits and terms are noted on [#3](https://github.com/joshuahaddad/chi
 | Daily limit exceeded | Stop making requests at once, and raise its own exception |
 | Invalid API key | Stop making requests at once, and raise its own exception |
 | `No data found` for a route | An empty result for that route, not an error: at 2am a route can have no buses |
+| `No arrival times` for a vehicle (not in the guide; seen by the predictions poller, #54) | An empty result for that vehicle, as for `No data found` |
 | A record that is malformed (for example, missing `lat`, or a `tmstmp` in a format we don't expect) | Retry within the same limits. Then keep the valid records and drop the malformed ones. Malformed data is never stored |
 | An exception the client doesn't expect (a bug) | Stop, and raise `UnhandledError` |
 
