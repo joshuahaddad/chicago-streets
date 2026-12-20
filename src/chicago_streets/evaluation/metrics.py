@@ -1,8 +1,11 @@
 """Each predictor's error against the `arrivals` labels: overall and by slice, and the predictions left out.
 
 A prediction is scored against the visit to its stop on its run (`stsd`, `vid`, `stst`, `stpid`) that departs
-first at or after `made_at`: a stop passed twice (route 43) is scored against the visit still to come. The
-target is that visit's `departed_at`, or its `arrived_at`. The horizon is the target less `made_at`, and the
+first at or after `made_at`: a stop passed twice (route 43) is scored against the visit still to come. A
+predictor can hold two predictions for such a stop at one `made_at`, one for each visit, as CTA does. They
+are taken in `predicted_at` order against the visits still to come, in order. Where there are more of them
+than visits still to come, the earliest are for visits the labels say have departed, and are left out. The
+target is the visit's `departed_at`, or its `arrived_at`. The horizon is the target less `made_at`, and the
 error is `predicted_at` less the target, so a positive error is a prediction late.
 
 A prediction is left out, for the first of these reasons that holds (`REASONS`): its stop has no label on its
@@ -93,7 +96,8 @@ ROUTES = """
     SELECT pid, min(rt) AS rt FROM positions WHERE tmstmp >= %(start)s AND tmstmp < %(end)s AND stsd = %(day)s
     GROUP BY pid
 """
-# Each prediction with the visit it is scored against, and why it's left out, if it is.
+# Each prediction with the visit it is scored against, and why it's left out, if it is. Predictions made
+# together for one stop on one run are matched to the visits still to come in order, from the last back.
 SCORED = """
     CREATE TEMPORARY TABLE scored AS
     SELECT p.predictor, p.made_at, p.predicted_at, v.pid, v.version_first_seen, v.seq, v.bracket_s, v.target,
@@ -108,13 +112,22 @@ SCORED = """
                WHEN v.target < p.made_at THEN {already_arrived}
                WHEN v.target >= p.made_at + {horizon} THEN {beyond_horizon}
            END AS excluded
-    FROM predictions p
+    FROM (
+        SELECT *,
+               row_number() OVER together AS nth,
+               count(*) OVER (PARTITION BY predictor, made_at, vid, stsd, stst, stpid) AS made_together
+        FROM predictions
+        WINDOW together AS (PARTITION BY predictor, made_at, vid, stsd, stst, stpid ORDER BY predicted_at)
+    ) p
     LEFT JOIN LATERAL (
-        SELECT a.pid, a.version_first_seen, a.seq, a.bracket_s, a.pattern_gap_s, a.departed_at, a.{target} AS target
-        FROM arrivals a
-        WHERE a.stsd = p.stsd AND a.vid = p.vid AND a.stst = p.stst AND a.stpid = p.stpid AND a.departed_at >= p.made_at
-        ORDER BY a.departed_at
-        LIMIT 1
+        SELECT u.pid, u.version_first_seen, u.seq, u.bracket_s, u.pattern_gap_s, u.departed_at, u.{target} AS target
+        FROM (
+            SELECT a.*, row_number() OVER (ORDER BY a.departed_at) AS nth, count(*) OVER () AS to_come
+            FROM arrivals a
+            WHERE a.stsd = p.stsd AND a.vid = p.vid AND a.stst = p.stst AND a.stpid = p.stpid
+              AND a.departed_at >= p.made_at
+        ) u
+        WHERE u.nth = p.nth - greatest(p.made_together - u.to_come, 0)
     ) v ON true
 """
 EXCLUDED = "SELECT predictor, excluded, count(*) FROM scored GROUP BY predictor, excluded"

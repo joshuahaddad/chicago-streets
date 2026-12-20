@@ -104,6 +104,30 @@ def test_a_stop_passed_twice_is_scored_against_the_next_visit_to_depart(conn):
     }
 
 
+def test_two_predictions_made_together_for_a_stop_passed_twice_are_each_scored_against_their_own_visit(conn):
+    label(conn, stpid="A", visit=1, departed=at(5))
+    label(conn, stpid="A", visit=2, departed=at(20))
+    predict(conn, (at(0), "A", at(19, 30)), (at(0), "A", at(5, 10)))  # -30 s against visit 2, +10 s against 1.
+
+    report = score(conn, DAY)
+
+    assert slices(report, "horizon") == {
+        "5–10 min": Metrics(n=1, mae_s=10.0, p90_s=10.0, bias_s=10.0),
+        "20–30 min": Metrics(n=1, mae_s=30.0, p90_s=30.0, bias_s=-30.0),
+    }
+
+
+def test_of_two_predictions_made_together_the_one_for_a_visit_already_departed_is_left_out(conn):
+    label(conn, stpid="A", visit=1, departed=at(0, -5))  # The label has the bus gone; the predictor doesn't yet.
+    label(conn, stpid="A", visit=2, departed=at(6))
+    predict(conn, (at(0), "A", at(0, 10)), (at(0), "A", at(6, 20)))
+
+    report = score(conn, DAY)
+
+    assert excluded(report) == {ALREADY_DEPARTED: 1}
+    assert slices(report, "horizon") == {"5–10 min": Metrics(n=1, mae_s=20.0, p90_s=20.0, bias_s=20.0)}
+
+
 def test_a_visit_departing_at_the_moment_the_prediction_is_made_is_still_to_come(conn):
     label(conn, departed=at(0))
     predict(conn, (at(0), "B", at(0, 10)))
