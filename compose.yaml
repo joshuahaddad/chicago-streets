@@ -1,8 +1,9 @@
 # The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller; note 0006's
 # pattern watcher; the predictions poller (#54); and the GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
 #
-# `.env` (untracked) sets POSTGRES_PASSWORD, CTA_BUS_TRACKER_KEY_FILE (the key file's path on the host)
-# and KEY_FILE_UID (the uid that owns that file, so the poller and the watcher can read it).
+# `.env` (untracked) sets POSTGRES_PASSWORD, CTA_BUS_TRACKER_KEY_FILE (the key file's path on the host),
+# KEY_FILE_UID (the uid that owns that file, so the poller and the watcher can read it) and
+# GARAGE_CREDENTIALS_FILE (the host path of the object store's AWS credentials file, owned by the same uid).
 
 name: chicago-streets
 
@@ -143,7 +144,33 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Point-in-time features (note 0007), only when asked: `docker compose run --rm features 2026-12-17` writes
+  # each service day's (run, t) rows to the bucket as Parquet. It reads Postgres and writes nothing there.
+  features:
+    <<: *ingest
+    profiles: ["features"]
+    entrypoint: ["python", "-m", "chicago_streets.features.day"]
+    command: []
+    environment:
+      <<: *environment
+      # AWS's own settings, so no client needs code for this store; path-style addressing is set in code.
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/garage_credentials
+      AWS_ENDPOINT_URL: http://host.docker.internal:3900
+      AWS_REGION: garage
+      AWS_DEFAULT_REGION: garage # boto3 reads only this one, and signs for us-east-1 without it.
+      FEATURES_BUCKET: chicago-streets
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    user: ${KEY_FILE_UID:?set in .env}
+    secrets:
+      - garage_credentials
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
 secrets:
+  garage_credentials:
+    file: ${GARAGE_CREDENTIALS_FILE:?set in .env}
   bus_tracker_key:
     file: ${CTA_BUS_TRACKER_KEY_FILE:?set in .env}
 

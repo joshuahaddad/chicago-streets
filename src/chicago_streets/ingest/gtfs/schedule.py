@@ -94,6 +94,31 @@ SELECT_TRIP_CANDIDATES = """
       AND st.departure_time = %(scheduled_start)s
 """
 
+# Every trip of the feed on the date, by route and first stop's departure, with its shape: `trip_starts` reads a
+# whole day at once, for `features.day`, and picks a trip as `match_trip` does.
+SELECT_TRIP_STARTS = """
+    SELECT t.route_id, st.departure_time, t.trip_id, t.shape_id
+    FROM gtfs_trips t
+    JOIN gtfs_stop_times st ON st.feed_id = t.feed_id AND st.trip_id = t.trip_id
+    WHERE t.feed_id = %(feed_id)s
+      AND t.service_id IN ({active_services})
+      AND st.stop_sequence = (
+          SELECT min(stop_sequence) FROM gtfs_stop_times WHERE feed_id = t.feed_id AND trip_id = t.trip_id
+      )
+"""
+
+SELECT_STOP_DEPARTURES = """
+    SELECT trip_id, stop_id, departure_time FROM gtfs_stop_times
+    WHERE feed_id = %(feed_id)s AND trip_id = ANY(%(trip_ids)s)
+    ORDER BY trip_id, stop_sequence
+"""
+
+SELECT_FEEDS_COVERING = """
+    SELECT feed_id, fetched_at FROM gtfs_feed
+    WHERE %(service_date)s BETWEEN first_service_date AND last_service_date
+    ORDER BY fetched_at, feed_id
+"""
+
 SELECT_FEED_IN_FORCE = """
     SELECT feed_id FROM gtfs_feed
     WHERE fetched_at <= %(observed_at)s
@@ -214,3 +239,50 @@ def match_trip(
     candidates = conn.execute(on_date(SELECT_TRIP_CANDIDATES, service_date), params).fetchall()
     trip_id = pick_trip(candidates, pid=pid)
     return None if trip_id is None else TripMatch(feed_id=feed, trip_id=trip_id)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Feed:
+    """A loaded feed and when it was fetched: from then on, it is known."""
+
+    feed_id: str
+    fetched_at: datetime
+
+
+def feeds_covering(conn: psycopg.Connection, service_date: date) -> list[Feed]:
+    """Every loaded feed whose service dates cover `service_date`, oldest fetch first, ties by `feed_id`."""
+    rows = conn.execute(SELECT_FEEDS_COVERING, {"service_date": service_date}).fetchall()
+    return [Feed(feed_id=feed_id, fetched_at=fetched_at) for feed_id, fetched_at in rows]
+
+
+def in_force(feeds: list[Feed], observed_at: datetime) -> Feed | None:
+    """`feed_in_force` on `feeds_covering`'s list: the newest fetched by `observed_at`, ties by `feed_id`."""
+    known = [f for f in feeds if f.fetched_at <= observed_at]
+    if not known:
+        return None
+    newest = max(f.fetched_at for f in known)
+    return min((f for f in known if f.fetched_at == newest), key=lambda f: f.feed_id)
+
+
+def trip_starts(
+    conn: psycopg.Connection, *, feed_id: str, service_date: date
+) -> dict[tuple[str, int], list[tuple[str, str | None]]]:
+    """{(route, first stop's departure): [(trip ID, shape ID)]} for every trip of `feed_id` on `service_date`.
+
+    `pick_trip` on one entry gives what `match_trip` gives for that route and start in this feed.
+    """
+    params = {"feed_id": feed_id, "service_date": service_date}
+    starts: dict[tuple[str, int], list[tuple[str, str | None]]] = {}
+    for route_id, start, trip_id, shape_id in conn.execute(on_date(SELECT_TRIP_STARTS, service_date), params):
+        starts.setdefault((route_id, start), []).append((trip_id, shape_id))
+    return starts
+
+
+def stop_departures(
+    conn: psycopg.Connection, *, feed_id: str, trip_ids: list[str]
+) -> dict[str, list[tuple[str, int | None]]]:
+    """{trip ID: [(stop ID, departure seconds)] in stop order} for the trips of `feed_id` asked for."""
+    departures: dict[str, list[tuple[str, int | None]]] = {}
+    for trip_id, stop_id, departure in conn.execute(SELECT_STOP_DEPARTURES, {"feed_id": feed_id, "trip_ids": trip_ids}):
+        departures.setdefault(trip_id, []).append((stop_id, departure))
+    return departures

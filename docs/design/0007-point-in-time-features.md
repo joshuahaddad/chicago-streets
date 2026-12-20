@@ -120,6 +120,8 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 - **Feast's join** is checked against a hand-written as-of query before Feast holds anything. The Postgres offline store is a contrib store; if they disagree, the batch features use the hand-written join.
 - **Sizing and time**, measured on a weekday: rows, Parquet bytes, and compute time, targeting under 10 minutes a day. If needed, label each run's pings once in order and read off what was known at each t.
 
+  Measured on Thursday Dec 17 (#53's build): 629,333 (run, t) rows, of which 491,378 have a stop ahead within the horizon; 12.1M rows expanded. 199 MB of Parquet for the (run, t) rows, and 201 MB for the expanded rows, written the same way: column compression takes away most of the storage the grain saves, so it is kept now for the build's memory and the single expansion step, not for disk. The build takes 6.8 to 8.8 minutes and 2.7 GB at its peak, and expanding a day takes 23 s. No row read an input known after its t.
+
 ## Alternatives
 
 - **Feast for everything.** Per-bus features need a push source and rolling windows outside Feast, and its join can't apply `inserted_at` ≤ t to an event-time source.
