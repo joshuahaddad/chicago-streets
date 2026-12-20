@@ -65,6 +65,16 @@ def test_each_route_is_done_empty_or_pending():
     }
 
 
+@pytest.mark.parametrize("msg", [NO_DATA, "No arrival times"])
+def test_a_vehicle_with_nothing_to_predict_is_empty_and_the_rest_are_kept(msg):
+    # Asked by vehicle, CTA says "No arrival times" for one bus beside the others' predictions (#54).
+    attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=msg, about="8")])
+
+    outcome = classify(attempt, requested=("22", "8"))
+
+    assert {rt: r.status for rt, r in outcome.items()} == {"22": "done", "8": "empty"}
+
+
 def test_a_server_error_naming_no_route_leaves_every_route_pending():
     attempt = parsed(bus("1", "22"), errors=[ErrorEntry(msg=SERVER_ERROR, about=None)])
 

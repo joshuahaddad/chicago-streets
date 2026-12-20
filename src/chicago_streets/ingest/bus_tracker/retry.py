@@ -17,6 +17,10 @@ from chicago_streets.ingest.bus_tracker.response import Parsed
 
 # The messages from the v3 guide's error table (pp.48-49) that the client acts on, as CTA sends them.
 NO_DATA = "No data found for parameter"  # The guide prints "parameter(s)"; a recorded response has this.
+# Asked by vehicle, for a bus with no prediction to make: in CTA's answers to the predictions poller (#54),
+# though not in the guide. Like NO_DATA, it means that ID has nothing.
+NO_ARRIVALS = "No arrival times"
+EMPTY_MESSAGES = frozenset({NO_DATA, NO_ARRIVALS})
 SERVER_ERROR = "Internal server error - Unable to complete request at this time"
 DAILY_LIMIT = "Transaction limit for current day has been exceeded."
 KEY_MESSAGES = frozenset({"Invalid API access key supplied", "No API access key supplied", "No API access permitted"})
@@ -27,7 +31,7 @@ Status = Literal["done", "empty", "pending"]
 
 @dataclass(frozen=True, kw_only=True)
 class IdResult[R]:
-    """One ID after an attempt: done (records came back), empty (No data found), or pending (retry it).
+    """One ID after an attempt: done (records came back), empty (no data, or no arrival times), or pending.
 
     A pending ID keeps the records that did parse, in case no later attempt does better.
     """
@@ -51,7 +55,7 @@ def stop_for(msg: str) -> Stop | None:
         return Stop(error=DailyLimitExceeded, message=msg)
     if msg in KEY_MESSAGES:
         return Stop(error=KeyRejected, message=msg)
-    if msg not in (NO_DATA, SERVER_ERROR):
+    if msg not in EMPTY_MESSAGES and msg != SERVER_ERROR:
         return Stop(error=RequestRejected, message=msg)
     return None
 
@@ -68,7 +72,7 @@ def classify[R](attempt: Parsed[R], *, requested: tuple[str, ...]) -> dict[str, 
             return stop
     all_pending = None in attempt.dropped_ids or any(e.msg == SERVER_ERROR and e.about is None for e in attempt.errors)
     failing = {e.about for e in attempt.errors if e.msg == SERVER_ERROR}
-    empty = {e.about for e in attempt.errors if e.msg == NO_DATA}
+    empty = {e.about for e in attempt.errors if e.msg in EMPTY_MESSAGES}
     results: dict[str, IdResult[R]] = {}
     for key in dict.fromkeys(requested) | dict.fromkeys(attempt.ids):
         dropped = attempt.dropped_ids.count(key)
