@@ -13,6 +13,7 @@ from redis.exceptions import OutOfMemoryError
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
+from chicago_streets.ingest import cta_predictions
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import parse_vehicles
 from chicago_streets.ingest.writer import PolledRequest
@@ -121,6 +122,20 @@ def prediction_body(*predictions, errors=()):
     if errors:
         response["error"] = list(errors)
     return json.dumps({"bustime-response": response}).encode()
+
+
+def store_cta(conn, raw, *, started, call="getpredictions"):
+    """Store a request for buses 9001 and 99999 that got `raw`, started at `started`, as the predictions poller does."""
+    record = RequestRecord(
+        request=RequestArgs(call=call, params={"vid": "9001,99999"}),
+        raw=raw,
+        http_status=200,
+        error=None,
+        request_start_time=started,
+        request_end_time=started + timedelta(seconds=1),
+        parsed=(),
+    )
+    cta_predictions.write_request(conn, poll_id=uuid.uuid4(), request_number=1, record=record)
 
 
 # A poll and a request to it, for the tests that store or stream one.
