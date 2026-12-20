@@ -98,6 +98,16 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 - Every file is recomputable from Postgres.
 - DuckDB can query the Parquet in place, and ClickHouse or Trino can read it if that's outgrown: the start of note 0004's analytics store.
 - Postgres keeps what has to be live: positions, arrivals, patterns, GTFS and Feast's small offline tables.
+- **Access uses the standard AWS settings**, so boto3, DuckDB and PyArrow need no store-specific code. `.env` holds only `GARAGE_CREDENTIALS_FILE`, the host path of an AWS credentials file (unquoted values: quotes are sent as part of the key). Compose mounts it as a secret, like the Bus Tracker key, and sets:
+
+  | variable | value |
+  |---|---|
+  | `AWS_SHARED_CREDENTIALS_FILE` | `/run/secrets/garage_credentials` |
+  | `AWS_ENDPOINT_URL` | the store's S3 endpoint |
+  | `AWS_REGION`, `AWS_DEFAULT_REGION` | `garage` (boto3 reads only the second, and signs for `us-east-1` without it) |
+  | `FEATURES_BUCKET` | `chicago-streets` |
+
+  Clients use path-style addressing, set in code.
 
 **#54 splits train and test by service day, never by row.** Rows within a run are strongly correlated. To use fewer rows, sample runs.
 
@@ -135,6 +145,5 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 2. **N weeks** for same hour and weekday, and when "this time last year" turns on.
 3. **CTA's prediction type** (`typ`): arrival and departure differ only at a run's first stop, so #54 keeps first stops apart.
 4. **Whether Feast's online store enforces `ttl`** on read, tested in #19's toy repo.
-5. **Object storage** for the Parquet.
-6. **Stops with no label get no row:** the 5.8% unlabelled sit at a run's start and end.
-7. **A position-check feature** from #68, once it exists.
+5. **Stops with no label get no row:** the 5.8% unlabelled sit at a run's start and end.
+6. **A position-check feature** from #68, once it exists.
