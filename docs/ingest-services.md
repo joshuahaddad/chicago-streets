@@ -20,6 +20,11 @@ An untracked `.env` next to `compose.yaml` sets:
 - `CTA_BUS_TRACKER_KEY_FILE`: the path, on the host, of the file holding the Bus Tracker key. The poller reads it as a Compose secret.
 - `KEY_FILE_UID`: the uid that owns that file. The poller and the watcher run as this uid, so they can read the file.
 
+It may also set:
+
+- `POSTGRES_PORT`: the port on the host's loopback where Postgres is published, 5433 unless set. The services don't use it: they reach `postgres:5432` on Compose's network.
+- `DEV_DATABASE_URL`: the database's URL from the host, `postgresql://chicago:<password>@127.0.0.1:5433/chicago_streets`, for a notebook or psql. Compose doesn't read it.
+
 ## Running
 
 ```bash
