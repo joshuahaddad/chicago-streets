@@ -24,6 +24,10 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.1",
     "testcontainers[postgres,redis]>=4.15.0",
+    "ipykernel==7.4.0",
+    "pandas==3.1.2",
+    "matplotlib==3.11.2",
+    "pyarrow==26.0.1"
 ]
 
 [build-system]
