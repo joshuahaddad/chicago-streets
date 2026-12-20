@@ -18,7 +18,7 @@ count in Redis, as the poller's are, and goes on without it when Redis is down.
 The watcher keeps nothing between passes but when the next sweep is due, so a restart sweeps again at once
 and loses nothing. A rejected key or the daily limit ends the pass, and the next pass tries again.
 
-`main` runs the watcher as a process (`python -m chicago_streets.ingest.watcher`), and `run` is its loop,
+`main` runs the watcher as a process (`python -m chicago_streets.ingest.bus_tracker.watcher`), and `run` is its loop,
 until SIGTERM or SIGINT.
 """
 
@@ -32,18 +32,20 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from uuid import UUID, uuid5
 
 import httpx
 import psycopg
 from redis import Redis
 
+from chicago_streets.database.connection import connect as connect_to
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.client import MAX_IDS, CTABusAPI, read_key
 from chicago_streets.ingest.bus_tracker.errors import CallError, DailyLimitExceeded, KeyRejected
+from chicago_streets.ingest.bus_tracker.pattern_store import Outcome, write_request
+from chicago_streets.ingest.bus_tracker.poller import count, log_unhandled
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
-from chicago_streets.ingest.pattern_store import Outcome, write_request
-from chicago_streets.ingest.poller import count, log_unhandled
 from chicago_streets.ingest.utils import configure_logging, read_service_settings, utc_now
 
 logger = logging.getLogger(__name__)
@@ -257,8 +259,7 @@ def main() -> int:
     for each in (signal.SIGTERM, signal.SIGINT):
         signal.signal(each, lambda signum, frame: stopping.set())
 
-    def connect() -> psycopg.Connection:
-        return psycopg.connect(settings.database_url, autocommit=True)
+    connect = partial(connect_to, settings.database_url)
 
     try:
         with httpx.Client() as http:

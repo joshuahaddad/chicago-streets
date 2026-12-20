@@ -33,7 +33,7 @@ What it builds on:
 - If Redis is down, the poller keeps records in a bounded in-memory buffer (`queue.Queue`) and retries the `XADD`. A poller restart during a Redis outage loses that buffer. This loss is accepted: it needs two failures at once.
 - Two processes, so each fails and restarts on its own: a writer stuck on a slow Postgres can't delay a poll. They run as two Compose services built from one image, each with its own `command`, by Docker's one-process-per-container convention.
 
-**A stream record is the request's record from #24, plus `poll_id` and `request_number`** (`PolledRequest` in `ingest/writer.py`). The record carries the rows the client parsed from its body (`parsed`, note 0002), so the writer writes them without parsing. A rebuild from raw bodies still needs the body and that request's `polled_at`. A replay with the wrong `polled_at` reads a repeated-hour `tmstmp` an hour off, and `DO NOTHING` would then drop the bus's real report at that time without an error. A record never holds the API key, since the arguments are stored without it.
+**A stream record is the request's record from #24, plus `poll_id` and `request_number`** (`PolledRequest` in `ingest/bus_tracker/writer.py`). The record carries the rows the client parsed from its body (`parsed`, note 0002), so the writer writes them without parsing. A rebuild from raw bodies still needs the body and that request's `polled_at`. A replay with the wrong `polled_at` reads a repeated-hour `tmstmp` an hour off, and `DO NOTHING` would then drop the bus's real report at that time without an error. A record never holds the API key, since the arguments are stored without it.
 
 **A stream entry is JSON, and leaves the stream once written.** The entry holds the stream record in one field: the body as base64, times as ISO strings, and each vehicle as `Vehicle.to_json_stored` writes it, so the stored format lives with the record type. The writer acks and deletes an entry together, once its transaction commits, so the stream holds only entries not yet written. A `MAXLEN` cap was rejected: a writer down long enough would lose entries not yet written.
 
@@ -98,7 +98,7 @@ The stream adds a service and a second process to buy a write path where neither
 3. **Raw bodies offline**: the age at which they move, the format, and where they go.
 4. **Growth**: about 1.9M positions a day on all routes (est.), and the compressed size of raw bodies. The day-long run replaces both estimates.
 5. **httpx across threads**: whether one `httpx.Client` is shared by the pool or each thread gets its own. Checked against httpx's documentation at build time.
-6. **Predictions**: their share of the daily budget, decided with S2's features. Decided for #54 (2026-12-18): a separate service, `ingest/cta_predictions.py`, asks by vehicle for every bus in service every 3 minutes, about 36,000 requests a day measured on 2026-12-17 (every 2 minutes would be about 54,000). It stops for the day once the day's count, all services together, reaches 90,000, and also when Redis can't be read.
+6. **Predictions**: their share of the daily budget, decided with S2's features. Decided for #54 (2026-12-18): a separate service, `ingest/bus_tracker/cta_predictions.py`, asks by vehicle for every bus in service every 3 minutes, about 36,000 requests a day measured on 2026-12-17 (every 2 minutes would be about 54,000). It stops for the day once the day's count, all services together, reaches 90,000, and also when Redis can't be read.
 
 Settled in the build:
 

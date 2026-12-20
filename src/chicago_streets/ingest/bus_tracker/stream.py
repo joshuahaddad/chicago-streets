@@ -16,7 +16,7 @@ serves reads, acks and deletes, so the writer drains it as usual. Two writes of 
 drain, and neither does: making a group that exists, and moving an entry to `DEAD_STREAM`, which waits for
 a later pass.
 
-`main` runs the writer as a process (`python -m chicago_streets.ingest.stream`), and `run` is its
+`main` runs the writer as a process (`python -m chicago_streets.ingest.bus_tracker.stream`), and `run` is its
 loop: it makes the group, then makes passes until SIGTERM. When Postgres or Redis is down, it waits
 `RECONNECT_WAIT` and tries again, opening a new connection to Postgres.
 
@@ -34,6 +34,7 @@ import sys
 import threading
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import cast
 from uuid import UUID
 
@@ -41,11 +42,12 @@ import psycopg
 from redis import Redis, RedisError, ResponseError
 from redis.exceptions import OutOfMemoryError
 
+from chicago_streets.database.connection import connect as connect_to
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
+from chicago_streets.ingest.bus_tracker.writer import PolledRequest, write_request
 from chicago_streets.ingest.utils import configure_logging, read_service_settings
-from chicago_streets.ingest.writer import PolledRequest, write_request
 
 logger = logging.getLogger(__name__)
 
@@ -259,8 +261,7 @@ def main() -> int:
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
 
-    def connect() -> psycopg.Connection:
-        return psycopg.connect(settings.database_url, autocommit=True)
+    connect = partial(connect_to, settings.database_url)
 
     run(Redis.from_url(settings.redis_url), connect, stopping=stopping)
     return 0

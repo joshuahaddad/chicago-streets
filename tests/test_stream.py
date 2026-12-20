@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.stream: the poller's requests through a Redis Stream to the writer's commit."""
+"""Tests for ingest.bus_tracker.stream: the poller's requests through a Redis Stream to the writer's commit."""
 
 import dataclasses
 import threading
@@ -9,7 +9,7 @@ import pytest
 from conftest import EVERY_FIELD, busy_request, fill, polled, vehicle
 from redis import Redis, ResponseError
 
-from chicago_streets.ingest.stream import (
+from chicago_streets.ingest.bus_tracker.stream import (
     CONSUMER,
     DEAD_STREAM,
     FIELD,
@@ -25,7 +25,7 @@ from chicago_streets.ingest.stream import (
     run,
     write_entry,
 )
-from chicago_streets.ingest.writer import write_request
+from chicago_streets.ingest.bus_tracker.writer import write_request
 
 BLOCK_MS = 10  # A pass waits this long for a new entry; the tests add theirs before the pass.
 

@@ -33,6 +33,7 @@ from pathlib import Path
 import httpx
 import psycopg
 
+from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.errors import ChicagoStreetsError, ConfigurationError
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, GtfsFetchError
 from chicago_streets.ingest.gtfs.load import LoadResult, feed_id, load_feed
@@ -43,7 +44,6 @@ logger = logging.getLogger(__name__)
 FEED_URL = "https://www.transitchicago.com/downloads/sch_data/google_transit.zip"
 # Seconds to connect, or to wait between chunks of the 51 MB body: not the whole download.
 TIMEOUT = 60
-DATABASE_URL_VARIABLE = "DATABASE_URL"
 ARCHIVE_DIR_VARIABLE = "GTFS_ARCHIVE_DIR"
 
 # greatest() ignores nulls, so either table may be empty.
@@ -151,7 +151,7 @@ def main() -> int:
     configure_logging()
     try:
         settings = read_settings(os.environ)
-        with client() as http, psycopg.connect(settings.database_url, autocommit=True) as conn:
+        with client() as http, connect(settings.database_url) as conn:
             result = fetch_and_load(conn, http, archive_dir=settings.archive_dir, now=utc_now())
     except GtfsFeedRefused as error:
         if error.published_at is None:

@@ -33,7 +33,7 @@ from psycopg.types.json import Jsonb
 
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestRecord
-from chicago_streets.ingest.writer import INSERT_RAW, INSERT_REQUEST
+from chicago_streets.ingest.bus_tracker.writer import INSERT_RAW, INSERT_REQUEST
 
 type Outcome = Literal["first", "changed", "seen", "stale"]
 

@@ -15,7 +15,7 @@ from testcontainers.community.redis import RedisContainer
 
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import parse_vehicles
-from chicago_streets.ingest.writer import PolledRequest
+from chicago_streets.ingest.bus_tracker.writer import PolledRequest
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "bus_tracker"

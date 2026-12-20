@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.writer: one request into Postgres as one transaction, replays adding nothing."""
+"""Tests for ingest.bus_tracker.writer: one request into Postgres as one transaction, replays adding nothing."""
 
 import dataclasses
 import uuid
@@ -7,7 +7,7 @@ import psycopg
 import pytest
 from conftest import ARGS, POLL, polled, vehicle
 
-from chicago_streets.ingest.writer import write_request
+from chicago_streets.ingest.bus_tracker.writer import write_request
 
 LATER_POLL = uuid.UUID("00000000-0000-5000-8000-000000000002")
 

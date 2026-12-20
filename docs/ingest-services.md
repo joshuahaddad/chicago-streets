@@ -7,9 +7,9 @@ The ingest services poll Bus Tracker's vehicle positions and store them in Postg
 | `postgres` | Postgres 18 | unless stopped |
 | `redis` | Redis 8, `appendonly yes`, `appendfsync always`, capped at 4 GB (`noeviction`) | unless stopped |
 | `migrate` | `alembic upgrade head`, once, before the writer and the poller | none |
-| `writer` | [`ingest/stream.py`](../src/chicago_streets/ingest/stream.py) `main`: the stream into Postgres | unless stopped |
-| `poller` | [`ingest/poller.py`](../src/chicago_streets/ingest/poller.py) `main`: Bus Tracker onto the stream | unless stopped; 60 s to stop |
-| `watcher` | [`ingest/watcher.py`](../src/chicago_streets/ingest/watcher.py) `main`: Bus Tracker's patterns into Postgres, versioned | unless stopped; 30 s to stop |
+| `writer` | [`ingest/bus_tracker/stream.py`](../src/chicago_streets/ingest/bus_tracker/stream.py) `main`: the stream into Postgres | unless stopped |
+| `poller` | [`ingest/bus_tracker/poller.py`](../src/chicago_streets/ingest/bus_tracker/poller.py) `main`: Bus Tracker onto the stream | unless stopped; 60 s to stop |
+| `watcher` | [`ingest/bus_tracker/watcher.py`](../src/chicago_streets/ingest/bus_tracker/watcher.py) `main`: Bus Tracker's patterns into Postgres, versioned | unless stopped; 30 s to stop |
 | `gtfs-fetch` | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `main`: one fetch and load of the schedule | only when run |
 
 ## Setup

@@ -19,7 +19,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from chicago_streets.ingest import poller
+from chicago_streets.ingest.bus_tracker import poller
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI
 from chicago_streets.ingest.bus_tracker.errors import BusTrackerUnavailable, CallError, UnhandledError
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings

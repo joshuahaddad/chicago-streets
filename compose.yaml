@@ -75,7 +75,7 @@ services:
 
   writer:
     <<: *ingest
-    command: ["python", "-m", "chicago_streets.ingest.stream"]
+    command: ["python", "-m", "chicago_streets.ingest.bus_tracker.stream"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -85,7 +85,7 @@ services:
 
   poller:
     <<: *ingest
-    command: ["python", "-m", "chicago_streets.ingest.poller"]
+    command: ["python", "-m", "chicago_streets.ingest.bus_tracker.poller"]
     environment:
       <<: *environment
       CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key
@@ -108,7 +108,7 @@ services:
   # writes its requests and patterns to Postgres itself, and counts its requests in Redis.
   watcher:
     <<: *ingest
-    command: ["python", "-m", "chicago_streets.ingest.watcher"]
+    command: ["python", "-m", "chicago_streets.ingest.bus_tracker.watcher"]
     environment:
       <<: *environment
       CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key
@@ -129,7 +129,7 @@ services:
   # count across all services reaches 90,000, so the poller keeps its share of the key.
   predictions:
     <<: *ingest
-    command: ["python", "-m", "chicago_streets.ingest.cta_predictions"]
+    command: ["python", "-m", "chicago_streets.ingest.bus_tracker.cta_predictions"]
     environment:
       <<: *environment
       CTA_BUS_TRACKER_KEY_FILE: /run/secrets/bus_tracker_key

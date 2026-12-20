@@ -13,10 +13,10 @@ import psycopg
 import pytest
 from conftest import polled, vehicle
 
-from chicago_streets.ingest import writer
+from chicago_streets.ingest.bus_tracker import writer
+from chicago_streets.ingest.bus_tracker.pattern_store import write_request
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
-from chicago_streets.ingest.pattern_store import write_request
 from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, placed, rebuild_day
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
