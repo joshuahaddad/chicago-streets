@@ -3,17 +3,13 @@
 The rules, and the measurements behind each threshold, are in docs/design/0005-stop-departures.md. A run is
 (`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't where their `pdist` says (`placed`), starts the
 trip at the later of `trip_start` and `first_stop_start`, cleans the rest (`clean`), and interpolates each stop's
-times on distance. `rebuild_day` replaces one service day, and `main` runs it for the days it is given.
+times on distance. `rebuild_day` replaces one service day. Dagster runs it, one service day a partition
+(`orchestration.definitions`).
 """
 
-import argparse
 import bisect
 import itertools
-import logging
 import math
-import os
-import sys
-import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -21,13 +17,9 @@ from datetime import date, datetime, timedelta
 
 import psycopg
 
-from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
 from chicago_streets.ingest.bus_tracker.patterns import parse_patterns
 from chicago_streets.ingest.gtfs.schedule import stop_time_utc
-from chicago_streets.ingest.utils import DATABASE_URL_VARIABLE, configure_logging
-
-logger = logging.getLogger(__name__)
 
 # A ping that implies more than this from the last kept ping is dropped: 70 mph in feet a second.
 MAX_SPEED = 70 * 5280 / 3600
@@ -469,33 +461,3 @@ def rebuild_day(conn: psycopg.Connection, stsd: date) -> DayResult:
             for row in rows:
                 copy.write_row(row)
     return DayResult(runs=runs, rows=len(rows))
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Rebuild each service day given, and return the exit status."""
-    configure_logging()
-    parser = argparse.ArgumentParser(description="Rebuild arrivals for service days (stsd).")
-    parser.add_argument("days", nargs="+", type=date.fromisoformat, help="service days, YYYY-MM-DD")
-    args = parser.parse_args(argv)
-    try:
-        if DATABASE_URL_VARIABLE not in os.environ:
-            raise ConfigurationError(f"{DATABASE_URL_VARIABLE}: not set")
-        with psycopg.connect(os.environ[DATABASE_URL_VARIABLE], autocommit=True) as conn:
-            for day in args.days:
-                started = time.monotonic()
-                result = rebuild_day(conn, day)
-                logger.info(
-                    "arrivals %s: %d runs, %d rows, %.1f s", day, result.runs, result.rows, time.monotonic() - started
-                )
-    except ConfigurationError as error:
-        logger.error("arrivals: configuration: %s", error)
-        return 1
-    except psycopg.Error as error:
-        # The type only: a connection error's message can echo the connection string.
-        logger.error("arrivals: Postgres failed: %s", type(error).__name__)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

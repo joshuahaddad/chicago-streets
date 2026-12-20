@@ -24,6 +24,17 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.1",
     "testcontainers[postgres,redis]>=4.15.0",
+    "ipykernel==7.4.0",
+    "pandas==3.1.2",
+    "matplotlib==3.11.2",
+    "pyarrow==26.0.1"
+]
+
+# The orchestrator and what its assets need: installed in the Dagster image only, never the ingest image.
+orchestration = [
+    "dagster>=1.12",
+    "dagster-postgres>=0.28",
+    "dagster-webserver>=1.12",
 ]
 
 [build-system]
@@ -35,7 +46,7 @@ package-dir = {"" = "src"}
 
 [tool.uv]
 package = true
-default-groups = ["dev"]
+default-groups = ["dev", "orchestration"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,31 @@
+# The Dagster instance: DAGSTER_HOME is this directory. Runs, events and schedules are kept in the `dagster`
+# database on the project's Postgres; run logs and anything else written to disk go to the /dagster volume.
+telemetry:
+  enabled: false
+
+storage:
+  postgres:
+    postgres_db:
+      hostname: postgres
+      port: 5432
+      username: chicago
+      password:
+        env: POSTGRES_PASSWORD
+      db_name: dagster
+
+local_artifact_storage:
+  module: dagster.core.storage.root
+  class: LocalArtifactStorage
+  config:
+    base_dir: /dagster
+
+compute_logs:
+  module: dagster.core.storage.local_compute_log_manager
+  class: LocalComputeLogManager
+  config:
+    base_dir: /dagster/logs
+
+# A backfill queues one run a service day. Each run holds a day of positions in memory, so two at a time.
+concurrency:
+  runs:
+    max_concurrent_runs: 2
