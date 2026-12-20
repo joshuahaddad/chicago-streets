@@ -37,6 +37,9 @@ services:
       POSTGRES_USER: chicago
       POSTGRES_DB: chicago_streets
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    # Published on loopback only, for a notebook or psql on the host. 5433, as a host's own Postgres has 5432.
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-5433}:5432
     volumes:
       - postgres:/var/lib/postgresql
     healthcheck:
