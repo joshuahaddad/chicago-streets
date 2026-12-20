@@ -1,0 +1,140 @@
+# 0007: Point-in-time features for arrival prediction
+
+## Context
+
+[#53](https://github.com/joshuahaddad/chicago-streets/issues/53) builds the features for predicting when a bus departs a stop. Each feature must be correct as of the moment of prediction, so training sees only what serving would have seen. The label is note 0005's departure. [#54](https://github.com/joshuahaddad/chicago-streets/issues/54) trains on these features; S3's service serves them.
+
+It builds on:
+
+- `positions` (note 0004): one row per `(vid, tmstmp)`, with `inserted_at`. A repeated observation keeps the first row, so `inserted_at` is when we first knew the ping.
+- `arrivals` (note 0005): one row per departure, keyed `(vid, stsd, stst, stpid, visit)`, rebuilt one service day at a time.
+- Patterns versioned by fetch time (note 0006). First versions are backdated to the `pid`'s first position, since patterns weren't stored before Dec 15.
+- `match_trip(observed_at=…)` (note 0003): matches against the newest GTFS feed fetched at or before `observed_at`.
+- The `predictions` service ([#67](https://github.com/joshuahaddad/chicago-streets/pull/67)), since 2026-12-19: CTA's own predictions for every bus in service, every 3 minutes, as #54's benchmark.
+
+Measured on 2026-12-18:
+
+- **Data.** 23.2M positions from Dec 5. `arrivals` built for Dec 4–17: 11,240,147 departures, 34–73 s a day.
+- **Lag, `tmstmp` → `inserted_at`.** 14 s median, 33–38 s at p99.9, every day since Dec 5. Nearly all of it is poll phase; request and write add under 0.1 s at the median. Outages are the worst cases: 742 s on Dec 16, about 8 minutes in a Redis restart on Dec 19.
+- **Age of the newest known ping** (Dec 17), as a share of run time:
+
+  | age over | share of run time |
+  |---|---|
+  | 60 s | 3.1% |
+  | 90 s | 2.2% |
+  | 300 s | 1.1% |
+  | 600 s | 0.7% |
+
+  The knee is between 60 and 90 s (about 30 s of ping spacing plus up to 33 s of poll phase). Past 90 s, a gap is a real silence.
+
+- **Training rows** (Monday Dec 7): about 460,000 prediction times; expanded to every stop ahead, 4.7M rows at a 10-minute horizon, 11.4M at 30, 15.7M at 60.
+
+## Decisions
+
+**A row is "bus `vid` on run `(stsd, stst)` departs stop `(stpid, visit)`, asked at t"**, keyed `(vid, stsd, stst, stpid, visit, t)`. The target is `departed_at − t` in seconds.
+
+**t falls on a 2-minute clock grid through each run, not at a ping's time.** A rider asks at any moment, when the newest known ping is 0–60 s old. With t at each ping, every row would see a ping of the same age, and the model would never learn what an older ping looks like. A clock grid reproduces serving's ping ages, and outages need no special handling.
+
+**The horizon is 30 minutes.** It covers a rider waiting at a stop, and CTA's predictions reach about that far. 60 minutes adds about 40% more rows for the cases that matter least.
+
+**The CTA benchmark uses CTA's request times as t**, per bus, through the same feature function. CTA's polls fall at arbitrary moments relative to a bus's pings, so their ping ages match the grid's.
+
+**Every input is joined on when it became known, not when it happened.** The event time only goes into feature values, such as a ping's age.
+
+| source | available time | the join at t |
+|---|---|---|
+| `positions` | `inserted_at` | pings with `inserted_at` ≤ t |
+| GTFS | `fetched_at` | `match_trip(observed_at=t)` |
+| patterns | `first_seen` | the `pid`'s newest version with `first_seen` ≤ t |
+| other buses' departures | when their pings were written | `label_run` over their pings with `inserted_at` ≤ t |
+| batch features | when the nightly job ran | Feast's join on that time |
+
+- **Patterns skip the `position_version` view**, which also requires `last_seen` ≥ t, something serving couldn't know. The backdated first versions (Dec 5–15) are flagged with note 0005's `pattern_backfilled`, not excluded.
+- **Features never read `arrivals`.** It has no available time, and serving has none (it's rebuilt daily). Features about other buses' departures run `label_run` on their pings known at t, in training and serving alike. The labeller only looks back (except the start rule, which waits for the second stop). `arrivals` is the target only.
+
+**Per-bus features are one hand-written Python function, shared by training and serving.** It takes a run's pings known at t, the bus ahead's pings, the pattern version and the trip match, and returns the features plus the available time of every input it read. First set:
+
+- distance left (`pdist` difference on the same pattern version)
+- recent speed, from `pdist` over the last few pings
+- the newest ping's age
+- deviation from schedule at the last departure
+- the bus ahead: time since it departed our next stop, and its time over the stretches ahead
+- time of day and day of week (Chicago time), route
+
+Feast's batch path doesn't do rolling features, and its join compares a single timestamp. One function also means no second code path in SQL.
+
+**Batch features go in Feast**, computed nightly from `arrivals`, with Postgres offline and Redis online.
+
+- First set: usual travel time per stop-to-stop stretch by hour of week, and the same hour and weekday over the last N weeks. "This time last year" waits for a year of history.
+- Each value is stamped with when the nightly job computed it, so Feast's single-timestamp join is correct.
+- **Append-only.** A recomputation appends a corrected row with a new timestamp, so training on past dates sees what was served.
+- **History before launch is simulated:** day D's value comes from `arrivals` with `stsd` < D, stamped at D's 04:00 Chicago run. History can be recomputed freely until launch.
+- **Nightly, not hourly.** These figures move slowly, and bus-ahead features catch sudden disruptions. A route's delay so far today is the next step if #54 does badly on disrupted days.
+- **One Dagster job computes and materializes**, so the stores can't drift apart silently.
+
+**Missing when too old.**
+
+| source | rule |
+|---|---|
+| pings | Kept with their age as a feature. Past 10 minutes, no features and no row. |
+| patterns | Rows inherit note 0005's cutoff: `pattern_gap_s` over 2 h is excluded in #54. |
+| GTFS | If no feed covers the date, schedule features are missing. |
+| batch features | Feast `ttl` of 2 days: one failed nightly run is tolerated. |
+
+A stale ping is still a lower bound on the bus's position, and a tree model given its age can widen its estimate. Dropping at 90 s would remove 2% of run time, when riders most want an answer; 90 s becomes S4's alert threshold instead. Past 10 minutes (under 1% of run time) the service falls back to the schedule (S5). The service checks batch values' age itself, so training and serving apply the same rule.
+
+**Training and serving read the same inputs.**
+
+- **S3 reads pings from Postgres at first.** A Redis cache fed from the stream could hold pings that never reach `positions`, which training never sees. A cache comes later, filled from the table.
+- **Accepted by design:** backdated pattern versions, simulated batch history, and CTA's request time as t in the benchmark.
+- **S3 owns the check:** it logs every feature vector served with t, recomputes them nightly from the tables, and counts differences per feature.
+
+**Only the (run, t) grain is stored; rows for the stops ahead are expanded on load.** The expensive work (pings known at t, the bus ahead's `label_run`, trip match, pattern version) depends on the bus and t, not the stop: about 460,000 rows a weekday. The per-stop part is a join with the pattern's stops and `arrivals`, about 25 stops a grid point. Full rows would be about 2.9 GB a day.
+
+**The (run, t) rows are Parquet, one file per service day, as Dagster asset partitions** in S3-compatible object storage, set through a Dagster storage setting.
+
+- A day is recomputed only when a feature or labelling rule changes, which Dagster's staleness shows.
+- A training set is a window of days, partitioned by end date with the window size in its identity, plus the Feast batch features.
+- Every file is recomputable from Postgres.
+- DuckDB can query the Parquet in place, and ClickHouse or Trino can read it if that's outgrown: the start of note 0004's analytics store.
+- Postgres keeps what has to be live: positions, arrivals, patterns, GTFS and Feast's small offline tables.
+
+**#54 splits train and test by service day, never by row.** Rows within a run are strongly correlated. To use fewer rows, sample runs.
+
+**Geometry between stops is out.** Distance left needs no shape. A position check between stops is [#68](https://github.com/joshuahaddad/chicago-streets/issues/68), next if #54's errors cluster on long express stretches.
+
+## How the features are checked
+
+- **No future inputs.** For every row of a built day, the latest available time among the inputs read is ≤ t.
+- **No later GTFS feed.** A test with a feed fetched after t covering the same date.
+- **Feast's join** is checked against a hand-written as-of query before Feast holds anything. The Postgres offline store is a contrib store; if they disagree, the batch features use the hand-written join.
+- **Sizing and time**, measured on a weekday: rows, Parquet bytes, and compute time, targeting under 10 minutes a day. If needed, label each run's pings once in order and read off what was known at each t.
+
+## Alternatives
+
+- **Feast for everything.** Per-bus features need a push source and rolling windows outside Feast, and its join can't apply `inserted_at` ≤ t to an event-time source.
+- **Hand-written for everything.** Gives up Feast's online store and join where they fit.
+- **t at each ping.** Every row sees a ping of the same age.
+- **Joining positions on `tmstmp`.** A ping that landed hours late would look known on time.
+- **A `known_at` column on `arrivals`.** Serving has no `arrivals` until the nightly rebuild.
+- **Dropping pings past 90 s.** Throws away a lower bound for 2% of run time.
+- **Hourly batch features.** 24 restatements a day of figures that barely move.
+- **Storing full training rows.** About 2.9 GB a weekday for a cheap join.
+
+## Tradeoffs
+
+- Every training load does the expansion, in exchange for about 25 times less storage.
+- Stale pings lean on the model to learn what an old ping is worth; #54 can check its errors on that 2%.
+- Simulated batch history assumes a 04:00 run every night; real late or failed runs after launch differ, and their timestamps record it.
+- About ten days of rows sit on backdated pattern versions, flagged, not excluded.
+- Running `label_run` over the bus ahead at each grid point costs compute, for one code path.
+
+## Open questions
+
+1. **Grid spacing:** 2 minutes, or 3 to match CTA (11.4M against 7.6M expanded rows a weekday).
+2. **N weeks** for same hour and weekday, and when "this time last year" turns on.
+3. **CTA's prediction type** (`typ`): arrival and departure differ only at a run's first stop, so #54 keeps first stops apart.
+4. **Whether Feast's online store enforces `ttl`** on read, tested in #19's toy repo.
+5. **Object storage** for the Parquet.
+6. **Stops with no label get no row:** the 5.8% unlabelled sit at a run's start and end.
+7. **A position-check feature** from #68, once it exists.
