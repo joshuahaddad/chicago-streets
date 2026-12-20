@@ -20,6 +20,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from chicago_streets.database.connection import DATABASE_URL_VARIABLE
 from chicago_streets.errors import ConfigurationError
 
 # The timezone of every local time CTA sends: Bus Tracker's timestamps and GTFS's service days.
@@ -80,7 +81,6 @@ def utc_now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-DATABASE_URL_VARIABLE = "DATABASE_URL"
 REDIS_URL_VARIABLE = "REDIS_URL"
 
 

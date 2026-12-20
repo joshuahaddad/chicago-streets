@@ -47,6 +47,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_for
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
+from functools import partial
 from typing import cast
 from uuid import UUID, uuid5
 
@@ -54,6 +55,7 @@ import httpx
 import psycopg
 from redis import Redis, RedisError
 
+from chicago_streets.database.connection import connect as connect_to
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key
 from chicago_streets.ingest.bus_tracker.errors import CallError, DailyLimitExceeded, KeyRejected
@@ -460,8 +462,7 @@ def serve(settings: ServiceSettings, key: str, *, stopping: threading.Event, rec
     def stopped_by() -> str:
         return received[0] if received else "stop requested"
 
-    def connect() -> psycopg.Connection:
-        return psycopg.connect(settings.database_url, autocommit=True)
+    connect = partial(connect_to, settings.database_url)
 
     redis = Redis.from_url(settings.redis_url)
     rejected = rejected_at(redis, key)

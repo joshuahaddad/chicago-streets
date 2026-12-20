@@ -34,6 +34,7 @@ import sys
 import threading
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import cast
 from uuid import UUID
 
@@ -41,6 +42,7 @@ import psycopg
 from redis import Redis, RedisError, ResponseError
 from redis.exceptions import OutOfMemoryError
 
+from chicago_streets.database.connection import connect as connect_to
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
@@ -259,8 +261,7 @@ def main() -> int:
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda signum, frame: stopping.set())
 
-    def connect() -> psycopg.Connection:
-        return psycopg.connect(settings.database_url, autocommit=True)
+    connect = partial(connect_to, settings.database_url)
 
     run(Redis.from_url(settings.redis_url), connect, stopping=stopping)
     return 0

@@ -13,7 +13,7 @@ from typing import Any
 import dagster as dg
 import psycopg
 
-from chicago_streets.ingest.utils import DATABASE_URL_VARIABLE
+from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.labels.arrivals import rebuild_day
 
 CHICAGO = "America/Chicago"
@@ -37,7 +37,7 @@ class Postgres(dg.ConfigurableResource["Postgres"]):
     def connect(self) -> psycopg.Connection:
         """An autocommit connection. A failure names the error's type only: its message can echo the URL."""
         try:
-            return psycopg.connect(self.url, autocommit=True)
+            return connect(self.url)
         except psycopg.Error as error:
             raise dg.Failure(description=f"Postgres: connecting failed: {type(error).__name__}") from None
 
