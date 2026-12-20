@@ -17,7 +17,7 @@ from chicago_streets.ingest import writer
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.pattern_store import write_request
-from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, main, placed, rebuild_day
+from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, placed, rebuild_day
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
 V1 = datetime(2026, 12, 1)  # A pattern version's first_seen.
@@ -571,16 +571,3 @@ def test_a_rebuild_of_a_day_is_idempotent_and_leaves_other_days_alone(recorded):
 
     assert stored(recorded) == before
     assert len(before) == 9
-
-
-def test_main_rebuilds_the_days_it_is_given(recorded, monkeypatch):
-    monkeypatch.setenv("DATABASE_URL", recorded)
-
-    assert main([DAY.isoformat()]) == 0
-    assert len(stored(recorded)) == 8
-
-
-def test_main_fails_without_a_database(monkeypatch):
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-
-    assert main([DAY.isoformat()]) == 1

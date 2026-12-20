@@ -1,0 +1,40 @@
+# Orchestration
+
+Dagster builds what is derived from the ingested tables. Each derived dataset is an asset in [`orchestration/definitions.py`](../src/chicago_streets/orchestration/definitions.py), and Dagster records every build of it, retries a failed one and shows which service days are missing. [Note 0007](design/0007-point-in-time-features.md) chose it.
+
+| Asset | Partition | Builds | When |
+|---|---|---|---|
+| `arrivals` | service day (`stsd`), from 2026-12-04 | [`labels/arrivals.py`](../src/chicago_streets/labels/arrivals.py) `rebuild_day`: the day's rows in `arrivals`, replaced in one transaction | 07:30 Chicago time, for the day that ended at the last midnight |
+
+A service day's positions are read for 30 hours from its start, so the last are in by 06:00 the next day. A failed build is retried twice, a minute apart.
+
+## Services
+
+They run in Docker Compose ([`compose.yaml`](../compose.yaml)) from the ingest [`Dockerfile`](../Dockerfile) built with the `orchestration` dependency group, as the image `chicago-streets-dagster`. The ingest image has no Dagster in it.
+
+| Service | Runs | Restart |
+|---|---|---|
+| `dagster-db` | creates the `dagster` database on `postgres` if it isn't there, once | none |
+| `dagster-code` | the code server: serves the definitions, and runs each run as a process | unless stopped |
+| `dagster-webserver` | the UI and GraphQL API, on port 3000 | unless stopped |
+| `dagster-daemon` | schedules, the run queue and backfills | unless stopped |
+
+The instance's settings are [`deploy/dagster/dagster.yaml`](../deploy/dagster/dagster.yaml): runs, events and schedules are kept in the `dagster` database, run logs on the `dagster` volume, at most two runs at a time, and telemetry off.
+
+The UI has no login. It is published on `127.0.0.1` unless `.env` sets `DAGSTER_BIND` to another address of the host, which should be one only trusted machines reach.
+
+## Running
+
+```bash
+docker compose build dagster-code
+docker compose up -d dagster-db dagster-code dagster-webserver dagster-daemon
+```
+
+The schedule is on from the first start. To build one service day, or a range, open the `arrivals` asset in the UI and choose *Materialize*, or:
+
+```bash
+docker compose exec dagster-webserver dagster job launch -w /app/deploy/dagster/workspace.yaml \
+  -j arrivals_daily --tags '{"dagster/partition": "2026-12-19"}'
+```
+
+Dagster knows only the builds it ran. Days built before it was set up show as missing until they are built again or marked as materialized in the UI.

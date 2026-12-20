@@ -7,4 +7,5 @@
 !LICENSE
 !src/
 !migrations/
+!deploy/
 **/__pycache__

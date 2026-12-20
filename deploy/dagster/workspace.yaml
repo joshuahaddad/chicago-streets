@@ -1,0 +1,6 @@
+# The one code location: the `dagster-code` service, which also runs each run's process.
+load_from:
+  - grpc_server:
+      host: dagster-code
+      port: 4000
+      location_name: chicago_streets

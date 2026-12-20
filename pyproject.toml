@@ -30,6 +30,13 @@ dev = [
     "pyarrow==26.0.1"
 ]
 
+# The orchestrator and what its assets need: installed in the Dagster image only, never the ingest image.
+orchestration = [
+    "dagster>=1.12",
+    "dagster-postgres>=0.28",
+    "dagster-webserver>=1.12",
+]
+
 [build-system]
 requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
@@ -39,7 +46,7 @@ package-dir = {"" = "src"}
 
 [tool.uv]
 package = true
-default-groups = ["dev"]
+default-groups = ["dev", "orchestration"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
