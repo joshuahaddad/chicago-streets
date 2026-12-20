@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.watcher: which pids each pass fetches, and what a pass stores (note 0006)."""
+"""Tests for ingest.bus_tracker.watcher: which pids each pass fetches, and what a pass stores (note 0006)."""
 
 import json
 import logging
@@ -11,11 +11,11 @@ import psycopg
 import pytest
 from conftest import NO_DATA, polled, vehicle
 
-from chicago_streets.ingest import writer
+from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI
+from chicago_streets.ingest.bus_tracker.poller import request_count_key
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
-from chicago_streets.ingest.poller import request_count_key
-from chicago_streets.ingest.watcher import (
+from chicago_streets.ingest.bus_tracker.watcher import (
     NEW_PID_LOOKBACK,
     SWEEP_EVERY,
     batches,

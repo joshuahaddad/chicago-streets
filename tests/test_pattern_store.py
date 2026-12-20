@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.pattern_store: patterns stored as versions, timed by when seen (note 0006)."""
+"""Tests for ingest.bus_tracker.pattern_store: patterns stored as versions, timed by when seen (note 0006)."""
 
 import dataclasses
 import json
@@ -10,10 +10,10 @@ import psycopg
 import pytest
 from conftest import polled, vehicle
 
-from chicago_streets.ingest import writer
+from chicago_streets.ingest.bus_tracker import writer
+from chicago_streets.ingest.bus_tracker.pattern_store import content_hash, store_pattern, write_request
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
-from chicago_streets.ingest.pattern_store import content_hash, store_pattern, write_request
 
 PID = 9001
 T0 = datetime(2026, 12, 5, 10, 0, 0)  # Naive UTC, as every stored time is.

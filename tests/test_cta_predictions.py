@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.cta_predictions: which buses a pass asks for, what it stores, and its budget."""
+"""Tests for ingest.bus_tracker.cta_predictions: which buses a pass asks for, what it stores, and its budget."""
 
 import json
 import logging
@@ -12,10 +12,9 @@ import pytest
 from conftest import NO_DATA, polled, prediction, vehicle
 from redis import Redis
 
-from chicago_streets.ingest import writer
+from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI
-from chicago_streets.ingest.bus_tracker.retry import RetrySettings
-from chicago_streets.ingest.cta_predictions import (
+from chicago_streets.ingest.bus_tracker.cta_predictions import (
     batches,
     in_service,
     main,
@@ -23,7 +22,8 @@ from chicago_streets.ingest.cta_predictions import (
     poll_id,
     run,
 )
-from chicago_streets.ingest.poller import next_chicago_midnight, request_count_key
+from chicago_streets.ingest.bus_tracker.poller import next_chicago_midnight, request_count_key
+from chicago_streets.ingest.bus_tracker.retry import RetrySettings
 
 KEY = "fake-key"  # Not a real key.
 LIMIT = "Transaction limit for current day has been exceeded."

@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.ingest.poller: when a group is polled next, and what one poll hands on (note 0004)."""
+"""Tests for ingest.bus_tracker.poller: when a group is polled next, and what one poll hands on (note 0004)."""
 
 import logging
 import os
@@ -15,12 +15,9 @@ from conftest import NO_DATA, POLLED_AT, body, busy_request, fill, gtfs_zip, pol
 from redis import ConnectionError as RedisConnectionError
 from redis import Redis
 
-from chicago_streets.ingest import poller
+from chicago_streets.ingest.bus_tracker import poller
 from chicago_streets.ingest.bus_tracker.client import CTABusAPI
-from chicago_streets.ingest.bus_tracker.retry import RetrySettings
-from chicago_streets.ingest.gtfs.load import load_feed
-from chicago_streets.ingest.gtfs.schedule import RouteTrips
-from chicago_streets.ingest.poller import (
+from chicago_streets.ingest.bus_tracker.poller import (
     BLOCKED_UNTIL,
     BUFFER_SIZE,
     KEY_REJECTED,
@@ -44,7 +41,10 @@ from chicago_streets.ingest.poller import (
     send_one,
     start_times,
 )
-from chicago_streets.ingest.stream import STREAM, add
+from chicago_streets.ingest.bus_tracker.retry import RetrySettings
+from chicago_streets.ingest.bus_tracker.stream import STREAM, add
+from chicago_streets.ingest.gtfs.load import load_feed
+from chicago_streets.ingest.gtfs.schedule import RouteTrips
 from chicago_streets.ingest.utils import utc_now
 
 KEY = "fake-key"  # Not a real key: low entropy, so gitleaks rightly ignores it.

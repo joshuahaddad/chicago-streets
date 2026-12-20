@@ -19,7 +19,7 @@ and holds the poller until midnight in Chicago; a rejected key ends the pass, an
 
 When Postgres is down, the pass is skipped, and those predictions are never fetched: CTA has no replay.
 
-`main` runs the poller as a process (`python -m chicago_streets.ingest.cta_predictions`), and `run` is its
+`main` runs the poller as a process (`python -m chicago_streets.ingest.bus_tracker.cta_predictions`), and `run` is its
 loop, until SIGTERM or SIGINT.
 """
 
@@ -45,12 +45,12 @@ from chicago_streets.database.connection import connect as connect_to
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.client import MAX_IDS, CTABusAPI, read_key
 from chicago_streets.ingest.bus_tracker.errors import CallError, DailyLimitExceeded, KeyRejected
+from chicago_streets.ingest.bus_tracker.poller import count, log_unhandled, next_chicago_midnight, request_count_key
 from chicago_streets.ingest.bus_tracker.predictions import Prediction
 from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
-from chicago_streets.ingest.poller import count, log_unhandled, next_chicago_midnight, request_count_key
+from chicago_streets.ingest.bus_tracker.writer import INSERT_RAW, INSERT_REQUEST
 from chicago_streets.ingest.utils import configure_logging, read_service_settings, utc_now
-from chicago_streets.ingest.writer import INSERT_RAW, INSERT_REQUEST
 
 logger = logging.getLogger(__name__)
 

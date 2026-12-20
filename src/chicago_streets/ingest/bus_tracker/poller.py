@@ -61,9 +61,10 @@ from chicago_streets.ingest.bus_tracker.client import CTABusAPI, read_key
 from chicago_streets.ingest.bus_tracker.errors import CallError, DailyLimitExceeded, KeyRejected
 from chicago_streets.ingest.bus_tracker.records import RequestRecord
 from chicago_streets.ingest.bus_tracker.retry import RetrySettings
+from chicago_streets.ingest.bus_tracker.stream import add
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
+from chicago_streets.ingest.bus_tracker.writer import PolledRequest
 from chicago_streets.ingest.gtfs.schedule import RouteTrips, bus_routes, next_departure
-from chicago_streets.ingest.stream import add
 from chicago_streets.ingest.utils import (
     CHICAGO,
     ServiceSettings,
@@ -71,7 +72,6 @@ from chicago_streets.ingest.utils import (
     read_service_settings,
     utc_now,
 )
-from chicago_streets.ingest.writer import PolledRequest
 
 logger = logging.getLogger(__name__)
 

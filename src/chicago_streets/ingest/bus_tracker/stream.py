@@ -16,7 +16,7 @@ serves reads, acks and deletes, so the writer drains it as usual. Two writes of 
 drain, and neither does: making a group that exists, and moving an entry to `DEAD_STREAM`, which waits for
 a later pass.
 
-`main` runs the writer as a process (`python -m chicago_streets.ingest.stream`), and `run` is its
+`main` runs the writer as a process (`python -m chicago_streets.ingest.bus_tracker.stream`), and `run` is its
 loop: it makes the group, then makes passes until SIGTERM. When Postgres or Redis is down, it waits
 `RECONNECT_WAIT` and tries again, opening a new connection to Postgres.
 
@@ -46,8 +46,8 @@ from chicago_streets.database.connection import connect as connect_to
 from chicago_streets.errors import ConfigurationError
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import Vehicle
+from chicago_streets.ingest.bus_tracker.writer import PolledRequest, write_request
 from chicago_streets.ingest.utils import configure_logging, read_service_settings
-from chicago_streets.ingest.writer import PolledRequest, write_request
 
 logger = logging.getLogger(__name__)
 
