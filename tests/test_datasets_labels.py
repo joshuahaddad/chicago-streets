@@ -20,6 +20,21 @@ def at(minutes=0, seconds=0):
     return T0 + timedelta(minutes=minutes, seconds=seconds)
 
 
+# The columns `load` reads, typed as Postgres has them.
+SCHEMA = pl.Schema(
+    {
+        "stsd": pl.Date,
+        "vid": pl.String,
+        "stst": pl.Int32,
+        "stpid": pl.String,
+        "departed_at": pl.Datetime("us"),
+        "arrived_at": pl.Datetime("us"),
+        "bracket_s": pl.Float64,
+        "pattern_gap_s": pl.Float64,
+    }
+)
+
+
 # load
 
 
@@ -48,12 +63,12 @@ def store_label(conn, *, stsd=DAY, stpid, visit=1, departed, arrived=None, brack
     )
 
 
-def test_load_reads_the_days_labels(conn):
+def test_load_reads_the_days_labels(conn, database):
     store_label(conn, stpid="A", departed=at(5), arrived=at(4, 30.5), bracket_s=20.0, gap_s=3600.0)
     store_label(conn, stpid="B", departed=at(9))
     store_label(conn, stsd=DAY + timedelta(days=1), stpid="B", departed=at(9) + timedelta(days=1))
 
-    frame = labels.load(conn, DAY)
+    frame = labels.load(database, DAY)
 
     assert frame.schema == pl.Schema(
         {
@@ -73,11 +88,11 @@ def test_load_reads_the_days_labels(conn):
     ]
 
 
-def test_load_of_a_day_with_no_labels_is_an_empty_frame_with_the_same_columns(conn):
-    frame = labels.load(conn, DAY)
+def test_load_of_a_day_with_no_labels_is_an_empty_frame_with_the_same_columns(conn, database):
+    frame = labels.load(database, DAY)
 
     assert frame.is_empty()
-    assert frame.schema == labels.SCHEMA
+    assert frame.schema == SCHEMA
 
 
 # with_labels, on frames built here
@@ -99,7 +114,7 @@ def visits(*departures, stsd=DAY):
             }
             for stpid, departed in departures
         ],
-        schema=labels.SCHEMA,
+        schema=SCHEMA,
     )
 
 

@@ -23,6 +23,20 @@ def conn(database):
         yield connection
 
 
+# The columns `load` reads, typed as the query has them.
+SCHEMA = pl.Schema(
+    {
+        "made_at": pl.Datetime("us"),
+        "vid": pl.String,
+        "stsd": pl.Date,
+        "stst": pl.Int32,
+        "stpid": pl.String,
+        "rt": pl.String,
+        "predicted_at": pl.Datetime("us"),
+    }
+)
+
+
 def at(minutes=0, seconds=0):
     return T0 + timedelta(minutes=minutes, seconds=seconds)
 
@@ -41,10 +55,10 @@ def rows(frame, *columns):
     return frame.sort("made_at", "stpid", "predicted_at").select(columns).rows()
 
 
-def test_a_prediction_is_held_at_its_requests_start_and_read_from_the_body(conn):
+def test_a_prediction_is_held_at_its_requests_start_and_read_from_the_body(conn, database):
     predict(conn, cta("9101", at(6)), cta("9102", at(9, 0.25)), made_at=at(0, 1.5))
 
-    frame = cta_predictions.load(conn, DAY)
+    frame = cta_predictions.load(database, DAY)
 
     assert frame.schema == pl.Schema(
         {
@@ -63,19 +77,19 @@ def test_a_prediction_is_held_at_its_requests_start_and_read_from_the_body(conn)
     ]
 
 
-def test_a_request_with_an_error_is_left_out_whatever_its_body(conn):
+def test_a_request_with_an_error_is_left_out_whatever_its_body(conn, database):
     # As CTA answered before the client knew "No arrival times": the other buses' predictions are in the body.
     predict(conn, cta("B", at(6)), made_at=at(0), error="RequestRejected")
     store_cta(conn, b"<html>502 Bad Gateway</html>", started=at(1), error="Transient")
     store_cta(conn, b'{"bustime-response": ', started=at(2), error="MalformedResponse")
     predict(conn, cta("B", at(7)), made_at=at(3))
 
-    frame = cta_predictions.load(conn, DAY)
+    frame = cta_predictions.load(database, DAY)
 
     assert rows(frame, "made_at") == [(at(3),)]
 
 
-def test_a_prediction_missing_a_field_it_needs_or_with_one_of_the_wrong_type_is_left_out(conn):
+def test_a_prediction_missing_a_field_it_needs_or_with_one_of_the_wrong_type_is_left_out(conn, database):
     predict(
         conn,
         cta("B", at(6)),
@@ -90,12 +104,12 @@ def test_a_prediction_missing_a_field_it_needs_or_with_one_of_the_wrong_type_is_
         made_at=at(0),
     )
 
-    frame = cta_predictions.load(conn, DAY)
+    frame = cta_predictions.load(database, DAY)
 
     assert rows(frame, "stpid", "predicted_at") == [("B", at(6))]
 
 
-def test_only_the_days_runs_in_its_window_are_read(conn):
+def test_only_the_days_runs_in_its_window_are_read(conn, database):
     other_day = prediction_body(prediction(stsd="2026-11-27", stpid="1"), prediction(stpid="2"))
     store_cta(conn, other_day, started=DAY_START + timedelta(hours=1))  # Only stpid 2 is the day's.
     store_cta(conn, prediction_body(prediction(stpid="3")), started=DAY_START - timedelta(seconds=1))
@@ -103,13 +117,13 @@ def test_only_the_days_runs_in_its_window_are_read(conn):
     store_cta(conn, prediction_body(prediction(stpid="5")), started=DAY_START + timedelta(hours=2), call="getvehicles")
     store_cta(conn, prediction_body(errors=[{"vid": "1", "msg": "No data found for parameter"}]), started=DAY_START)
 
-    frame = cta_predictions.load(conn, DAY)
+    frame = cta_predictions.load(database, DAY)
 
     assert rows(frame, "stpid") == [("2",)]
 
 
-def test_a_day_with_no_predictions_is_an_empty_frame_with_the_same_columns(conn):
-    frame = cta_predictions.load(conn, DAY)
+def test_a_day_with_no_predictions_is_an_empty_frame_with_the_same_columns(conn, database):
+    frame = cta_predictions.load(database, DAY)
 
     assert frame.is_empty()
-    assert frame.schema == cta_predictions.SCHEMA
+    assert frame.schema == SCHEMA
