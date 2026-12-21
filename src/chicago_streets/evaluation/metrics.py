@@ -3,7 +3,7 @@
 `evaluate` scores one column of predicted times against one column of actual times, so scoring against
 departure or arrival, or scoring another predictor, is another pair of column names. The error is the
 prediction less the target, in seconds: positive is a prediction late. `horizon` slices rows by how far ahead
-of the target each was made, in the bands of `HORIZON_EDGES`.
+each was made, in the bands of `HORIZON_EDGES`: ahead of the time it predicted, or of its target.
 """
 
 import itertools
@@ -12,7 +12,8 @@ from datetime import timedelta
 
 import polars as pl
 
-# The horizon bands' edges, in minutes from when a prediction was made to its target: [0, 2), [2, 5), ...
+# The horizon bands' edges, in minutes from when a prediction was made to the time it is banded by:
+# [0, 2), [2, 5), ...
 # The last edge is the horizon past which nothing is scored (note 0007).
 HORIZON_EDGES = (0, 2, 5, 10, 20, 30)
 
@@ -38,8 +39,13 @@ def evaluate(df: pl.DataFrame, *, target_col: str, pred_col: str, by: Sequence[s
     return scored.group_by(by).agg(metrics).sort(by)
 
 
-def horizon(target_col: str, made_col: str = "made_at") -> pl.Expr:
-    """The band of `HORIZON_EDGES` that `target_col` less `made_col` falls in, as an Enum in band order.
+def horizon(at_col: str, made_col: str = "made_at") -> pl.Expr:
+    """The band of `HORIZON_EDGES` that `at_col` less `made_col` falls in, as an Enum in band order.
+
+    `at_col` is the predicted time to band by what the predictor said ("it says 12 minutes: how wrong is that?"),
+    which is known when the prediction is made and is the report's banding. It is the target to band by what
+    happened: that selects rows on the outcome, and a predictor that stops at a horizon (CTA's at 30 minutes)
+    has its late predictions missing from the last bands, which then read as less late than they are.
 
     A band holds its start and not its end. Null when the horizon is negative, `HORIZON_EDGES[-1]` minutes or
     more, or unknown.
@@ -47,7 +53,7 @@ def horizon(target_col: str, made_col: str = "made_at") -> pl.Expr:
     edges = list(itertools.pairwise(HORIZON_EDGES))
     labels = [f"{start}-{end} min" for start, end in edges]
     bands = pl.Enum(labels)
-    ahead = pl.col(target_col) - pl.col(made_col)
+    ahead = pl.col(at_col) - pl.col(made_col)
     return pl.coalesce(
         pl.when((ahead >= timedelta(minutes=start)) & (ahead < timedelta(minutes=end))).then(pl.lit(label, bands))
         for (start, end), label in zip(edges, labels, strict=True)

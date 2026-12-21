@@ -128,9 +128,19 @@ def test_a_horizon_band_holds_its_start_and_not_its_end(ahead_s, band):
     assert df.select(horizon("departed_at")).item() == band
 
 
-def test_the_horizon_is_measured_to_the_target_named():
+def test_the_horizon_is_measured_to_the_column_named():
     df = frame(made_at=[0], arrived_at=[100], departed_at=[130])
     assert df.select(arrived=horizon("arrived_at"), departed=horizon("departed_at")).row(0) == ("0-2 min", "2-5 min")
+
+
+def test_banded_by_the_predicted_time_a_late_bus_stays_in_the_band_its_prediction_gave():
+    # Predicted 25 minutes ahead, departed 35 minutes ahead: scored in 20-30 by the prediction, and in no band
+    # by the outcome, which is how the outcome's last band loses its late predictions.
+    df = frame(made_at=[0], predicted_at=[1500], departed_at=[2100])
+    assert df.select(said=horizon("predicted_at"), happened=horizon("departed_at")).row(0) == ("20-30 min", None)
+    banded = df.with_columns(horizon=horizon("predicted_at"))
+    out = evaluate(banded, target_col="departed_at", pred_col="predicted_at", by=["horizon"])
+    assert out.select("horizon", "n", "bias_s").row(0) == ("20-30 min", 1, -600.0)
 
 
 def test_the_horizon_can_be_measured_from_another_column():
