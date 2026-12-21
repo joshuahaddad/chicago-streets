@@ -4,8 +4,9 @@ Dagster builds what is derived from the ingested tables. Each derived dataset is
 
 | Asset | Partition | Builds | When |
 |---|---|---|---|
-| `arrivals` | service day (`stsd`), from 2026-12-04 | [`labels/arrivals.py`](../src/chicago_streets/labels/arrivals.py) `rebuild_day`: the day's rows in `arrivals`, replaced in one transaction | 07:30 Chicago time, for the day that ended at the last midnight |
-| `departure_seen` | the same | [`labels/departure_seen.py`](../src/chicago_streets/labels/departure_seen.py) `rebuild_day`: the day's rows in `departure_seen`, replaced in one transaction. About 19 minutes for a weekday. | the same |
+| `departure_seen` | service day (`stsd`), from 2026-12-04 | [`labels/departure_seen.py`](../src/chicago_streets/labels/departure_seen.py) `rebuild_day`: the day's rows in `departure_seen`, replaced in one transaction. About 19 minutes for a weekday. | 07:30 Chicago time, for the day that ended at the last midnight |
+
+The `arrivals` labels are a view over `departure_seen`: each departure's newest row, unless that row withdraws it ([note 0008](design/0008-known-facts.md)). Building a day of the table builds its labels.
 
 A service day's positions are read for 30 hours from its start, so the last are in by 06:00 the next day. A failed build is retried twice, a minute apart.
 
@@ -31,11 +32,11 @@ docker compose build dagster-code
 docker compose up -d dagster-db dagster-code dagster-webserver dagster-daemon
 ```
 
-The schedules are on from the first start. To build one service day, or a range, open the asset in the UI and choose *Materialize*, or, with `departure_seen_daily` for the other asset:
+The schedule is on from the first start. To build one service day, or a range, open the `departure_seen` asset in the UI and choose *Materialize*, or:
 
 ```bash
 docker compose exec dagster-webserver dagster job launch -w /app/deploy/dagster/workspace.yaml \
-  -j arrivals_daily --tags '{"dagster/partition": "2026-12-19"}'
+  -j departure_seen_daily --tags '{"dagster/partition": "2026-12-19"}'
 ```
 
 Dagster knows only the builds it ran. Days built before it was set up show as missing until they are built again or marked as materialized in the UI.

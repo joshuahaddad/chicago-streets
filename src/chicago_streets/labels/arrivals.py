@@ -1,10 +1,10 @@
-"""Stop departures from positions: the `arrivals` table, rebuilt one service day at a time.
+"""Stop departures from positions: the labeller behind the `arrivals` labels.
 
 The rules, and the measurements behind each threshold, are in docs/design/0005-stop-departures.md. A run is
 (`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't where their `pdist` says (`placed`), starts the
 trip at the later of `trip_start` and `first_stop_start`, cleans the rest (`clean`), and interpolates each stop's
-times on distance. `rebuild_day` replaces one service day. Dagster runs it, one service day a partition
-(`orchestration.definitions`).
+times on distance. `PatternFetches` says how well a departure's pattern was known. `labels.departure_seen` runs
+both for a service day; `arrivals` is a view of each departure's newest row there (note 0008).
 """
 
 import bisect
@@ -13,13 +13,12 @@ import math
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 import psycopg
 
 from chicago_streets.ingest.bus_tracker.errors import MalformedResponse
 from chicago_streets.ingest.bus_tracker.patterns import parse_patterns
-from chicago_streets.ingest.gtfs.schedule import stop_time_utc
 
 # A ping that implies more than this from the last kept ping is dropped: 70 mph in feet a second.
 MAX_SPEED = 70 * 5280 / 3600
@@ -38,11 +37,6 @@ WATCHER_FIRST_SWEEP = datetime(2026, 12, 15, 2, 20)
 
 type PatternKey = tuple[int, datetime]  # (pid, version first_seen)
 
-POSITIONS = """
-    SELECT vid, stst, tmstmp, pid, pdist, version_first_seen, lat, lon FROM position_version
-    WHERE tmstmp >= %s AND tmstmp < %s AND stsd = %s AND stst IS NOT NULL
-    ORDER BY vid, stst, tmstmp
-"""
 STOPS = (
     "SELECT pid, first_seen, seq, stpid, pdist, lat, lon FROM pattern_point WHERE typ = 'S' "
     "ORDER BY pid, first_seen, seq"
@@ -55,11 +49,6 @@ BODY = "SELECT body FROM raw_body WHERE poll_id = %s AND request_number = %s"
 BODIES_BETWEEN = """
     SELECT r.poll_id, r.request_number, b.body FROM request_log r JOIN raw_body b USING (poll_id, request_number)
     WHERE r.call = 'getpatterns' AND r.error IS NULL AND r.request_start_time BETWEEN %s AND %s
-"""
-DELETE_DAY = "DELETE FROM arrivals WHERE stsd = %s"
-COPY_ROWS = """
-    COPY arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at, bracket_s,
-                   pattern_gap_s, pattern_backfilled) FROM STDIN
 """
 
 
@@ -408,56 +397,3 @@ def read_patterns(conn: psycopg.Connection) -> dict[PatternKey, tuple[Stop, ...]
         )
         for key, group in itertools.groupby(rows, key=lambda row: (row[0], row[1]))
     }
-
-
-@dataclass(frozen=True, kw_only=True)
-class DayResult:
-    """What one rebuild wrote: the runs read and the stop events stored."""
-
-    runs: int
-    rows: int
-
-
-def rebuild_day(conn: psycopg.Connection, stsd: date) -> DayResult:
-    """Label every run of service day `stsd` and replace that day in `arrivals`, in one transaction.
-
-    The block commits only when no transaction is open on `conn`, so the connection is autocommit.
-    """
-    start = stop_time_utc(stsd, 0)
-    positions = conn.execute(POSITIONS, (start, start + WINDOW, stsd)).fetchall()
-    patterns = read_patterns(conn)
-    fetches = PatternFetches(conn)
-    fetches.read_bodies(start, start + WINDOW)
-    rows = []
-    runs = 0
-    for (vid, stst), group in itertools.groupby(positions, key=lambda row: (row[0], row[1])):
-        runs += 1
-        pings = (
-            Ping(tmstmp=t, pid=pid, version=version, pdist=pdist, lat=lat, lon=lon)
-            for _, _, t, pid, pdist, version, lat, lon in group
-            if version is not None
-        )
-        rows += [
-            (
-                stsd,
-                vid,
-                stst,
-                e.stpid,
-                e.visit,
-                e.pid,
-                e.version,
-                e.seq,
-                e.arrived_at,
-                e.departed_at,
-                e.bracket_s,
-                fetches.pattern_gap_s(e.pid, e.departed_at),
-                fetches.backfilled(e.pid, e.departed_at),
-            )
-            for e in label_run(pings, patterns)
-        ]
-    with conn.transaction(), conn.cursor() as cursor:
-        cursor.execute(DELETE_DAY, (stsd,))
-        with cursor.copy(COPY_ROWS) as copy:
-            for row in rows:
-                copy.write_row(row)
-    return DayResult(runs=runs, rows=len(rows))

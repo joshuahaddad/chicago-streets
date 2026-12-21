@@ -2,20 +2,21 @@
 
 Note 0008's first table of derived facts. `rebuild_day` reads a service day's positions with the time each was
 committed, replays every run (`labels.replay.replay`) and replaces that day's rows. A row is what became known at
-`known_at` about a run's departure from a stop; one withdrawn then has no values. The newest row of each
-departure is what `labels.arrivals` stores for it.
+`known_at` about a run's departure from a stop; one withdrawn then has no values. The `arrivals` view is each
+departure's newest row, when that isn't a withdrawal.
 
 `pattern_gap_s` and `pattern_backfilled` are read from the whole fetch history, as in `arrivals`. They are there
 to choose which targets to train on, and were not known at `known_at`: a feature must not read them.
 """
 
 import itertools
+from dataclasses import dataclass
 from datetime import date
 
 import psycopg
 
 from chicago_streets.ingest.gtfs.schedule import stop_time_utc
-from chicago_streets.labels.arrivals import WINDOW, DayResult, PatternFetches, read_patterns
+from chicago_streets.labels.arrivals import WINDOW, PatternFetches, read_patterns
 from chicago_streets.labels.replay import Committed, Seen, Version, replay
 
 POSITIONS = """
@@ -56,6 +57,14 @@ def values(seen: Seen, fetches: PatternFetches) -> tuple[object, ...]:
         fetches.pattern_gap_s(e.pid, e.departed_at),
         fetches.backfilled(e.pid, e.departed_at),
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DayResult:
+    """What one rebuild wrote: the runs read and the rows stored."""
+
+    runs: int
+    rows: int
 
 
 def rebuild_day(conn: psycopg.Connection, stsd: date) -> DayResult:

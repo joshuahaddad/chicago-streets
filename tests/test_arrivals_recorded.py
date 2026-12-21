@@ -1,4 +1,4 @@
-"""Tests of the arrivals rebuild on a recorded day: Thursday 2026-12-10, a full day of the poller's positions.
+"""Tests of the `arrivals` labels of a rebuilt recorded day: Thursday 2026-12-10, a full day of the poller's positions.
 
 CTA's data isn't kept in the repo, so these run only when `ARRIVALS_RECORDED_DATABASE` names a scratch database
 holding a copy of that day's positions, every pattern version and point, and `request_log` with the getpatterns
@@ -12,7 +12,7 @@ from datetime import date, datetime
 import psycopg
 import pytest
 
-from chicago_streets.labels.arrivals import rebuild_day
+from chicago_streets.labels.departure_seen import rebuild_day
 
 RECORDED = os.environ.get("ARRIVALS_RECORDED_DATABASE")
 DAY = date(2026, 12, 10)
