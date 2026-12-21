@@ -1,20 +1,21 @@
-"""Tests for chicago_streets.orchestration.definitions: the `arrivals` asset, its schedule and the Postgres
-resource. The asset runs against a real Postgres."""
+"""Tests for chicago_streets.orchestration.definitions: the `arrivals` and `departure_seen` assets, their schedules
+and the Postgres resource. The assets run against a real Postgres."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import dagster as dg
+import psycopg
 import pytest
 from test_arrivals import DAY, PID, fetch, run_positions, stored
 
-from chicago_streets.orchestration.definitions import Postgres, arrivals, defs, service_days
+from chicago_streets.orchestration.definitions import Postgres, arrivals, defs, departure_seen, service_days
 
 CHICAGO = ZoneInfo("America/Chicago")
 
 
-def materialize(database, day=DAY):
-    return dg.materialize([arrivals], partition_key=day.isoformat(), resources={"postgres": Postgres(url=database)})
+def materialize(database, day=DAY, asset=arrivals):
+    return dg.materialize([asset], partition_key=day.isoformat(), resources={"postgres": Postgres(url=database)})
 
 
 def one_run(database):
@@ -51,10 +52,25 @@ def test_materializing_a_day_twice_leaves_one_copy_of_it(database):
     assert stored(database) == once
 
 
-def test_the_schedule_builds_the_service_day_that_ended_at_the_last_midnight_once_its_positions_are_in():
+def test_materializing_departure_seen_twice_leaves_one_copy_of_the_day_and_reports_its_runs_and_rows(database):
+    one_run(database)
+    materialize(database, asset=departure_seen)
+
+    result = materialize(database, asset=departure_seen)
+
+    assert result.success
+    with psycopg.connect(database) as conn:
+        days = conn.execute("SELECT stsd, count(*) FROM departure_seen GROUP BY stsd").fetchall()
+    metadata = result.asset_materializations_for_node("departure_seen")[0].metadata
+    assert days == [(DAY, metadata["rows"].value)] and metadata["rows"].value >= 4
+    assert metadata["runs"].value == 1
+
+
+@pytest.mark.parametrize("name", ["arrivals_daily_schedule", "departure_seen_daily_schedule"])
+def test_each_schedule_builds_the_service_day_that_ended_at_the_last_midnight_once_its_positions_are_in(name):
     tick = datetime(2026, 12, 20, 7, 30, tzinfo=CHICAGO)
     context = dg.build_schedule_context(scheduled_execution_time=tick)
-    schedule = defs.resolve_schedule_def("arrivals_daily_schedule")
+    schedule = defs.resolve_schedule_def(name)
 
     requests = schedule.evaluate_tick(context).run_requests
 
