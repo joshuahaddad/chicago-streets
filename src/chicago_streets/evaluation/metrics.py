@@ -15,8 +15,6 @@ import polars as pl
 # The horizon bands' edges, in minutes from when a prediction was made to its target: [0, 2), [2, 5), ...
 # The last edge is the horizon past which nothing is scored (note 0007).
 HORIZON_EDGES = (0, 2, 5, 10, 20, 30)
-# The 90th percentile, interpolated linearly between ranks, as Postgres's `percentile_cont(0.9)`.
-P90 = 0.9
 
 
 def evaluate(df: pl.DataFrame, *, target_col: str, pred_col: str, by: Sequence[str] = ()) -> pl.DataFrame:
@@ -32,7 +30,7 @@ def evaluate(df: pl.DataFrame, *, target_col: str, pred_col: str, by: Sequence[s
     metrics = (
         pl.len().alias("n"),
         pl.col("error_s").abs().mean().alias("mae_s"),
-        pl.col("error_s").abs().quantile(P90, interpolation="linear").alias("p90_s"),
+        pl.col("error_s").abs().quantile(0.90, interpolation="linear").alias("p90_s"),
         pl.col("error_s").mean().alias("bias_s"),
     )
     if not by:
@@ -47,7 +45,7 @@ def horizon(target_col: str, made_col: str = "made_at") -> pl.Expr:
     more, or unknown.
     """
     edges = list(itertools.pairwise(HORIZON_EDGES))
-    labels = [f"{start}–{end} min" for start, end in edges]
+    labels = [f"{start}-{end} min" for start, end in edges]
     bands = pl.Enum(labels)
     ahead = pl.col(target_col) - pl.col(made_col)
     return pl.coalesce(

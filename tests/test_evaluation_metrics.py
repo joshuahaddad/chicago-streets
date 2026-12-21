@@ -111,14 +111,14 @@ def test_nothing_to_score_gives_one_row_of_none():
     ("ahead_s", "band"),
     [
         (-1, None),
-        (0, "0–2 min"),
-        (119, "0–2 min"),
-        (120, "2–5 min"),
-        (299, "2–5 min"),
-        (300, "5–10 min"),
-        (600, "10–20 min"),
-        (1200, "20–30 min"),
-        (1799, "20–30 min"),
+        (0, "0-2 min"),
+        (119, "0-2 min"),
+        (120, "2-5 min"),
+        (299, "2-5 min"),
+        (300, "5-10 min"),
+        (600, "10-20 min"),
+        (1200, "20-30 min"),
+        (1799, "20-30 min"),
         (1800, None),
         (None, None),
     ],
@@ -130,16 +130,16 @@ def test_a_horizon_band_holds_its_start_and_not_its_end(ahead_s, band):
 
 def test_the_horizon_is_measured_to_the_target_named():
     df = frame(made_at=[0], arrived_at=[100], departed_at=[130])
-    assert df.select(arrived=horizon("arrived_at"), departed=horizon("departed_at")).row(0) == ("0–2 min", "2–5 min")
+    assert df.select(arrived=horizon("arrived_at"), departed=horizon("departed_at")).row(0) == ("0-2 min", "2-5 min")
 
 
 def test_the_horizon_can_be_measured_from_another_column():
     df = frame(issued_at=[0], departed_at=[150])
-    assert df.select(horizon("departed_at", made_col="issued_at")).item() == "2–5 min"
+    assert df.select(horizon("departed_at", made_col="issued_at")).item() == "2-5 min"
 
 
 def test_by_horizon_sorts_bands_in_band_order_and_drops_none():
-    # Made so that alphabetical order ("0–2", "10–20", "2–5", ...) and band order differ.
+    # Made so that alphabetical order ("0-2", "10-20", "2-5", ...) and band order differ.
     df = frame(
         made_at=[0, 0, 0, 0, 0, 0],
         departed_at=[700, 1300, 30, 200, 400, 2000],
@@ -147,5 +147,5 @@ def test_by_horizon_sorts_bands_in_band_order_and_drops_none():
     )
     banded = df.with_columns(horizon=horizon("departed_at")).drop_nulls("horizon")
     out = evaluate(banded, target_col="departed_at", pred_col="predicted_at", by=["horizon"])
-    assert out["horizon"].to_list() == ["0–2 min", "2–5 min", "5–10 min", "10–20 min", "20–30 min"]
+    assert out["horizon"].to_list() == ["0-2 min", "2-5 min", "5-10 min", "10-20 min", "20-30 min"]
     assert out["n"].to_list() == [1, 1, 1, 1, 1]
