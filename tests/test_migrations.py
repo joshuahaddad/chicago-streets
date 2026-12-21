@@ -1,7 +1,7 @@
 """The schema the migrations in migrations/versions build.
 
 Design note 0004's request log, raw bodies and positions, note 0003's GTFS feeds, note 0006's pattern versions and
-note 0005's arrivals.
+note 0005's arrivals and note 0008's departures as they became known.
 """
 
 import dataclasses
@@ -46,6 +46,7 @@ def test_each_table_is_keyed_by_the_request_the_observation_the_feed_or_the_vers
     assert primary_keys(database) == {
         "alembic_version": ["version_num"],
         "arrivals": ["stsd", "vid", "stst", "stpid", "visit"],
+        "departure_seen": ["stsd", "vid", "stst", "stpid", "visit", "known_at"],
         "gtfs_agency": ["feed_id", "agency_id"],
         "gtfs_calendar": ["feed_id", "service_id"],
         "gtfs_calendar_dates": ["feed_id", "service_id", "date"],
@@ -291,6 +292,29 @@ def test_an_arrival_checks_its_visit_bracket_and_order(database, visit, arrived_
             """,
             (visit, arrived_at, bracket_s),
         )
+
+
+def test_a_departure_seen_keeps_the_arrival_s_columns_and_when_it_became_known(database):
+    seen = columns(database, "departure_seen")
+    assert seen == {**columns(database, "arrivals"), "known_at": "timestamp without time zone"}
+
+
+@pytest.mark.parametrize(
+    ("columns_set", "values"),
+    [("arrived_at", "'2026-12-10 14:00'"), ("pattern_gap_s", "60"), ("bracket_s, pattern_backfilled", "30, true")],
+    ids=["an arrival", "a pattern gap", "some of a departure"],
+)
+def test_a_withdrawn_departure_holds_no_value(database, columns_set, values):
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            "INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at) "
+            "VALUES ('2026-12-10', '8123', 29700, '1001', 1, '2026-12-10 14:00')"
+        )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                f"INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at, {columns_set}) "  # noqa: S608
+                f"VALUES ('2026-12-10', '8123', 29700, '1001', 1, '2026-12-10 14:05', {values})"
+            )
 
 
 def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):
