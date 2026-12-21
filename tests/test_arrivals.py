@@ -491,13 +491,21 @@ def recorded(database):
     return database
 
 
+# Every label with all its columns: each departure's newest row in `departure_seen`, unless that row withdraws it.
+LABELS = """
+    SELECT stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at, bracket_s,
+           pattern_gap_s, pattern_backfilled
+    FROM (
+        SELECT DISTINCT ON (stsd, vid, stst, stpid, visit) * FROM departure_seen
+        ORDER BY stsd, vid, stst, stpid, visit, known_at DESC
+    ) AS newest
+    WHERE departed_at IS NOT NULL
+"""
+
+
 def stored(conninfo):
     with psycopg.connect(conninfo) as conn:
-        return conn.execute("""
-            SELECT stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at, bracket_s,
-                   pattern_gap_s, pattern_backfilled
-            FROM arrivals ORDER BY stsd, vid, stst, departed_at
-        """).fetchall()
+        return conn.execute(f"SELECT * FROM ({LABELS}) AS labels ORDER BY stsd, vid, stst, departed_at").fetchall()  # noqa: S608 - the test's own SQL
 
 
 def rebuild(conninfo, day=DAY):

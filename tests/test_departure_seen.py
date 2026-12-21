@@ -9,6 +9,7 @@ import psycopg
 import pytest
 from test_arrivals import DAY, PID, fetch, run_positions
 
+from chicago_streets.datasets import labels as dataset
 from chicago_streets.labels.departure_seen import rebuild_day
 
 LAG = timedelta(seconds=14)  # From a ping's time to its commit, unless a test moves one.
@@ -48,9 +49,8 @@ def seen(conninfo):
 
 
 def labels(conninfo):
-    """(stpid, departed_at, bracket_s) per row of the `arrivals` view, in departure order."""
-    with psycopg.connect(conninfo) as conn:
-        return conn.execute("SELECT stpid, departed_at, bracket_s FROM arrivals ORDER BY departed_at").fetchall()
+    """(stpid, departed_at, bracket_s) per label of DAY, in departure order."""
+    return dataset.load(conninfo, DAY).sort("departed_at").select("stpid", "departed_at", "bracket_s").rows()
 
 
 def test_a_departure_is_stored_once_at_the_commit_of_the_ping_that_revealed_it(run):

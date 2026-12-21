@@ -2,10 +2,10 @@
 
 Note 0008's first table of derived facts. `rebuild_day` reads a service day's positions with the time each was
 committed, replays every run (`labels.replay.replay`) and replaces that day's rows. A row is what became known at
-`known_at` about a run's departure from a stop; one withdrawn then has no values. The `arrivals` view is each
-departure's newest row, when that isn't a withdrawal.
+`known_at` about a run's departure from a stop; one withdrawn then has no values. A departure's label is its
+newest row, when that isn't a withdrawal (`datasets.labels`).
 
-`pattern_gap_s` and `pattern_backfilled` are read from the whole fetch history, as in `arrivals`. They are there
+`pattern_gap_s` and `pattern_backfilled` are read from the whole fetch history, as note 0005 has them. They are there
 to choose which targets to train on, and were not known at `known_at`: a feature must not read them.
 """
 

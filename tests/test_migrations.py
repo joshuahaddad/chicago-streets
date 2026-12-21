@@ -250,26 +250,6 @@ def test_position_version_is_a_plain_view_with_every_position_column(database):
     assert view["version_first_seen"] == "timestamp without time zone"
 
 
-def test_arrivals_is_a_view_with_the_note_0005_columns(database):
-    with psycopg.connect(database) as conn:
-        assert conn.execute("SELECT relkind FROM pg_class WHERE relname = 'arrivals'").fetchone() == ("v",)
-    assert columns(database, "arrivals") == {
-        "stsd": "date",
-        "vid": "text",
-        "stst": "integer",
-        "stpid": "text",
-        "visit": "smallint",
-        "pid": "integer",
-        "version_first_seen": "timestamp without time zone",
-        "seq": "integer",
-        "arrived_at": "timestamp without time zone",
-        "departed_at": "timestamp without time zone",
-        "bracket_s": "double precision",
-        "pattern_gap_s": "double precision",
-        "pattern_backfilled": "boolean",
-    }
-
-
 def test_a_departure_seen_must_name_a_stored_stop(database):
     with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.ForeignKeyViolation):
         conn.execute("""
@@ -299,8 +279,22 @@ def test_a_departure_seen_checks_its_visit_bracket_and_order(database, visit, ar
 
 
 def test_a_departure_seen_keeps_the_arrival_s_columns_and_when_it_became_known(database):
-    seen = columns(database, "departure_seen")
-    assert seen == {**columns(database, "arrivals"), "known_at": "timestamp without time zone"}
+    assert columns(database, "departure_seen") == {
+        "stsd": "date",
+        "vid": "text",
+        "stst": "integer",
+        "stpid": "text",
+        "visit": "smallint",
+        "known_at": "timestamp without time zone",
+        "pid": "integer",
+        "version_first_seen": "timestamp without time zone",
+        "seq": "integer",
+        "arrived_at": "timestamp without time zone",
+        "departed_at": "timestamp without time zone",
+        "bracket_s": "double precision",
+        "pattern_gap_s": "double precision",
+        "pattern_backfilled": "boolean",
+    }
 
 
 @pytest.mark.parametrize(
@@ -321,7 +315,7 @@ def test_a_withdrawn_departure_holds_no_value(database, columns_set, values):
             )
 
 
-def test_arrivals_does_not_become_a_view_while_it_holds_a_day_departure_seen_lacks(postgres, database):
+def test_arrivals_is_not_dropped_while_it_holds_a_day_departure_seen_lacks(postgres, database):
     config = Config(toml_file=str(REPO / "pyproject.toml"))
     config.set_main_option("sqlalchemy.url", postgres.get_connection_url())
     command.downgrade(config, "507d1063d3d4")
@@ -344,7 +338,7 @@ def test_arrivals_does_not_become_a_view_while_it_holds_a_day_departure_seen_lac
 
         conn.execute("DELETE FROM arrivals WHERE stsd = '2026-12-11'")
         command.upgrade(config, "head")
-        assert conn.execute("SELECT count(*) FROM arrivals").fetchone() == (0,)
+        assert conn.execute("SELECT to_regclass('arrivals')").fetchone() == (None,)
 
 
 def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):

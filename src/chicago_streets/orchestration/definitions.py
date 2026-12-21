@@ -2,8 +2,8 @@
 
 `departure_seen` is note 0008's table as an asset with one partition per service day (`stsd`). Materializing a
 partition is `rebuild_day`: it replaces that day in one transaction, so a retry or a second run is safe. The
-schedule builds each day once its positions are all in. The `arrivals` labels are a view of the table, so they
-are built with it.
+schedule builds each day once its positions are all in. Labels are read from the table (`datasets.labels`), so
+they are built with it.
 
 The code server is started with `-m chicago_streets.orchestration.definitions`.
 """

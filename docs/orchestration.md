@@ -6,7 +6,7 @@ Dagster builds what is derived from the ingested tables. Each derived dataset is
 |---|---|---|---|
 | `departure_seen` | service day (`stsd`), from 2026-12-04 | [`labels/departure_seen.py`](../src/chicago_streets/labels/departure_seen.py) `rebuild_day`: the day's rows in `departure_seen`, replaced in one transaction. About 19 minutes for a weekday. | 07:30 Chicago time, for the day that ended at the last midnight |
 
-The `arrivals` labels are a view over `departure_seen`: each departure's newest row, unless that row withdraws it ([note 0008](design/0008-known-facts.md)). Building a day of the table builds its labels.
+A departure's label is its newest row in `departure_seen`, unless that row withdraws it ([note 0008](design/0008-known-facts.md)). [`datasets/labels.py`](../src/chicago_streets/datasets/labels.py) reads it there, so building a day of the table builds its labels.
 
 A service day's positions are read for 30 hours from its start, so the last are in by 06:00 the next day. A failed build is retried twice, a minute apart.
 
