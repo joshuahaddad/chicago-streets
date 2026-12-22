@@ -2,7 +2,7 @@
 
 Every `EVERY` the poller makes a pass. It reads the buses that reported in the last `IN_SERVICE` from
 `positions`, and asks `getpredictions` for them by vehicle, `MAX_IDS` a call. A bus's answer is a prediction
-for each stop it has still to reach, about 30 minutes ahead, so it joins the `arrivals` label on
+for each stop it has still to reach, about 30 minutes ahead, so it joins the label (`datasets.labels`) on
 `(vid, stpid)` with no stop list to keep.
 
 Each call's requests are written straight to Postgres, each as one transaction: its `request_log` row and

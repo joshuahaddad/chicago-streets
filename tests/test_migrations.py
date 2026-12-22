@@ -8,6 +8,8 @@ import dataclasses
 
 import psycopg
 import pytest
+from alembic import command
+from alembic.config import Config
 from alembic.config import main as alembic_cli
 from conftest import REPO
 
@@ -45,7 +47,6 @@ def columns(conninfo, table):
 def test_each_table_is_keyed_by_the_request_the_observation_the_feed_or_the_version(database):
     assert primary_keys(database) == {
         "alembic_version": ["version_num"],
-        "arrivals": ["stsd", "vid", "stst", "stpid", "visit"],
         "departure_seen": ["stsd", "vid", "stst", "stpid", "visit", "known_at"],
         "gtfs_agency": ["feed_id", "agency_id"],
         "gtfs_calendar": ["feed_id", "service_id"],
@@ -249,13 +250,42 @@ def test_position_version_is_a_plain_view_with_every_position_column(database):
     assert view["version_first_seen"] == "timestamp without time zone"
 
 
-def test_an_arrival_keeps_the_note_0005_columns(database):
-    assert columns(database, "arrivals") == {
+def test_a_departure_seen_must_name_a_stored_stop(database):
+    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.ForeignKeyViolation):
+        conn.execute("""
+            INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at, pid, version_first_seen, seq,
+                                        departed_at, bracket_s, pattern_backfilled)
+            VALUES ('2026-12-10', '8123', 29700, '1001', 1, '2026-12-10 14:01', 5432, '2026-12-05 10:00', 1,
+                    '2026-12-10 14:00', 30, true)
+        """)
+
+
+@pytest.mark.parametrize(
+    ("visit", "arrived_at", "bracket_s"),
+    [(0, None, 30), (1, None, 0), (1, "2026-12-10 14:01", 30)],
+    ids=["visit 0", "bracket 0", "arrival after departure"],
+)
+def test_a_departure_seen_checks_its_visit_bracket_and_order(database, visit, arrived_at, bracket_s):
+    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(
+            """
+            INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at, pid, version_first_seen, seq,
+                                        arrived_at, departed_at, bracket_s, pattern_backfilled)
+            VALUES ('2026-12-10', '8123', 29700, '1001', %s, '2026-12-10 14:01', 5432, '2026-12-05 10:00', 1, %s,
+                    '2026-12-10 14:00', %s, true)
+            """,
+            (visit, arrived_at, bracket_s),
+        )
+
+
+def test_a_departure_seen_keeps_the_arrival_s_columns_and_when_it_became_known(database):
+    assert columns(database, "departure_seen") == {
         "stsd": "date",
         "vid": "text",
         "stst": "integer",
         "stpid": "text",
         "visit": "smallint",
+        "known_at": "timestamp without time zone",
         "pid": "integer",
         "version_first_seen": "timestamp without time zone",
         "seq": "integer",
@@ -265,38 +295,6 @@ def test_an_arrival_keeps_the_note_0005_columns(database):
         "pattern_gap_s": "double precision",
         "pattern_backfilled": "boolean",
     }
-
-
-def test_an_arrival_must_name_a_stored_stop(database):
-    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.ForeignKeyViolation):
-        conn.execute("""
-            INSERT INTO arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, departed_at, bracket_s,
-                                  pattern_backfilled)
-            VALUES ('2026-12-10', '8123', 29700, '1001', 1, 5432, '2026-12-05 10:00', 1, '2026-12-10 14:00', 30, true)
-        """)
-
-
-@pytest.mark.parametrize(
-    ("visit", "arrived_at", "bracket_s"),
-    [(0, None, 30), (1, None, 0), (1, "2026-12-10 14:01", 30)],
-    ids=["visit 0", "bracket 0", "arrival after departure"],
-)
-def test_an_arrival_checks_its_visit_bracket_and_order(database, visit, arrived_at, bracket_s):
-    with psycopg.connect(database) as conn, pytest.raises(psycopg.errors.CheckViolation):
-        conn.execute(
-            """
-            INSERT INTO arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at,
-                                  bracket_s, pattern_backfilled)
-            VALUES ('2026-12-10', '8123', 29700, '1001', %s, 5432, '2026-12-05 10:00', 1, %s, '2026-12-10 14:00', %s,
-                    true)
-            """,
-            (visit, arrived_at, bracket_s),
-        )
-
-
-def test_a_departure_seen_keeps_the_arrival_s_columns_and_when_it_became_known(database):
-    seen = columns(database, "departure_seen")
-    assert seen == {**columns(database, "arrivals"), "known_at": "timestamp without time zone"}
 
 
 @pytest.mark.parametrize(
@@ -315,6 +313,32 @@ def test_a_withdrawn_departure_holds_no_value(database, columns_set, values):
                 f"INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at, {columns_set}) "  # noqa: S608
                 f"VALUES ('2026-12-10', '8123', 29700, '1001', 1, '2026-12-10 14:05', {values})"
             )
+
+
+def test_arrivals_is_not_dropped_while_it_holds_a_day_departure_seen_lacks(postgres, database):
+    config = Config(toml_file=str(REPO / "pyproject.toml"))
+    config.set_main_option("sqlalchemy.url", postgres.get_connection_url())
+    command.downgrade(config, "507d1063d3d4")
+    with psycopg.connect(database, autocommit=True) as conn:
+        conn.execute("SET session_replication_role = replica")  # The row's stop isn't stored.
+        for day in ("2026-12-10", "2026-12-11"):
+            conn.execute(
+                "INSERT INTO arrivals VALUES (%s, '8123', 29700, '1001', 1, 5432, '2026-12-05 10:00', 1, NULL, "
+                "'2026-12-10 14:00', 30, NULL, true)",
+                (day,),
+            )
+        conn.execute(
+            "INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at) "
+            "VALUES ('2026-12-10', '8123', 29700, '1001', 1, '2026-12-10 14:01')"
+        )
+
+        with pytest.raises(Exception, match="departure_seen does not: 2026-12-11. Build them first"):
+            command.upgrade(config, "head")
+        assert conn.execute("SELECT count(*) FROM arrivals").fetchone() == (2,)
+
+        conn.execute("DELETE FROM arrivals WHERE stsd = '2026-12-11'")
+        command.upgrade(config, "head")
+        assert conn.execute("SELECT to_regclass('arrivals')").fetchone() == (None,)
 
 
 def test_the_cli_migrates_the_database_in_database_url(postgres, monkeypatch):

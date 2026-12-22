@@ -58,8 +58,8 @@ def store_label(conn, *, stsd=DAY, stpid, visit=1, departed, arrived=None, brack
     """The run's label at `stpid` (`visit` picks which, for A)."""
     seq = [s for s, p in STOPS if p == stpid][visit - 1]
     conn.execute(
-        "INSERT INTO arrivals VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)",
-        (stsd, VID, STST, stpid, visit, PID, VERSION, seq, arrived, departed, bracket_s, gap_s),
+        "INSERT INTO departure_seen VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)",
+        (stsd, VID, STST, stpid, visit, departed, PID, VERSION, seq, arrived, departed, bracket_s, gap_s),
     )
 
 

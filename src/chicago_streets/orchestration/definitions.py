@@ -1,8 +1,9 @@
 """Dagster's definitions (`defs`): the assets, the jobs and schedules that build them, and their resources.
 
-`arrivals` is note 0005's table and `departure_seen` note 0008's, each an asset with one partition per service
-day (`stsd`). Materializing a partition is the table's `rebuild_day`: it replaces that day in one transaction, so
-a retry or a second run is safe. A schedule for each builds a day once its positions are all in.
+`departure_seen` is note 0008's table as an asset with one partition per service day (`stsd`). Materializing a
+partition is `rebuild_day`: it replaces that day in one transaction, so a retry or a second run is safe. The
+schedule builds each day once its positions are all in. Labels are read from the table (`datasets.labels`), so
+they are built with it.
 
 The code server is started with `-m chicago_streets.orchestration.definitions`.
 """
@@ -15,7 +16,6 @@ import psycopg
 
 from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.labels import departure_seen as departures
-from chicago_streets.labels.arrivals import rebuild_day
 
 CHICAGO = "America/Chicago"
 # The first service day with positions.
@@ -44,14 +44,6 @@ class Postgres(dg.ConfigurableResource["Postgres"]):
 
 
 @dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="labels", kinds={"postgres"})
-def arrivals(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
-    """Each bus's departure from each stop of its run, from positions (note 0005): one service day a partition."""
-    with postgres.connect() as conn:
-        result = rebuild_day(conn, date.fromisoformat(context.partition_key))
-    return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
-
-
-@dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="labels", kinds={"postgres"})
 def departure_seen(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
     """Each departure as each ping and pattern fetch revealed it (note 0008): one service day a partition."""
     with postgres.connect() as conn:
@@ -59,12 +51,8 @@ def departure_seen(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.
     return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
 
 
-arrivals_job = dg.define_asset_job("arrivals_daily", selection=[arrivals])
 departure_seen_job = dg.define_asset_job("departure_seen_daily", selection=[departure_seen])
 # Each tick builds the service day that ended at the last midnight. On from the first deploy, not by hand.
-arrivals_schedule = dg.build_schedule_from_partitioned_job(
-    arrivals_job, hour_of_day=BUILD_HOUR, minute_of_hour=BUILD_MINUTE, default_status=dg.DefaultScheduleStatus.RUNNING
-)
 departure_seen_schedule = dg.build_schedule_from_partitioned_job(
     departure_seen_job,
     hour_of_day=BUILD_HOUR,
@@ -73,8 +61,8 @@ departure_seen_schedule = dg.build_schedule_from_partitioned_job(
 )
 
 defs = dg.Definitions(
-    assets=[arrivals, departure_seen],
-    jobs=[arrivals_job, departure_seen_job],
-    schedules=[arrivals_schedule, departure_seen_schedule],
+    assets=[departure_seen],
+    jobs=[departure_seen_job],
+    schedules=[departure_seen_schedule],
     resources={"postgres": Postgres(url=dg.EnvVar(DATABASE_URL_VARIABLE))},
 )

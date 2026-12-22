@@ -1,4 +1,5 @@
-"""Tests for chicago_streets.labels.arrivals: stop departures from positions (note 0005).
+"""Tests for chicago_streets.labels.arrivals: stop departures from positions (note 0005), and the `arrivals`
+labels a rebuilt day gives.
 
 Every pattern and ping here is made up. The tests on a recorded day are in test_arrivals_recorded.py.
 """
@@ -17,7 +18,8 @@ from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.ingest.bus_tracker.pattern_store import write_request
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
-from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, placed, rebuild_day
+from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, placed
+from chicago_streets.labels.departure_seen import rebuild_day
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
 V1 = datetime(2026, 12, 1)  # A pattern version's first_seen.
@@ -489,13 +491,21 @@ def recorded(database):
     return database
 
 
+# Every label with all its columns: each departure's newest row in `departure_seen`, unless that row withdraws it.
+LABELS = """
+    SELECT stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at, bracket_s,
+           pattern_gap_s, pattern_backfilled
+    FROM (
+        SELECT DISTINCT ON (stsd, vid, stst, stpid, visit) * FROM departure_seen
+        ORDER BY stsd, vid, stst, stpid, visit, known_at DESC
+    ) AS newest
+    WHERE departed_at IS NOT NULL
+"""
+
+
 def stored(conninfo):
     with psycopg.connect(conninfo) as conn:
-        return conn.execute("""
-            SELECT stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, arrived_at, departed_at, bracket_s,
-                   pattern_gap_s, pattern_backfilled
-            FROM arrivals ORDER BY stsd, vid, stst, departed_at
-        """).fetchall()
+        return conn.execute(f"SELECT * FROM ({LABELS}) AS labels ORDER BY stsd, vid, stst, departed_at").fetchall()  # noqa: S608 - the test's own SQL
 
 
 def rebuild(conninfo, day=DAY):
@@ -555,19 +565,3 @@ def test_an_event_after_the_first_fetch_but_before_the_watchers_first_sweep_is_b
     rebuild(database, day)
 
     assert {r[11:] for r in stored(database)} == {(83_283.0, True)}
-
-
-def test_a_rebuild_of_a_day_is_idempotent_and_leaves_other_days_alone(recorded):
-    rebuild(recorded)
-    with psycopg.connect(recorded, autocommit=True) as conn:
-        conn.execute("""
-            INSERT INTO arrivals (stsd, vid, stst, stpid, visit, pid, version_first_seen, seq, departed_at, bracket_s,
-                                  pattern_backfilled)
-            VALUES ('2026-12-15', '8001', 25200, '9101', 1, %s, '2026-12-16 13:00', 1, '2026-12-15 13:00', 30, true)
-        """, (PID,))  # fmt: skip
-    before = stored(recorded)
-
-    rebuild(recorded)
-
-    assert stored(recorded) == before
-    assert len(before) == 9
