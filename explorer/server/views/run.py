@@ -9,12 +9,15 @@ import bisect
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from itertools import groupby
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
-from fastapi import APIRouter, Response
+import psycopg
+from fastapi import APIRouter, HTTPException, Request, Response
+from psycopg.rows import dict_row
 
 from chicago_streets.labels.labeller import (
     MAX_SPEED,
@@ -27,6 +30,7 @@ from chicago_streets.labels.labeller import (
     feet_apart,
     find_join,
 )
+from explorer.server.database import read_only_url
 from explorer.server.responses import arrow_response, json_rows
 from explorer.server.shared import Json, one
 from explorer.server.store import Store, StoreDep
@@ -51,6 +55,30 @@ FAR_OFF_FT = 500
 APART_FT = 2000
 
 type MaybeKey = tuple[int, datetime | None]  # A PatternKey, or a pid with no stored version.
+
+# The first day CTA's predictions are stored for.
+FIRST_CTA_DAY = date(2026, 12, 19)
+# CTA names a stop at most 30 minutes ahead, so a run's first stops are predicted before its first ping.
+CTA_BEFORE = timedelta(minutes=45)
+CTA_TIMEOUT_S = 5
+# MATERIALIZED, so that only the few dozen requests that asked for this bus have their bodies read, by primary key.
+CTA_ASKS = """
+    WITH asked AS MATERIALIZED (
+        SELECT poll_id, request_number, request_start_time FROM request_log
+        WHERE call = 'getpredictions' AND error IS NULL
+          AND request_start_time >= %(start)s AND request_start_time <= %(end)s
+          AND %(vid)s = ANY(string_to_array(params->>'vid', ','))
+    )
+    SELECT request_start_time AS made_at, p->>'stpid' AS stpid, (p->>'prdtm')::bigint AS at, p->>'typ' AS typ,
+           (p->>'tmstmp')::bigint AS cta_at, (p->>'dstp')::int AS feet_away, (p->>'dly')::bool AS delayed
+    FROM asked JOIN raw_body b USING (poll_id, request_number)
+    CROSS JOIN LATERAL jsonb_path_query(
+        convert_from(b.body, 'UTF8')::jsonb,
+        '$."bustime-response".prd[*] ? (@.vid == $vid && @.stst == $stst && @.stsd == $stsd)',
+        jsonb_build_object('vid', %(vid)s::text, 'stst', %(stst)s::int, 'stsd', %(stsd)s::text)
+    ) p
+    ORDER BY made_at, at, feet_away
+"""
 
 DROPPED = [verdict for verdict in VERDICTS if verdict not in (KEPT, BEFORE_START)]
 
@@ -409,3 +437,61 @@ def near(day: date, vid: str, stst: int, store: StoreDep) -> dict[str, list[dict
     same = pl.col("rt").is_in(row["rts"]) & (pl.col("stst") == stst) & shares_pattern
     trip = store.scan_days("runs").filter(same).sort("day", "first_ping").select("day", *shown).collect()
     return {"bus": json_rows(bus), "trip": json_rows(trip)}
+
+
+@router.get("/{day}/{vid}/{stst}/cta")
+def cta(day: date, vid: str, stst: int, store: StoreDep, request: Request) -> dict[str, list[Json]]:
+    """Every forecast CTA gave for the run, oldest first, from Postgres. A run nobody asked about has none.
+
+    One of `asks` is a request that named this bus: when it was made, when CTA made its forecast, and the time of
+    each stop in it, soonest first.
+    """
+    if day < FIRST_CTA_DAY:
+        raise HTTPException(404, f"CTA's predictions are stored from {FIRST_CTA_DAY}")
+    row = run_row(store, day, vid, stst)
+    url = request.app.state.settings.database_url
+    if url is None:
+        raise HTTPException(503, "CTA's predictions are read from Postgres, and DATABASE_URL isn't set")
+    values = {
+        "start": row["first_ping"] - CTA_BEFORE,
+        "end": row["last_ping"],
+        "vid": vid,
+        "stst": stst,
+        "stsd": str(day),
+    }
+    try:
+        with (
+            psycopg.connect(read_only_url(url, timeout_s=CTA_TIMEOUT_S)) as conn,
+            conn.cursor(row_factory=dict_row) as rows,
+        ):
+            found = rows.execute(CTA_ASKS, values).fetchall()
+    except psycopg.errors.QueryCanceled:
+        raise HTTPException(504, f"Postgres took over {CTA_TIMEOUT_S} s to find the predictions") from None
+    except psycopg.OperationalError:
+        # Its message can hold the URL, so it goes no further.
+        raise HTTPException(503, "Postgres can't be reached") from None
+    return {"asks": asks(found)}
+
+
+def asks(predictions: Sequence[Json]) -> list[Json]:
+    """Predictions, in the order they were asked for, as one forecast a request."""
+    return [
+        epoch(
+            {
+                "made_at": made_at,
+                "cta_at": stops[0]["cta_at"],
+                "delayed": any(s["delayed"] for s in stops),
+                "stops": [
+                    {
+                        "stpid": s["stpid"],
+                        "at": s["at"],
+                        "kind": "departure" if s["typ"] == "D" else "arrival",
+                        "feet_away": s["feet_away"],
+                    }
+                    for s in stops
+                ],
+            }
+        )
+        for made_at, group in groupby(predictions, key=lambda p: p["made_at"])
+        for stops in [list(group)]
+    ]

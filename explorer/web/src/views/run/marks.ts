@@ -16,7 +16,8 @@ const line = (ctx: Ctx, ...points: [number, number][]) => {
   ctx.stroke()
 }
 
-const halo = (ctx: Ctx, text: string, x: number, y: number) => {
+/** Text with an outline of the background, so a line behind it doesn't cross it out. */
+export const halo = (ctx: Ctx, text: string, x: number, y: number) => {
   ctx.strokeStyle = ink.surface
   ctx.lineWidth = 4
   ctx.lineJoin = 'round'
@@ -76,11 +77,11 @@ export function runMarks(model: Model): PlotMark[] {
     {
       type: 'draw',
       id: 'stops',
-      draw: (ctx, { x, y }) => {
+      draw: (ctx, { y }) => {
         ctx.strokeStyle = ink.grid
         ctx.lineWidth = 1
         if (apart(y) < 6) return // The axis has a line for each stop it names, and more would be a grey wash.
-        for (const stop of placed) line(ctx, [x(model.x[0]), y(stop.along!)], [x(model.x[1]), y(stop.along!)])
+        for (const stop of placed) line(ctx, [GUTTER, y(stop.along!)], [ctx.canvas.clientWidth, y(stop.along!)])
       },
     },
     ...stretches.slice(1).map((stretch, i): PlotMark => ({
@@ -181,7 +182,7 @@ function stopHighlight(model: Model, stop: Stop): PlotMark {
       const at = y(stop.along)
       ctx.strokeStyle = ink.selected
       ctx.lineWidth = 1
-      line(ctx, [x(model.x[0]), at], [x(model.x[1]), at])
+      line(ctx, [GUTTER, at], [ctx.canvas.clientWidth, at])
       ctx.textBaseline = 'bottom'
       if (stop.departed_at === null) {
         ctx.fillStyle = ink.text

@@ -48,16 +48,16 @@ const ONLY = {
 const right = { align: 'right' } as const
 
 const columns: Column<Found>[] = [
-  { key: 'stst', header: 'Trip', width: '84px', render: (r) => formatServiceTime(r.stst), sort: (r) => r.stst },
-  { key: 'rt', header: 'Route', width: '74px', render: (r) => r.rt, sort: (r) => r.rt },
-  { key: 'vid', header: 'Bus', width: '62px', render: (r) => r.vid, sort: (r) => r.vid },
-  { key: 'des', header: 'To', width: 'minmax(130px, 1fr)', render: (r) => r.des || MISSING, sort: (r) => r.des },
-  { key: 'pids', header: 'Pattern', width: '100px', render: (r) => r.pids, sort: (r) => r.pids },
-  { key: 'pings', header: 'Pings', width: '70px', ...right, render: (r) => formatNumber(r.pings), sort: (r) => r.pings },
+  { key: 'stst', header: 'Trip', width: '72px', render: (r) => formatServiceTime(r.stst), sort: (r) => r.stst },
+  { key: 'rt', header: 'Route', width: '62px', render: (r) => r.rt, sort: (r) => r.rt },
+  { key: 'vid', header: 'Bus', width: '52px', render: (r) => r.vid, sort: (r) => r.vid },
+  { key: 'des', header: 'To', width: 'minmax(90px, 1fr)', render: (r) => r.des || MISSING, sort: (r) => r.des },
+  { key: 'pids', header: 'Pattern', width: '82px', render: (r) => r.pids, sort: (r) => r.pids },
+  { key: 'pings', header: 'Pings', width: '62px', ...right, render: (r) => formatNumber(r.pings), sort: (r) => r.pings },
   {
     key: 'dropped',
     header: 'Dropped',
-    width: 'minmax(150px, 0.8fr)',
+    width: 'minmax(90px, 0.7fr)',
     ...right,
     render: (r) => (
       <span className="fact-mark">
@@ -74,8 +74,8 @@ const columns: Column<Found>[] = [
   },
   {
     key: 'bracket',
-    header: 'Max bracket',
-    width: '132px',
+    header: 'Bracket',
+    width: '106px',
     ...right,
     render: (r) => (
       <span className="fact-mark">
@@ -85,11 +85,11 @@ const columns: Column<Found>[] = [
     ),
     sort: (r) => r.max_bracket_s,
   },
-  { key: 'gap', header: 'Max silence', width: '126px', ...right, render: (r) => formatDuration(r.max_gap_s), sort: (r) => r.max_gap_s },
+  { key: 'gap', header: 'Silence', width: '90px', ...right, render: (r) => formatDuration(r.max_gap_s), sort: (r) => r.max_gap_s },
   {
     key: 'off',
-    header: 'Kept off line',
-    width: '110px',
+    header: 'Off line',
+    width: '78px',
     ...right,
     render: (r) => formatDistance(r.max_place_error_ft),
     sort: (r) => r.max_place_error_ft,
@@ -97,16 +97,16 @@ const columns: Column<Found>[] = [
   {
     key: 'coverage',
     header: 'Labelled',
-    width: '92px',
+    width: '84px',
     ...right,
     render: (r) => <span title={`${r.stops_labelled} of ${formatNumber(r.stops_expected)} stops`}>{formatPercent(r.coverage, 0)}</span>,
     sort: (r) => r.coverage,
   },
-  { key: 'withdrawn', header: 'Withdrawn', width: '104px', ...right, render: (r) => formatNumber(r.withdrawn), sort: (r) => r.withdrawn },
+  { key: 'withdrawn', header: 'Withdrawn', width: '88px', ...right, render: (r) => formatNumber(r.withdrawn), sort: (r) => r.withdrawn },
   {
     key: 'delay',
-    header: 'Median delay',
-    width: '126px',
+    header: 'Delay',
+    width: '106px',
     ...right,
     render: (r) => (
       <span className="fact-mark">
@@ -129,7 +129,7 @@ function FoundRuns({ table }: { table: ArrowTable }) {
   )
   const shown = useMemo(() => rows.filter(ONLY[only].test), [rows, only])
   return (
-    <div className={styles.finder}>
+    <div className={`${styles.finder} ${styles.tight}`}>
       <div className={styles.finderHead}>
         <Segmented
           label="Which runs"
@@ -145,7 +145,8 @@ function FoundRuns({ table }: { table: ArrowTable }) {
           onChange={(next) => set({ only: next })}
         />
         <p className="muted">
-          {rt ? '' : 'Every route. Pick one above to narrow it. '}Sort by a column to bring the suspicious runs up, then open one.
+          {rt ? '' : 'Every route. Pick one above to narrow it. '}Sort by a column to bring the suspicious runs up. Bracket, silence and off line
+          are a run’s worst, and delay is its median.
         </p>
       </div>
       {shown.length === 0 ? (
@@ -158,7 +159,7 @@ function FoundRuns({ table }: { table: ArrowTable }) {
           rowKey={(r) => `${r.vid}/${r.stst}`}
           sort={{ key: by, desc: !asc }}
           onSort={(next) => set({ by: next.key, asc: !next.desc }, { replace: true })}
-          onRow={(r) => navigate(runHref({ day, vid: r.vid, stst: r.stst }, r.rt, false))}
+          onRow={(r) => navigate(runHref({ day, vid: r.vid, stst: r.stst }, r.rt))}
         />
       )}
     </div>

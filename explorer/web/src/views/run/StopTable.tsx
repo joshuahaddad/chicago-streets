@@ -17,7 +17,7 @@ const columns: Column<Stop>[] = [
   {
     key: 'stop',
     header: 'Stop',
-    width: 'minmax(132px, 1fr)',
+    width: 'minmax(max(100px, 40cqw - 403px), 1fr)',
     render: (s) => (
       <span data-stop={stopKey(s)} title={`Stop ${s.stpid}, ${s.seq} on pattern ${s.pid}`} className={isLabelled(s) ? undefined : 'muted'}>
         {s.stpnm}
@@ -30,7 +30,7 @@ const columns: Column<Stop>[] = [
   {
     key: 'departed',
     header: 'Departed',
-    width: '72px',
+    width: '68px',
     align: 'right',
     render: (s) =>
       s.departed_at === null ? <span className="muted">no label</span> : <Value stop={s}>{clock(s.departed_at)}</Value>,
@@ -38,7 +38,7 @@ const columns: Column<Stop>[] = [
   {
     key: 'delay',
     header: 'Delay',
-    width: '104px',
+    width: '102px',
     align: 'right',
     render: (s) =>
       s.withdrawn ? (
@@ -52,7 +52,7 @@ const columns: Column<Stop>[] = [
   {
     key: 'bracket',
     header: 'Bracket',
-    width: '90px',
+    width: '88px',
     align: 'right',
     render: (s) => (
       <span className="fact-mark">

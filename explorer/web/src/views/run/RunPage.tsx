@@ -16,11 +16,13 @@ import { Link } from '@/ui/Link'
 import { View } from '@/ui/View'
 import { Segmented } from '@/ui/controls'
 import { DroppedList } from './DroppedList'
+import { ForecastBar } from './Forecasts'
+import { type Forecast, placeForecasts } from './forecast'
 import { type Pointed, RunChart } from './RunChart'
 import { RunMap } from './RunMap'
 import { StopTable } from './StopTable'
 import { FAR_OFF_FT, LONG_S, type Model, type NearRun, type Ping, type RunAnswer, type Stop, isLabelled, modelOf, pingNear, stopKey } from './model'
-import { runApi, runHref, runParams } from './params'
+import { FIRST_CTA_DAY, runApi, runHref, runParams } from './params'
 import styles from './run.module.css'
 
 function Step({ href, label, children }: { href: string | undefined; label: string; children: ReactNode }) {
@@ -41,13 +43,15 @@ const busLabel = (r: NearRun | undefined) => (r ? `Route ${r.rt} at ${formatServ
 function Neighbours({ run }: { run: RunId }) {
   const near = useApi(runApi.near(run))
   const withPanel = useSelection()?.type === 'run'
+  const [{ cta }] = useUrlState(runParams)
   if (!near.data || near.stale) return null
   const { bus, trip } = near.data
   const inDay = bus.findIndex((r) => r.stst === run.stst)
   const others = trip.filter((r) => r.day !== run.day)
+  const days = new Set(others.map((r) => r.day)).size
   const before = others.findLast((r) => r.day < run.day)
   const after = others.find((r) => r.day > run.day)
-  const href = (r: NearRun | undefined, day = run.day) => r && runHref({ day, vid: r.vid, stst: r.stst }, r.rt, withPanel)
+  const href = (r: NearRun | undefined, day = run.day) => r && runHref({ day, vid: r.vid, stst: r.stst }, r.rt, { withPanel, cta })
   return (
     <>
       <span className={styles.steps}>
@@ -63,7 +67,7 @@ function Neighbours({ run }: { run: RunId }) {
         <Step href={before && href(before, before.day)} label={before ? `Same trip, ${formatDay(before.day)}, bus ${before.vid}` : ''}>
           <ChevronLeft size={15} aria-hidden />
         </Step>
-        {others.length > 0 ? `Same trip, ${new Set(others.map((r) => r.day)).size} other days` : 'Trip on no other day'}
+        {days > 0 ? `Same trip, ${days} other ${days === 1 ? 'day' : 'days'}` : 'Trip on no other day'}
         <Step href={after && href(after, after.day)} label={after ? `Same trip, ${formatDay(after.day)}, bus ${after.vid}` : ''}>
           <ChevronRight size={15} aria-hidden />
         </Step>
@@ -182,7 +186,7 @@ const countVerdicts = (pings: Ping[]) =>
 
 function RunBody({ run, answer }: { run: RunId; answer: RunAnswer }) {
   const model = useMemo(() => modelOf(answer), [answer])
-  const [{ ping: pingAt, stop: stopAt, list, x, y, cam }, set] = useUrlState(runParams)
+  const [{ ping: pingAt, stop: stopAt, list, x, y, cam, cta, ask }, set] = useUrlState(runParams)
   const [pointed, setPointed] = useState<Pointed & { from: 'chart' | 'map' | 'list' }>()
 
   const ping = useMemo(() => model.pings.find((p) => p.tmstmp === pingAt), [model, pingAt])
@@ -220,6 +224,12 @@ function RunBody({ run, answer }: { run: RunId; answer: RunAnswer }) {
     })
   }
 
+  const answered = useApi(cta ? runApi.cta(run) : null)
+  const forecasts = useMemo(() => (answered.data ? placeForecasts(model, answered.data) : undefined), [model, answered.data])
+  const halfway = (model.run.first_ping + model.run.last_ping) / 2
+  const chosen = forecasts && (forecasts.find((f) => f.made_at === ask) ?? forecasts.findLast((f) => f.made_at <= halfway) ?? forecasts[0])
+  const choose = useCallback((f: Forecast) => set({ ask: f.made_at }, { replace: true }), [set])
+
   const t = pointed && Number.isFinite(pointed.t) ? pointed.t : undefined
   const elsewhere = pointed && pointed.from !== 'chart' ? pointed : undefined
   const counts = useMemo(() => countVerdicts(model.pings), [model])
@@ -236,16 +246,38 @@ function RunBody({ run, answer }: { run: RunId; answer: RunAnswer }) {
       <div className={styles.columns}>
         <div className={styles.main}>
           <Pinned run={run} ping={ping} stop={ping ? undefined : stop} onClear={() => pin({})} />
+          {answered.error && (
+            <p className={styles.forecasts} role="alert">
+              {answered.error.message}
+            </p>
+          )}
+          {forecasts && <ForecastBar forecasts={forecasts} chosen={chosen} onChoose={choose} />}
           <div className={styles.legends}>
             <VerdictLegend counts={counts} />
-            <ul>
-            <Key label="Schedule" d="M1 13 L15 3" dash="2 3" color={ink.muted} />
-            <Key label="Departure" d="M8 3 V13" color={ink.text} />
-            {model.run.withdrawn > 0 && <Key label="Withdrawn" d="M5.5 3 h5 v10 h-5 Z" color={ink.muted} />}
-          </ul>
-            <Legend title="Bracket" items={bracketSteps.map((s) => ({ ...s, shape: 'line' }))} />
+            {!forecasts && (
+              <>
+                <ul>
+                  <Key label="Schedule" d="M1 13 L15 3" dash="2 3" color={ink.muted} />
+                  <Key label="Departure" d="M8 3 V13" color={ink.text} />
+                  {model.run.withdrawn > 0 && <Key label="Withdrawn" d="M5.5 3 h5 v10 h-5 Z" color={ink.muted} />}
+                </ul>
+                <Legend title="Bracket" items={bracketSteps.map((s) => ({ ...s, shape: 'line' }))} />
+              </>
+            )}
           </div>
-          <RunChart model={model} view={view} onView={setView} pings={pings} stops={stops} cursor={t} onPoint={onChart} onPin={pin} />
+          <RunChart
+            model={model}
+            view={view}
+            onView={setView}
+            pings={pings}
+            stops={stops}
+            cursor={t}
+            onPoint={onChart}
+            onPin={pin}
+            forecasts={forecasts}
+            chosen={chosen}
+            onChoose={choose}
+          />
         </div>
         <div className={styles.side}>
           <RunMap
@@ -282,6 +314,25 @@ function RunBody({ run, answer }: { run: RunId; answer: RunAnswer }) {
   )
 }
 
+/** Loads and shows CTA's forecasts for the run, which are read from the database only when asked for. */
+function CtaButton({ run }: { run: RunId }) {
+  const [{ cta }, set] = useUrlState(runParams)
+  const { status } = useApi(cta ? runApi.cta(run) : null)
+  const none = run.day < FIRST_CTA_DAY
+  return (
+    <button
+      type="button"
+      className="btn"
+      aria-pressed={cta}
+      disabled={none && !cta}
+      title={none ? `CTA’s predictions are stored from ${FIRST_CTA_DAY}` : undefined}
+      onClick={() => set({ cta: !cta, ask: undefined, x: undefined, y: undefined })}
+    >
+      {cta ? (status === 'loading' ? 'Loading CTA preds…' : 'Hide CTA preds') : 'Show CTA preds'}
+    </button>
+  )
+}
+
 export function RunPage({ run }: { run: RunId }) {
   const answer = useApi(runApi.run(run), { keep: false })
   const row = answer.data?.run
@@ -304,8 +355,8 @@ export function RunPage({ run }: { run: RunId }) {
               </span>
             )}
           </h2>
-          <span className="spacer" />
           <Neighbours run={run} />
+          <CtaButton run={run} />
           <FlagButton target={{ type: 'run', id: formatRunId(run) }} label="Flag run" />
         </>
       }

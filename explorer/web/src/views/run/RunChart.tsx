@@ -1,12 +1,16 @@
-import { type ReactNode, memo, useMemo } from 'react'
+import { memo, useMemo } from 'react'
 import { Plot, type PlotHit, type PlotMark, type PlotView } from '@/chart/Plot'
 import { formatDelay, formatDuration, formatSpeed } from '@/lib/format'
 import { formatClock } from '@/lib/time'
 import { bracketColor, delayColor, speedColor, verdictStyle } from '@/lib/tokens'
 import { TooltipRows } from '@/ui/Tooltip'
+import { ForecastTip, chosenForecast, forecastOf, otherForecasts } from './Forecasts'
+import type { Forecast } from './forecast'
 import styles from './run.module.css'
 import { GUTTER, highlightMarks, runMarks } from './marks'
 import { type Model, type Ping, type Stop, isLabelled } from './model'
+
+const LABEL_MARKS = ['brackets', 'labels', 'departures', 'schedule']
 
 export type Pointed = { t: number; ping?: Ping | undefined; stop?: Stop | undefined }
 
@@ -47,21 +51,34 @@ type Props = {
   cursor: number | undefined
   onPoint: (pointed: Pointed | undefined) => void
   onPin: (pin: { ping?: Ping | undefined; stop?: Stop | undefined }) => void
-  extra?: PlotMark[]
-  extraTip?: (hit: PlotHit) => ReactNode
-  onExtra?: (hit: PlotHit) => void
+  /** CTA's forecasts, which take the place of the labels' own marks. */
+  forecasts: Forecast[] | undefined
+  chosen: Forecast | undefined
+  onChoose: (forecast: Forecast) => void
 }
 
 /** Distance along the run against time, with the speed between kept pings under it. */
 export const RunChart = memo(function RunChart(props: Props) {
-  const { model, view, onView, pings, stops, cursor, onPoint, onPin, extra, extraTip, onExtra } = props
+  const { model, view, onView, pings, stops, cursor, onPoint, onPin, forecasts, chosen, onChoose } = props
   const base = useMemo(() => runMarks(model), [model])
   const [pinnedPing, pointedPing] = pings
   const [pinnedStop, pointedStop] = stops
   const marks = useMemo(
-    () => [...base, ...(extra ?? []), ...highlightMarks(model, [pinnedPing, pointedPing], [pinnedStop, pointedStop])],
-    [base, extra, model, pinnedPing, pointedPing, pinnedStop, pointedStop],
+    () => [
+      ...(forecasts ? [
+            ...otherForecasts(forecasts, chosen),
+            ...base.filter((m) => !LABEL_MARKS.includes(m.id)),
+            ...chosenForecast(forecasts, chosen),
+          ] : base),
+      ...highlightMarks(model, [pinnedPing, pointedPing], [pinnedStop, pointedStop]),
+    ],
+    [base, forecasts, chosen, model, pinnedPing, pointedPing, pinnedStop, pointedStop],
   )
+  const times = useMemo<[number, number]>(() => {
+    const [from, to] = model.x
+    const xs = (forecasts ?? []).flatMap((f) => f.x)
+    return xs.length === 0 ? model.x : [Math.min(from, ...xs) - 30, Math.max(to, ...xs) + 30]
+  }, [model, forecasts])
 
   const fastest = Math.max(40, ...model.kept.map((p) => p.speed_mph ?? 0))
   const speeds = useMemo<PlotMark[]>(
@@ -90,7 +107,7 @@ export const RunChart = memo(function RunChart(props: Props) {
   })
   const hover = (hit: PlotHit | null, at: { x: number } | null) => {
     if (!at) return onPoint(undefined)
-    onPoint({ t: hit && !hit.id.startsWith('ask') ? hit.x : at.x, ...things(hit) })
+    onPoint({ t: hit?.x ?? at.x, ...things(hit) })
   }
   const stopTicks = model.stops.flatMap((s) => (s.along === null ? [] : [{ value: s.along, label: s.stpnm }]))
   const under = cursor === undefined ? undefined : model.kept.find((p) => model.sec(p.tmstmp) >= cursor)
@@ -102,7 +119,7 @@ export const RunChart = memo(function RunChart(props: Props) {
           label="Distance along the run against time"
           zoom="xy"
           gutter={GUTTER}
-          x={{ domain: model.x, kind: 'service-time' }}
+          x={{ domain: times, kind: 'service-time' }}
           y={{
             domain: model.y,
             kind: 'distance',
@@ -114,11 +131,17 @@ export const RunChart = memo(function RunChart(props: Props) {
           onView={onView}
           cursor={cursor}
           onHover={hover}
-          onClick={(hit) => (hit?.id.startsWith('ask') ? onExtra?.(hit) : onPin(things(hit)))}
+          onClick={(hit) => {
+            const found = hit && forecasts && forecastOf(forecasts, hit)
+            if (found) onChoose(found.forecast)
+            else onPin(things(hit))
+          }}
           tooltip={(hit) => {
             const { ping, stop } = things(hit)
             if (ping) return <PingTip ping={ping} />
-            return stop ? <StopTip stop={stop} /> : extraTip?.(hit)
+            if (stop) return <StopTip stop={stop} />
+            const found = forecasts && forecastOf(forecasts, hit)
+            return found && <ForecastTip {...found} />
           }}
         />
       </div>
@@ -127,13 +150,13 @@ export const RunChart = memo(function RunChart(props: Props) {
           label="Speed between kept pings against time"
           zoom="none"
           gutter={GUTTER}
-          x={{ domain: model.x, kind: 'service-time' }}
+          x={{ domain: times, kind: 'service-time' }}
           y={{
             domain: [0, fastest],
             label: `mph between kept pings${under ? `: ${formatSpeed(under.speed_mph)} here` : ''}`,
           }}
           marks={speeds}
-          view={{ x: view?.x ?? model.x, y: [0, fastest] }}
+          view={{ x: view?.x ?? times, y: [0, fastest] }}
           onView={() => undefined}
           cursor={cursor}
           onHover={hover}

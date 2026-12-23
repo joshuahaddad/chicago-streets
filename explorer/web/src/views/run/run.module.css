@@ -1,4 +1,9 @@
 .title {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 14px;
   font-weight: 600;
 }
@@ -48,7 +53,7 @@
 .columns {
   flex: 1;
   display: grid;
-  grid-template: minmax(0, 1fr) / minmax(0, 1.5fr) minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) / minmax(0, 1.5fr) minmax(504px, 1fr);
   min-height: 0;
 }
 
@@ -87,6 +92,8 @@
   font-size: 12px;
 }
 
+.tight :global(.table-head > div),
+.tight :global(.table-row > div),
 .list :global(.table-head > div),
 .list :global(.table-row > div) {
   padding: 0 5px;
@@ -154,6 +161,26 @@ button.fact:hover {
 
 .pinned svg {
   vertical-align: -1px;
+}
+
+.forecasts {
+  margin: 6px 12px 0;
+  padding: 6px 8px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius);
+  font-size: 12px;
+}
+
+.forecasts p {
+  margin-top: 4px;
+  color: var(--text-muted);
+}
+
+.forecastHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
 }
 
 .legends {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { medianMiss, placeForecasts } from './forecast.ts'
 import { type Ping, type RunAnswer, busAt, droppedGroups, modelOf, pingNear, placeOn } from './model.ts'
 
 const DAY = '2026-12-17'
@@ -41,4 +42,19 @@ test('silences, and the nearest ping within a minute, count every ping', () => {
 
 test('dropped pings in a row with one verdict are one group', () => {
   assert.deepEqual(droppedGroups(pings).map((g) => [g.verdict, g.pings.length]), [['before_start', 1], ['backward', 2]])
+})
+
+test('a forecast puts a stop the bus passes twice at the pass its distance from the bus gives', () => {
+  const twice = [...points, { ...points[1]!, seq: 4, pdist: 5000 }]
+  const looped = modelOf({ day: DAY, run: {} as RunAnswer['run'], stretches: [{ ...stretch, points: twice }], pings, stops: [] })
+  const predicted = (stpid: string, minutes: number, feet_away: number) => ({
+    stpid,
+    feet_away,
+    at: START + minutes * 60_000,
+    kind: 'arrival' as const,
+  })
+  const stops = [predicted('S2', 2, 2900), predicted('S1', 3, 900), predicted('S1', 5, 4900)]
+  const [forecast] = placeForecasts(looped, { asks: [{ made_at: START, cta_at: START, delayed: false, stops }] })
+  assert.deepEqual(forecast!.y, [100, 1000, 3000, 5000])
+  assert.equal(medianMiss([forecast!], 0, 31), undefined)
 })

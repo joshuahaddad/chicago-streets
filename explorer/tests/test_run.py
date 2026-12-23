@@ -1,7 +1,8 @@
 """The Run view's endpoints on small made-up runs: the layout, the reasons in words, and each stop's label."""
 
 import json
-from datetime import UTC, date
+import shutil
+from datetime import UTC, date, timedelta
 
 import polars as pl
 import pyarrow as pa
@@ -13,6 +14,7 @@ from explorer.server.export.day import LABEL_COLUMNS, PING_COLUMNS, RUN, summari
 from explorer.server.export.judge import judge
 from explorer.server.lines import fill_points, lines, place_errors
 from explorer.server.settings import Settings
+from explorer.server.views.run import asks
 from explorer.tests.made_up import HOME, PATTERNS, T0, V1, VERSIONS, ping, stops
 from explorer.tests.test_export import frame
 
@@ -222,6 +224,37 @@ def test_find_counts_what_was_dropped_and_leaves_out_what_was_only_early(client)
     assert len(found("")) == 6
     assert {r["vid"] for r in found("&pid=3")} == {"8"}
     assert found("&rt=10") == []
+
+
+def prediction(made, stop, at, typ="A", *, delayed=False):
+    """A row of the predictions query: asked `made` seconds after T0, for `at` seconds after it."""
+    asked = {"made_at": T0 + timedelta(seconds=made), "cta_at": ms(made - 10)}
+    return asked | {"stpid": stop, "at": ms(at), "typ": typ, "feet_away": 500, "delayed": delayed}
+
+
+def test_predictions_are_one_forecast_a_request():
+    rows = [prediction(0, "S1", 60, "D"), prediction(0, "S2", 90, delayed=True), prediction(180, "S2", 200)]
+
+    first, second = asks(rows)
+    assert (first["made_at"], first["cta_at"], first["delayed"]) == (ms(0), ms(-10), True)
+    assert [(s["stpid"], s["at"], s["kind"]) for s in first["stops"]] == [
+        ("S1", ms(60), "departure"),
+        ("S2", ms(90), "arrival"),
+    ]
+    assert (second["delayed"], len(second["stops"])) == (False, 1)
+
+
+def test_ctas_predictions_need_a_stored_day_and_a_database(client, data, tmp_path):
+    early = client.get(f"/api/run/{DAY}/7/1/cta")
+    assert (early.status_code, early.json()["detail"]) == (404, "CTA's predictions are stored from 2026-12-19")
+
+    shutil.copytree(data / f"day={DAY}", data / "day=2026-12-19")
+    assert client.get("/api/run/2026-12-19/7/9/cta").status_code == 404
+    assert "DATABASE_URL isn't set" in client.get("/api/run/2026-12-19/7/1/cta").json()["detail"]
+
+    nowhere = Settings(data_dir=data, database_url="postgresql://someone:hidden@127.0.0.1:1/none")
+    unreachable = TestClient(create_app(nowhere, web=tmp_path / "dist")).get("/api/run/2026-12-19/7/1/cta")
+    assert (unreachable.status_code, unreachable.json()) == (503, {"detail": "Postgres can't be reached"})
 
 
 def test_a_run_that_isnt_there_is_a_404(client):
