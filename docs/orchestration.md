@@ -5,6 +5,7 @@ Dagster builds what is derived from the ingested tables. Each derived dataset is
 | Asset | Partition | Builds | When |
 |---|---|---|---|
 | `departure_seen` | service day (`stsd`), from 2026-12-04 | [`labels/departure_seen.py`](../src/chicago_streets/labels/departure_seen.py) `rebuild_day`: the day's rows in `departure_seen`, replaced in one transaction. About 19 minutes for a weekday. | 07:30 Chicago time, for the day that ended at the last midnight |
+| `run_trip` | the same | [`labels/run_trip.py`](../src/chicago_streets/labels/run_trip.py) `rebuild_day`: the day's rows in `run_trip`, replaced in one transaction. | the same |
 
 A departure's label is its newest row in `departure_seen`, unless that row withdraws it ([note 0008](design/0008-known-facts.md)). [`datasets/labels.py`](../src/chicago_streets/datasets/labels.py) reads it there, so building a day of the table builds its labels.
 
@@ -32,7 +33,7 @@ docker compose build dagster-code
 docker compose up -d dagster-db dagster-code dagster-webserver dagster-daemon
 ```
 
-The schedule is on from the first start. To build one service day, or a range, open the `departure_seen` asset in the UI and choose *Materialize*, or:
+Each asset has its own job, `<asset>_daily`, and schedule, on from the first start. To build one service day, or a range, open the asset in the UI and choose *Materialize*, or launch its job:
 
 ```bash
 docker compose exec dagster-webserver dagster job launch -w /app/deploy/dagster/workspace.yaml \

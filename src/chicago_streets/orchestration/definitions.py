@@ -1,9 +1,9 @@
 """Dagster's definitions (`defs`): the assets, the jobs and schedules that build them, and their resources.
 
-`departure_seen` is note 0008's table as an asset with one partition per service day (`stsd`). Materializing a
-partition is `rebuild_day`: it replaces that day in one transaction, so a retry or a second run is safe. The
-schedule builds each day once its positions are all in. Labels are read from the table (`datasets.labels`), so
-they are built with it.
+`departure_seen` and `run_trip` are note 0008's tables, each an asset with one partition per service day
+(`stsd`). Materializing a partition is the table's `rebuild_day`: it replaces that day in one transaction, so a
+retry or a second run is safe. Each has its own job and schedule, which builds a day once its positions are all
+in. Labels are read from `departure_seen` (`datasets.labels`), so they are built with it.
 
 The code server is started with `-m chicago_streets.orchestration.definitions`.
 """
@@ -16,6 +16,7 @@ import psycopg
 
 from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.labels import departure_seen as departures
+from chicago_streets.labels import run_trip as trips
 
 CHICAGO = "America/Chicago"
 # The first service day with positions.
@@ -51,18 +52,28 @@ def departure_seen(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.
     return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
 
 
-departure_seen_job = dg.define_asset_job("departure_seen_daily", selection=[departure_seen])
+@dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="labels", kinds={"postgres"})
+def run_trip(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
+    """Each run's trip in each feed covering its day (note 0008): one service day a partition."""
+    with postgres.connect() as conn:
+        result = trips.rebuild_day(conn, date.fromisoformat(context.partition_key))
+    return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
+
+
+ASSETS = [departure_seen, run_trip]
+# One job an asset, named `<asset>_daily`, so a day of one table is built without the other.
+JOBS = [dg.define_asset_job(f"{asset.key.to_user_string()}_daily", selection=[asset]) for asset in ASSETS]
 # Each tick builds the service day that ended at the last midnight. On from the first deploy, not by hand.
-departure_seen_schedule = dg.build_schedule_from_partitioned_job(
-    departure_seen_job,
-    hour_of_day=BUILD_HOUR,
-    minute_of_hour=BUILD_MINUTE,
-    default_status=dg.DefaultScheduleStatus.RUNNING,
-)
+SCHEDULES = [
+    dg.build_schedule_from_partitioned_job(
+        job, hour_of_day=BUILD_HOUR, minute_of_hour=BUILD_MINUTE, default_status=dg.DefaultScheduleStatus.RUNNING
+    )
+    for job in JOBS
+]
 
 defs = dg.Definitions(
-    assets=[departure_seen],
-    jobs=[departure_seen_job],
-    schedules=[departure_seen_schedule],
+    assets=ASSETS,
+    jobs=JOBS,
+    schedules=SCHEDULES,
     resources={"postgres": Postgres(url=dg.EnvVar(DATABASE_URL_VARIABLE))},
 )
