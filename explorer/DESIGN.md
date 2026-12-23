@@ -52,6 +52,14 @@ Every view's whole state is in its URL, so any view can be linked, flagged and s
 
 Clicking a bus, stop or pattern anywhere opens the same details panel on the right. It links to that thing in the other views.
 
+### CTA's predictions
+
+The Run view has a "Show CTA preds" button. It draws each of CTA's forecasts as a line over the bus's real path on the distance and time chart, with one forecast selected. `GET /api/run/{stsd}/{vid}/{stst}/cta` reads them from Postgres when asked, the only read of it outside Live. It gives `{asks: [{made_at, cta_at, delayed, stops: [{stpid, at, kind, feet_away}]}]}`, and a 404 for a day before 2026-12-19.
+
+The chart's caption says what the lines can't show: they end at 30 minutes or at the second-last stop because CTA's forecast does, CTA's times are arrivals where a label is a departure, and before a trip starts the first stop's time is usually the timetable's.
+
+A second bus on the map for CTA's forecast was tried and left out. Drawn from the newest forecast it is never more than about 3 minutes old, so CTA nearly always looks right.
+
 ## Who owns what
 
 Each view owns `explorer/server/views/<view>.py` and `explorer/web/src/views/<view>/`, and edits nothing else. The shell registers all of them from the start, so no view has to touch a shared file.
