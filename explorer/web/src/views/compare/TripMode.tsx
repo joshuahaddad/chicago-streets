@@ -6,6 +6,7 @@ import { formatDelay, formatDistance, formatDuration } from '@/lib/format'
 import { select, useSelection } from '@/lib/selection'
 import { formatDay, formatServiceTime, fromServiceSeconds } from '@/lib/time'
 import { heatRamp, ink, seriesColors } from '@/lib/tokens'
+import { ApiError } from '@/lib/query'
 import { useApi } from '@/lib/useApi'
 import { useUrlState } from '@/lib/useUrlState'
 import { Empty, ErrorState, Loading } from '@/ui/Async'
@@ -58,13 +59,13 @@ export function TripMode({ days, modes, rt, pid }: Props) {
   // The trip with most days behind it, and of those the one that varied most.
   const best = useMemo(() => trips.data?.toSorted((a, b) => b.days - a.days || b.spread_s - a.spread_s)[0]?.stst, [trips.data])
   const stst = wanted ?? best
-  const runs = useApi(stst === undefined ? null : arrow(`/api/compare/trip/${pid}/${stst}`, { rt }))
+  const runs = useApi(stst === undefined ? null : arrow(`/api/compare/trip/${pid}/${stst}`, { rt }), { keep: false })
 
   const picker = trips.data && (
     <Combobox
       label="Trip at"
       placeholder="Pick a start"
-      value={stst}
+      value={trips.data.some((t) => t.stst === stst) ? stst : undefined}
       options={trips.data.map((t) => ({
         value: t.stst,
         label: formatServiceTime(t.stst),
@@ -73,17 +74,15 @@ export function TripMode({ days, modes, rt, pid }: Props) {
       onChange={(start) => set({ start })}
     />
   )
-  const failed = [road, trips, runs].find((r) => r.error)
-  if (failed) {
-    return (
-      <View toolbar={<>{modes}{picker}</>}>
-        <ErrorState error={failed.error!} onRetry={failed.reload} />
-      </View>
-    )
+  const toolbar = <>{modes}{picker}</>
+  if (stst !== undefined && runs.error instanceof ApiError && runs.error.status === 404) {
+    return <View toolbar={toolbar}><Empty title={`No bus started this pattern at ${formatServiceTime(stst)}`}>Pick another start above.</Empty></View>
   }
-  if (!road.data || !trips.data || (stst !== undefined && !runs.data)) return <View toolbar={modes}><Loading label="Loading the trip" /></View>
+  const failed = [road, trips, runs].find((r) => r.error)
+  if (failed) return <View toolbar={toolbar}><ErrorState error={failed.error!} onRetry={failed.reload} /></View>
+  if (!road.data || !trips.data || (stst !== undefined && !runs.data)) return <View toolbar={toolbar}><Loading label="Loading the trip" /></View>
   if (stst === undefined || !runs.data) return <View toolbar={modes}><Empty title="No trip of this pattern was timed end to end" /></View>
-  return <Trip days={days} toolbar={<>{modes}{picker}</>} road={road.data} table={runs.data} stst={stst} />
+  return <Trip days={days} toolbar={toolbar} road={road.data} table={runs.data} stst={stst} />
 }
 
 type Row = { run: TripRun; first: number; last: number; off: number }
@@ -204,8 +203,10 @@ function Trip({ days, toolbar, road, table, stst }: { days: CompareDay[]; toolba
         <b>
           The {formatServiceTime(stst)} on route {road.rt} {road.rtdir.toLowerCase()}
         </b>
-        , matched on route, pattern {road.pid}, start time and the timetable at every stop.{' '}
-        {timetable ? `${timetable.days.length} ${timetable.days.length === 1 ? 'day is' : 'days are'} the same trip. ` : 'None of its runs matched a scheduled trip, so the days can’t be checked for one timetable. '}
+        , matched on route, pattern {road.pid}{timetable ? ', start time and the timetable at every stop' : ' and start time'}.{' '}
+        {timetable
+          ? `${timetable.days.length} ${timetable.days.length === 1 ? 'day is' : 'days are'} the same trip. `
+          : 'None of its runs matched a scheduled trip, so nothing says that the days had one timetable. '}
         {rest.length > 0 && `Left out, because a bus starts then on another timetable: ${rest.map((t) => dayList(t.days)).join('; ')}. `}
         {timetable && unknown.length > 0 && `Left out, with no scheduled trip matched: ${dayList(unknown)}.`}
       </p>
@@ -219,7 +220,7 @@ function Trip({ days, toolbar, road, table, stst }: { days: CompareDay[]; toolba
                 ...(picked ? [{ label: formatDay(picked.run.day), color: ink.selected, shape: 'line' as const }] : []),
                 ...(odd && odd !== picked ? [{ label: `${formatDay(odd.run.day)}, farthest from the usual`, color: ODD_COLOR, shape: 'line' as const }] : []),
                 { label: 'the other days', color: heatRamp[3], shape: 'line' },
-                { label: '- - the timetable', color: ink.text, shape: 'line' },
+                ...(timetable ? [{ label: 'the timetable', color: ink.text, shape: 'dashes' as const }] : []),
               ]}
             />
           }

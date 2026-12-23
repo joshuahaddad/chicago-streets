@@ -30,8 +30,8 @@ export function StopMode({ days, modes, rt, pid }: Props) {
   const pattern = useApi(pid ? api.pattern(pid) : null)
   const stops = useMemo(() => pattern.data?.points.filter((p) => p.typ === 'S') ?? [], [pattern.data])
   const stpid = state.stop ?? (selection?.type === 'stop' ? selection.stpid : (stops[Math.floor(stops.length / 2)]?.stpid ?? undefined))
-  const info = useApi(stpid ? json<StopInfo>(`/api/compare/stop/${encodeURIComponent(stpid)}`, { rt }) : null)
-  const table = useApi(info.data && stpid ? arrow(`/api/compare/stop/${encodeURIComponent(info.data.stpid)}/departures`, { rt: info.data.rt }) : null)
+  const info = useApi(stpid ? json<StopInfo>(`/api/compare/stop/${encodeURIComponent(stpid)}`, { rt }) : null, { keep: false })
+  const table = useApi(info.data && stpid ? arrow(`/api/compare/stop/${encodeURIComponent(info.data.stpid)}/departures`, { rt: info.data.rt }) : null, { keep: false })
   const options = useMemo(() => {
     const seen = new Set<string>()
     return stops.flatMap((s) => {
@@ -63,8 +63,10 @@ function Stop({ days, toolbar, info, table }: { days: CompareDay[]; toolbar: Rea
     const stst = numbers(table, 'stst')
     const at = numbers(table, 'left')
     const delay = numbers(table, 'delay_s')
-    return Array.from(day, (d, i) => {
-      const row = rowOf.get(d!)!
+    return [...day].flatMap((d, i) => {
+      const row = rowOf.get(d!)
+      // A day exported since the list of days was read.
+      if (row === undefined) return []
       return { day: d!, row, kind: days[row]!.kind, vid: vid[i]!, stst: stst[i]!, t: toServiceSeconds(d!, at[i]!), delay: delay[i]! }
     })
   }, [table, days])
