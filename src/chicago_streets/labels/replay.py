@@ -1,6 +1,6 @@
 """A run's departures as each new piece of data revealed them: note 0008's replay, as pure functions.
 
-`labels.arrivals.label_run` gives a run's departures from all of its pings. Here the same labeller is given only
+`labels.labeller.label_run` gives a run's departures from all of its pings. Here the same labeller is given only
 what was known at a time: the pings committed by then (`Committed.known_at`, the row's `inserted_at`), each on
 the pattern version known by then (`version_at`). `known_events` is that for one time. `replay` steps through
 every time an input of the run changed and gives a `Seen` for each departure that appeared, changed or
@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from chicago_streets.labels.arrivals import PatternKey, Ping, Stop, StopEvent, label_run
+from chicago_streets.labels.labeller import PatternKey, Ping, Stop, StopEvent, label_run
 
 
 @dataclass(frozen=True, kw_only=True)

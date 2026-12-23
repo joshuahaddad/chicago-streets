@@ -16,7 +16,7 @@ from datetime import date
 import psycopg
 
 from chicago_streets.ingest.gtfs.schedule import stop_time_utc
-from chicago_streets.labels.arrivals import WINDOW, PatternFetches, read_patterns
+from chicago_streets.labels.labeller import WINDOW, PatternFetches, read_patterns
 from chicago_streets.labels.replay import Committed, Seen, Version, replay
 
 POSITIONS = """

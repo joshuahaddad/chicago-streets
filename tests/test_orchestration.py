@@ -7,8 +7,8 @@ from zoneinfo import ZoneInfo
 import dagster as dg
 import psycopg
 import pytest
-from test_arrivals import DAY, PID, fetch, run_positions
 from test_gtfs_schedule import load_tied
+from test_labeller import DAY, PID, fetch, run_positions
 from test_run_trip import ping
 
 from chicago_streets.orchestration.definitions import Postgres, defs, departure_seen, run_trip, service_days

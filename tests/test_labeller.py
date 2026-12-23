@@ -1,7 +1,7 @@
-"""Tests for chicago_streets.labels.arrivals: stop departures from positions (note 0005), and the `arrivals`
-labels a rebuilt day gives.
+"""Tests for chicago_streets.labels.labeller: stop departures from positions (note 0005), and the labels a
+rebuilt day gives.
 
-Every pattern and ping here is made up. The tests on a recorded day are in test_arrivals_recorded.py.
+Every pattern and ping here is made up. The tests on a recorded day are in test_labeller_recorded.py.
 """
 
 import json
@@ -18,8 +18,8 @@ from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.ingest.bus_tracker.pattern_store import write_request
 from chicago_streets.ingest.bus_tracker.patterns import Pattern
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
-from chicago_streets.labels.arrivals import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, placed
 from chicago_streets.labels.departure_seen import rebuild_day
+from chicago_streets.labels.labeller import MAX_SPEED, STALE_GAP, Ping, Stop, label_run, placed
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.
 V1 = datetime(2026, 12, 1)  # A pattern version's first_seen.
