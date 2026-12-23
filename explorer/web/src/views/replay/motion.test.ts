@@ -66,6 +66,11 @@ test('a jump no bus can drive is not drawn as a drive', () => {
   near(at(t, 29), { lon: -87.7, lat: 41.88 })
 })
 
+test('a pdist that says a bus is miles from its ping is not moved along', () => {
+  const t = track([{ s: 0, pdist: 0, error: 9000 }, { s: 30, pdist: 3000 }])
+  assert.equal(pdistAt(t, 0, 15), 0)
+})
+
 test('without a pattern in common a bus goes straight', () => {
   const t = track([{ s: 0, pdist: 2640 }, { s: 40, pdist: 4640, line: Number.NaN }])
   const [a, b] = [at(t, 0), at(t, 40)]

@@ -15,7 +15,7 @@ import numpy as np
 import polars as pl
 from fastapi import APIRouter, Response
 
-from explorer.server.responses import arrow_response
+from explorer.server.responses import arrow_response, json_rows
 from explorer.server.store import Store, StoreDep
 
 router = APIRouter(prefix="/api/replay")
@@ -28,6 +28,9 @@ GONE_AFTER_S = 900
 # A run's last ping with more than this left of its pattern isn't the end of its trip.
 UNFINISHED_FT = 2640
 STEP_S = 60
+# A kept ping farther than this from where its pdist puts it: the labeller's own limit, which it only checks at a
+# trip's start.
+FAR_FT = 1500
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -150,6 +153,20 @@ def timeline(day: date, store: StoreDep, rt: str | None = None, pid: int | None 
     seconds = np.arange(first, last + STEP_S, STEP_S)
     reporting, quiet = count_at(pings.filter(*chosen(rt, pid)), seconds)
     return {"from": first, "to": int(seconds[-1]), "step": STEP_S, "reporting": reporting, "quiet": quiet}
+
+
+@router.get("/far/{day}")
+def far(day: date, store: StoreDep, rt: str | None = None, pid: int | None = None) -> list[dict[str, Any]]:
+    """The farthest kept ping of every run that has one over FAR_FT from its place on the line, by time."""
+    kept = pl.col("verdict").cast(pl.String) == "kept"
+    found = open_day(store, day).pings.lazy().filter(kept, pl.col("place_error_ft") > FAR_FT, *chosen(rt, pid))
+    farthest = found.sort("place_error_ft", descending=True).unique(["vid", "stst"], keep="first", maintain_order=True)
+    places = (pl.col("lat_e6") / 1e6).alias("lat"), (pl.col("lon_e6") / 1e6).alias("lon")
+    return json_rows(
+        farthest.sort("s", "vid")
+        .select(pl.col("vid", "rt").cast(pl.String), "stst", "s", "place_error_ft", *places)
+        .collect()
+    )
 
 
 @router.get("/pings/{day}")

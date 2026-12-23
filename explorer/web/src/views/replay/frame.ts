@@ -40,7 +40,7 @@ export function busAt(chunk: Chunk, lines: Lines, bus: number, s: number): Bus |
   const ping = pingAt(track, bus, s)
   if (ping < 0) return undefined
   const age = s - track.s[ping]!
-  if (age > track.shown[ping]!) return undefined
+  if (age >= track.shown[ping]!) return undefined
   const place: Place = { lon: 0, lat: 0 }
   placeAt(track, lines, ping, s, place)
   return {
@@ -54,7 +54,7 @@ export function busAt(chunk: Chunk, lines: Lines, bus: number, s: number): Bus |
     speed: speedAfter(chunk, ping),
     age,
     same: sameFor(track, bus, ping, s),
-    quiet: age > QUIET_AFTER_S,
+    quiet: age >= QUIET_AFTER_S,
     placeError: track.placeError[ping]!,
     pdist: pdistAt(track, ping, s),
     line: track.line[ping]!,
@@ -169,7 +169,7 @@ export function draw(frame: Frame, chunk: Chunk, lines: Lines, colors: Uint8Arra
   for (let bus = 0; bus < chunk.buses; bus++) {
     const i = pingAt(track, bus, s)
     const age = i < 0 ? 0 : s - track.s[i]!
-    if (i < 0 || age > track.shown[i]!) {
+    if (i < 0 || age >= track.shown[i]!) {
       frame.radius[bus] = 0
       paint(frame.fill, bus, 0, 0, 0, 0)
       paint(frame.line, bus, 0, 0, 0, 0)
@@ -179,7 +179,7 @@ export function draw(frame: Frame, chunk: Chunk, lines: Lines, colors: Uint8Arra
     placeAt(track, lines, i, s, place)
     frame.place[bus * 2] = place.lon
     frame.place[bus * 2 + 1] = place.lat
-    if (age > QUIET_AFTER_S) {
+    if (age >= QUIET_AFTER_S) {
       const left = 1 - (age - QUIET_AFTER_S) / Math.max(1, track.shown[i]! - QUIET_AFTER_S)
       frame.radius[bus] = 1
       paint(frame.fill, bus, 255, 255, 255, 90)

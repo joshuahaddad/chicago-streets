@@ -117,6 +117,21 @@ def test_a_stretch_brings_the_pings_it_needs_from_either_side(client):
     assert before == [("7", 0), ("7", 30), ("8", 0)]
 
 
+def test_each_run_far_off_its_line_is_listed_once_at_its_farthest_kept_ping(client, tmp_path):
+    path = tmp_path / f"day={DAY}" / "pings.parquet"
+    errors = pl.Series("place_error_ft", [1500.0, 2000.0, 3000.0, 0.0, 9000.0, 0.0, 9000.0])
+    verdicts = pl.Series("verdict", ["kept", "kept", "kept", "kept", "too_fast", "kept", "kept"])
+    write_parquet(pl.read_parquet(path).with_columns(errors, verdicts), path)
+
+    found = client.get(f"/api/replay/far/{DAY}").json()
+
+    assert [(r["vid"], r["stst"], r["s"] - NINE, r["place_error_ft"]) for r in found] == [
+        ("8", 1, 0, 9000),
+        ("7", 1, 600, 3000),
+    ]
+    assert [r["vid"] for r in client.get(f"/api/replay/far/{DAY}?rt=9").json()] == ["7"]
+
+
 def test_pings_are_filtered_by_routes_pattern_or_run(client):
     def found(query):
         return sorted({(r["vid"], r["stst"]) for r in rows(client, f"pings/{DAY}?{query}")})

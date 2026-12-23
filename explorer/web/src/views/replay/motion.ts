@@ -134,7 +134,7 @@ export function placeAt(track: Track, lines: Lines, i: number, s: number, out: P
 /** How far along its pattern a bus is at `s`. */
 export function pdistAt(track: Track, i: number, s: number): number {
   const here = track.pdist[i]!
-  if (track.mode[i] === HOLD || track.line[i] !== track.line[i + 1]) return here
+  if (track.mode[i] !== ALONG) return here
   return here + ((track.pdist[i + 1]! - here) * (s - track.s[i]!)) / (track.s[i + 1]! - track.s[i]!)
 }
 

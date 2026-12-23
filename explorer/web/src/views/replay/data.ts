@@ -9,10 +9,14 @@ export type Scope = { rt?: string; pid?: number | undefined }
 /** Buses at each minute of the day, as the map draws them: `from + i * step` in service seconds. */
 export type Timeline = { from: number; to: number; step: number; reporting: number[]; quiet: number[] }
 
+/** A run's kept ping that is farthest from where its pdist puts it, when that is over 1,500 ft. */
+export type Far = { vid: string; rt: string; stst: number; s: number; place_error_ft: number; lat: number; lon: number }
+
 export const HOUR_S = 3600
 
 export const replayApi = {
   timeline: (day: string, scope: Scope) => json<Timeline>(`/api/replay/timeline/${day}`, scope),
+  far: (day: string, scope: Scope) => json<Far[]>(`/api/replay/far/${day}`, scope),
   lines: (day: string, scope: Scope) => arrow(`/api/replay/lines/${day}`, scope),
   /** The whole city comes an hour at a time, and a chosen route or pattern a day at a time. */
   pings: (day: string, scope: Scope, hour: number) =>

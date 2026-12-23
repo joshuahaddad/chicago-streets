@@ -1,11 +1,12 @@
-import { X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '@/lib/api'
-import { formatCompact } from '@/lib/format'
+import { formatCompact, formatNumber } from '@/lib/format'
 import { defineParams, p } from '@/lib/params'
 import type { Domain } from '@/lib/scale'
 import { select, useDay, useScope, useSelection } from '@/lib/selection'
 import { delaySteps, ink, speedSteps } from '@/lib/tokens'
+import type { RunId } from '@/lib/types'
 import { useApi } from '@/lib/useApi'
 import { useUrlState } from '@/lib/useUrlState'
 import { Empty, ErrorState, Loading } from '@/ui/Async'
@@ -14,7 +15,7 @@ import { Legend, VerdictLegend } from '@/ui/Legend'
 import { View } from '@/ui/View'
 import { Segmented } from '@/ui/controls'
 import { clock } from './clock.ts'
-import { type Scope, isWholeCity, lineSetOf, replayApi } from './data.ts'
+import { type Far, type Scope, isWholeCity, lineSetOf, replayApi } from './data.ts'
 import { type Bus, type ColorBy, UNKNOWN_COLOR } from './frame.ts'
 import { OFF_LINE_COLOR } from './layers.ts'
 import { Stage } from './Stage.tsx'
@@ -39,18 +40,25 @@ const COLORS: { value: ColorBy; label: string }[] = [
 ]
 const NUDGE_S = 30
 const LEAP_S = 600
+/** Close enough to see the street, and wide enough for a mile. */
+const FAR_ZOOM = 12.8
 
 /** Space plays, arrows step by a ping, and shift with an arrow leaps ten minutes. */
 function useKeys(domain: Domain | undefined) {
   useEffect(() => {
     if (!domain) return
+    let tabbed = false
+    const onPointer = () => {
+      tabbed = false
+    }
     const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') tabbed = true
       const target = event.target as HTMLElement
       if (event.metaKey || event.ctrlKey || event.altKey || target.closest('input, textarea, [role="listbox"], [role="application"]')) return
       const way = { ArrowRight: 1, ArrowLeft: -1 }[event.key]
       if (event.key === ' ') {
-        // A button reached by keyboard keeps its space bar.
-        if (target.closest('button, a') && target.matches(':focus-visible')) return
+        // A button reached by Tab keeps its space bar. One that was clicked doesn't.
+        if (tabbed && target.closest('button, a')) return
         togglePlay(domain)
       } else if (way) {
         const to = clock.get().s + way * (event.shiftKey ? LEAP_S : NUDGE_S)
@@ -61,7 +69,11 @@ function useKeys(domain: Domain | undefined) {
     }
     // Before the map, which pans on the arrow keys once it has been clicked.
     window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
+    window.addEventListener('pointerdown', onPointer, true)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointerdown', onPointer, true)
+    }
   }, [domain])
 }
 
@@ -82,6 +94,30 @@ function MoreRoutes({ day, rt, more, onChange }: { day: string; rt: string; more
           {extra} <X size={12} aria-hidden />
         </button>
       ))}
+    </div>
+  )
+}
+
+/** Steps through the runs with a kept ping far off its line, in time, from the playhead. */
+function FarOff({ found, chosen, onGo }: { found: Far[]; chosen: RunId | undefined; onGo: (far: Far) => void }) {
+  const at = found.findIndex((d) => d.vid === chosen?.vid && d.stst === chosen.stst)
+  const step = (way: 1 | -1) => {
+    const { s } = clock.get()
+    const next = at >= 0 ? found[at + way] : way > 0 ? (found.find((d) => d.s > s) ?? found[0]) : (found.findLast((d) => d.s < s) ?? found.at(-1))
+    if (next) onGo(next)
+  }
+  return (
+    <div className={styles.far} title="The labeller used these pings, though each is over 1,500 ft from where its own pdist puts it">
+      <span>
+        {at >= 0 ? `${at + 1} of ` : ''}
+        {formatNumber(found.length)} {found.length === 1 ? 'run' : 'runs'} kept a ping far off its line
+      </span>
+      <button type="button" className="icon-btn" aria-label="Previous run far off its line" disabled={found.length === 0 || at === 0} onClick={() => step(-1)}>
+        <ChevronLeft size={16} aria-hidden />
+      </button>
+      <button type="button" className="icon-btn" aria-label="Next run far off its line" disabled={found.length === 0 || at === found.length - 1} onClick={() => step(1)}>
+        <ChevronRight size={16} aria-hidden />
+      </button>
     </div>
   )
 }
@@ -111,6 +147,7 @@ export default function Replay() {
     [rt, pid, extra],
   )
   const counts = useApi(replayApi.timeline(day, scope))
+  const far = useApi(replayApi.far(day, scope))
   const lineTable = useApi(replayApi.lines(day, scope))
   const lines = useMemo(() => (lineTable.data && !lineTable.stale ? lineSetOf(lineTable.data) : undefined), [lineTable.data, lineTable.stale])
 
@@ -133,6 +170,14 @@ export default function Replay() {
     [set, day],
   )
 
+  const goTo = useCallback(
+    (d: Far) => {
+      set({ t: d.s, cam: [d.lon, d.lat, FAR_ZOOM], follow: false }, { replace: true })
+      select({ type: 'run', day, vid: d.vid, stst: d.stst })
+    },
+    [set, day],
+  )
+
   // A link to a run opens on it. Choosing one here leaves the map where it is.
   const [arrived] = useState(selection?.type === 'run' && !rt)
   const fit = (arrived && isWholeCity(scope) && run?.lines.bounds) || lines?.bounds
@@ -148,7 +193,8 @@ export default function Replay() {
         <>
           <Segmented label="Colour buses by" options={COLORS} value={color} onChange={(next) => set({ color: next })} />
           {rt && pid === undefined && <MoreRoutes day={day} rt={rt} more={more} onChange={(next) => set({ more: next })} />}
-          <span className={`muted ${styles.hint}`}>Space plays, arrows step 30 s, shift and arrows 10 min</span>
+          {far.data && !far.stale && <FarOff found={far.data} chosen={id} onGo={goTo} />}
+          <span className={`muted ${styles.hint}`}>Space plays, arrows 30 s, with shift 10 min</span>
         </>
       }
     >

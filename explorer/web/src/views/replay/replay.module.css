@@ -19,10 +19,20 @@
   margin-left: auto;
 }
 
-@media (max-width: 1250px), (pointer: coarse) {
+@media (max-width: 1300px), (pointer: coarse) {
   .hint {
     display: none;
   }
+}
+
+.far {
+  display: flex;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.far span {
+  margin-right: 4px;
 }
 
 .more {
