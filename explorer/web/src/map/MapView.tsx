@@ -15,6 +15,7 @@ const PLAIN: StyleSpecification = {
   layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f2f3f0' } }],
 }
 const PADDING = 32
+const STYLE_WAIT_MS = 6000
 const CHICAGO: Camera = [-87.68, 41.86, 10]
 
 /** Longitude, latitude and zoom. `p.camera()` keeps one in the URL. */
@@ -110,11 +111,15 @@ export function MapView({ layers, camera, onCamera, fit, tooltip, children }: Pr
     created.addControl(new NavigationControl({ showCompass: false }), 'top-right')
     const deck = new MapboxOverlay({ interleaved: false, layers: [], pickingRadius: 8, onHover: (info) => setHover(info.picked ? info : null) })
     created.addControl(deck)
-    created.on('error', () => {
+    const goPlain = () => {
       if (created.isStyleLoaded()) return
       setFailed('basemap')
       created.setStyle(PLAIN)
-    })
+    }
+    created.on('error', goPlain)
+    // Until it has a style the map doesn't move, so one that never answers would leave the view where it began.
+    const waiting = setTimeout(goPlain, STYLE_WAIT_MS)
+    created.once('style.load', () => clearTimeout(waiting))
     created.on('moveend', (event: MapLibreEvent) => {
       const { camera: known, onCamera: report } = latest.current
       const now = cameraOf(created)
@@ -125,6 +130,7 @@ export function MapView({ layers, camera, onCamera, fit, tooltip, children }: Pr
     applied.current = { camera: start.camera }
     setMap(created)
     return () => {
+      clearTimeout(waiting)
       overlay.current = undefined
       created.remove()
       setMap(undefined)

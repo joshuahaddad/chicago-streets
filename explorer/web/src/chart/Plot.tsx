@@ -553,7 +553,8 @@ export function Plot(props: Props) {
       >
         <canvas
           ref={canvas}
-          style={{ touchAction: zoom === 'xy' ? 'none' : 'pan-y' }}
+          // A swipe over a chart in a scrolling page scrolls the page, until the chart is zoomed and can pan.
+          style={{ touchAction: zoom === 'xy' && (isZoomed || fixedHeight === undefined) ? 'none' : 'pan-y' }}
           data-clickable={onClick && hit ? true : undefined}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
