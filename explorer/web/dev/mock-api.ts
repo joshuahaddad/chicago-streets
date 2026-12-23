@@ -129,6 +129,49 @@ const details = {
   },
 }
 
+/** A made-up cell of the Health view, with one bad hour on the last day. */
+function figure(row: number, column: number) {
+  const value = row === 0 && column === 10 ? 0.4 : ((row * 7 + column * 3) % 11) / 200
+  return { bad: Math.round(value * 1000), of: 1000, value, runs: column < 2 ? 2 : 40 }
+}
+
+/** The Health view's answers, the same for every measure. */
+function health(kind: string | undefined, query: URLSearchParams): unknown {
+  const day = query.get('day') ?? DAYS[0]!
+  if (kind === 'overview') {
+    const measures = ['no_label', 'bracket_600', 'no_trip', 'missing', 'missing_heard', 'missing_silent', 'missing_maybe', 'pings']
+    return {
+      days: DAYS.toReversed().map((d) => ({ day: d, kind: 'weekday', exported: true })),
+      figures: measures.flatMap((measure, m) => DAYS.map((d, i) => ({ measure, day: d, ...figure(i, m + 2) }))),
+    }
+  }
+  if (kind === 'grid') {
+    const byDay = query.get('by') === 'route-day'
+    const rows = query.get('by') === 'day-hour' ? DAYS : ROUTES
+    const columns = byDay ? DAYS.toReversed() : Array.from({ length: 20 }, (_, i) => String(i + 5))
+    const cells = rows.flatMap((row, r) => [...columns, null].map((column, c) => ({ row, column, trips: 40, ...figure(r, c) })))
+    return { rows, columns, cells }
+  }
+  if (kind === 'runs') {
+    const rows = runs(day).filter((r) => r.stops_expected! > r.stops_labelled)
+    return {
+      total: rows.length,
+      rows: rows.map((r) => ({ rt: r.rt, vid: r.vid, stst: r.stst, bad: 3, of: STOPS, worst: r.max_bracket_s, at: r.first_ping })),
+    }
+  }
+  if (kind !== 'shape') return undefined
+  const end = { rt: 'F1', vid: '9100', stst: 18_000 }
+  return {
+    edges: [0.05, 0.2, 0.5],
+    bins: [120, 30, 9, 1].map((count) => ({ count, usual: count * 1.2 })),
+    count: 160,
+    without: 4,
+    others: 2,
+    least: { ...end, value: 0 },
+    most: { ...end, value: 0.9 },
+  }
+}
+
 const flags: Flag[] = []
 
 async function bodyOf(request: IncomingMessage): Promise<Omit<Flag, 'id' | 'created_at'>> {
@@ -177,6 +220,7 @@ async function answer(request: IncomingMessage): Promise<unknown> {
       )
     }
   }
+  if (first === 'health') return health(second, url.searchParams)
   if (first === 'patterns') return pattern(Number(second))
   if (first === 'details' && second === 'run') return details.run(third ?? '', rest[0] ?? '', Number(rest[1]))
   if (first === 'details' && second === 'stop') return details.stop(third ?? '', url.searchParams.get('day'))
