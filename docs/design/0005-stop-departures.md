@@ -16,7 +16,7 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 - `tatripid` isn't a trip. It repeats on other days (10,005 of 10,091 over Dec 8–10), and within one day one value covered 316 trips on 79 routes.
 - `stsd` and `stst` were filled on every row. `stst` passes 24 h for trips after midnight (up to 95,640 s, 26:34).
 - `origtatripno` was empty on 7.2% of rows: every ping on routes 50, 35, 81, J14 and 15, and about half on 49 and X49, all on six-digit `pid`s.
-- Neither `origtatripno` nor `tatripid` equals GTFS `schd_trip_id` (0 of 17,507). This answers note 0003's open question 3: matching stays with `match_trip` on (`rt`, `stsd`, `stst`, `pid`).
+- Neither `origtatripno` nor `tatripid` equals GTFS `schd_trip_id` (0 of 17,507). This answers note 0003's open question 3: matching stays on (`rt`, `stsd`, `stst`, `pid`), and note 0008 stores it in `run_trip`.
 - 204 `origtatripno`s were reported by more than one vehicle on the same day.
 - One trip in about 17,500 changed `pid` partway. A detoured trip usually runs on its detour `pid` from the start.
 - In the latest GTFS feed, 106 trips visit the same stop twice, all on route 43.
@@ -62,7 +62,7 @@ Measured on Wednesday 2026-12-09 (2.08M positions):
 
 **Unmatched runs are labeled.** The label needs only the pings and the pattern, never GTFS.
 
-**`arrivals` is a table, rebuilt one service day at a time.**
+**The labels are a table, rebuilt one service day at a time.** The table was `arrivals`. Note 0008 replaced it with `departure_seen`, and `datasets.labels.load` reads the labels from it. The rebuild is the same.
 
 - A day is selected by `stsd`, not by the calendar date of `tmstmp`, so a run after midnight stays with its service day.
 - The rebuild deletes that `stsd` and inserts it again in one transaction. It is idempotent, and readers never see half a day.
@@ -105,7 +105,7 @@ Measured in the build, on Thursday 2026-12-10 (2.11M positions, 18,809 runs), on
 
 ## Open questions
 
-1. **Storing the GTFS trip match.** Whether `arrivals` stores the matched `trip_id`, or computes it at check time as note 0003 chose, which keeps it right when a feed arrives late. Runs on six-digit `pid`s have no GTFS shape, so some runs never match. They can't take part in the delay-step check.
+1. **Storing the GTFS trip match.** Whether `arrivals` stores the matched `trip_id`, or computes it at check time as note 0003 chose, which keeps it right when a feed arrives late. Answered by note 0008: `arrivals` is gone, and `run_trip` stores each run's trip in each feed covering its day. Runs on six-digit `pid`s have no GTFS shape, so some runs never match. They can't take part in the delay-step check.
 2. **The stop event's key when a run changes `pid`.** `seq` is per pattern. Which pattern's `seq` the stop at the switch takes, about 1 run a day. Answered: the key is `(vid, stsd, stst, stpid, visit)`, and the stop at the switch takes the new pattern's `pid`, version and `seq` (see Decisions).
 3. **Inference with a dropped ping** (for #53/#54): use the last good ping, or extrapolate at the speed of the two before it. Both are options for a backtest.
 4. **Speed limits.** Posted limits per segment could replace the flat 70 mph cap.
