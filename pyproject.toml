@@ -40,6 +40,13 @@ orchestration = [
     "dagster-webserver>=1.12",
 ]
 
+# The data explorer (explorer/README.md). Run with `uv run --group explorer`.
+explorer = [
+    "fastapi>=0.120",
+    "numpy>=2.3",
+    "uvicorn>=0.38",
+]
+
 [build-system]
 requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
