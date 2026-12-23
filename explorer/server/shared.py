@@ -145,32 +145,30 @@ def stop_details(stpid: str, store: StoreDep, day: date | None = None) -> Json:
     Its patterns are those whose newest version has the stop, on the routes that ran them that day, or any day.
     """
     points = store.shared("pattern_points").filter(pl.col("stpid") == stpid)
-    newest = (
-        store.shared("pattern_versions").sort("version").unique("pid", keep="last").select("pid", "version", "rtdir")
-    )
+    newest = store.shared("pattern_versions").sort("version").unique("pid", keep="last").select("pid", "version")
     place = one(
         json_rows(points.sort("version").select("stpid", "stpnm", "lat", "lon").tail(1).collect()), f"no stop {stpid}"
     )
     through = (
         newest.join(points.select("pid", "version").unique(), on=["pid", "version"])
         .join(routes_by_pid(store, day), on="pid")
-        .select("pid", "rt", "rtdir")
+        .select("pid", "rt")
         .sort(*route_order(), "pid")
         .collect()
     )
-    figures: Json = {"labels": None, "median_delay_s": None, "share_long_bracket": None}
+    figures: Json = {"labels": None, "median_delay_s": None, "long_bracket_share": None}
     if day is not None:
         labels = store.scan(day, "labels").filter(pl.col("stpid") == stpid, ~pl.col("withdrawn"))
         figures = json_rows(
             labels.select(
                 pl.len().alias("labels"),
                 pl.col("delay_s").median().alias("median_delay_s"),
-                (pl.col("bracket_s") > LONG_BRACKET_S).mean().alias("share_long_bracket"),
+                (pl.col("bracket_s") > LONG_BRACKET_S).mean().alias("long_bracket_share"),
             ).collect()
         )[0]
     return {
         **place,
-        "patterns": json_rows(through),
+        "patterns": through["pid"].unique(maintain_order=True).to_list(),
         "routes": through["rt"].unique(maintain_order=True).to_list(),
         "day": None if day is None else str(day),
         **figures,
@@ -190,7 +188,7 @@ def pattern_details(pid: int, store: StoreDep, day: date | None = None) -> Json:
     found = pattern(pid, store, version)
     stops = [p for p in found["points"] if p["typ"] == "S"]
     ran_on = routes_by_pid(store, day).filter(pl.col("pid") == pid).sort(route_order()).collect()
-    figures: Json = {"runs": None, "median_run_s": None, "coverage": None}
+    figures: Json = {"runs": None, "median_run_time_s": None, "coverage": None}
     if day is not None:
         of_pattern = store.scan(day, "runs").filter(pl.col("pids").list.contains(pid)).collect()
         whole = of_pattern.filter(pl.col("stops_labelled") >= WHOLE_RUN * pl.col("stops_expected"))
@@ -204,7 +202,7 @@ def pattern_details(pid: int, store: StoreDep, day: date | None = None) -> Json:
         )
         figures = {
             "runs": of_pattern.height,
-            "median_run_s": lengths.collect().item(),
+            "median_run_time_s": lengths.collect().item(),
             "coverage": of_pattern.select(pl.col("stops_labelled").sum() / pl.col("stops_expected").sum())
             .fill_nan(None)
             .item(),
@@ -212,6 +210,7 @@ def pattern_details(pid: int, store: StoreDep, day: date | None = None) -> Json:
     return {
         "pid": pid,
         "version": found["version"],
+        "rt": ran_on["rt"].first() if ran_on.height else None,
         "routes": ran_on["rt"].to_list(),
         "rtdir": found["rtdir"],
         "stops": len(stops),

@@ -154,14 +154,14 @@ def test_stop_details_leave_withdrawn_labels_out(client):
 
     assert (found["labels"], found["routes"]) == (0, ["9", "X9"])
     shared = client.get("/api/details/stop/S2?day=2026-12-17").json()
-    assert (shared["labels"], shared["median_delay_s"], shared["share_long_bracket"]) == (2, 60.0, 0.0)
-    assert {p["pid"] for p in shared["patterns"]} == {1, 2}
+    assert (shared["labels"], shared["median_delay_s"], shared["long_bracket_share"]) == (2, 60.0, 0.0)
+    assert sorted(shared["patterns"]) == [1, 2]
 
 
 def test_pattern_details_use_the_version_the_day_ran_on(client):
     found = client.get("/api/details/pattern/1?day=2026-12-17").json()
 
-    assert (found["version"], found["stops"], found["runs"]) == (ms(V1), 5, 2)
+    assert (found["version"], found["stops"], found["runs"], found["rt"]) == (ms(V1), 5, 2, "9")
     assert found["coverage"] == pytest.approx((2 + 3) / (5 + 4))
     assert client.get("/api/details/pattern/1").json()["stops"] == 4
 
@@ -200,10 +200,11 @@ def test_the_built_front_end_answers_its_own_routes_and_nothing_outside_it(clien
     (web / "assets").mkdir(parents=True)
     (web / "index.html").write_text("shell")
     (web / "assets" / "a.js").write_text("script")
+    (tmp_path / "private").write_text("not to be served")
 
     assert client.get("/").text == client.get("/run/2026-12-17/7/32400").text == "shell"
     assert client.get("/assets/a.js").text == "script"
-    assert client.get("/..%2fflags.lock").text == "shell"
+    assert client.get("/..%2fprivate").text == "shell"
     assert client.get("/api/nope").status_code == 404
 
 
