@@ -87,6 +87,21 @@ def test_a_run_that_starts_after_midnight_gets_the_trip_the_feed_files_under_the
     ]
 
 
+def test_a_run_whose_pattern_starts_before_its_trips_first_stop_gets_the_trip_that_starts_just_after(conn, tmp_path):
+    load_tied(
+        conn,
+        tmp_path / "a.zip",
+        trips_txt=TIED_TRIPS + "22,68201,6820000004,0,682000000701,68205432,North,1,4\n",
+        stop_times_txt=TIED_STOP_TIMES + "6820000004,09:01:00,09:01:00,1001,1,Howard,0,0\n",
+    )
+    ping(conn, stst=32400, pid=5432)  # 09:00, a minute before the trip's first departure.
+    ping(conn, stst=32400, pid=5433, vid="8124")  # The same run reported on a pattern the trip isn't on.
+
+    rebuild_day(conn, FRIDAY)
+
+    assert [(pid, trip_id) for _, _, _, pid, _, trip_id, _ in stored(conn)] == [(5432, "6820000004"), (5433, None)]
+
+
 def test_a_tie_no_pid_breaks_and_a_route_the_feed_lacks_have_no_trip(conn, tmp_path):
     load_tied(conn, tmp_path / "a.zip")
     ping(conn, stst=29700, pid=9999)

@@ -8,6 +8,7 @@ from conftest import GTFS_FILES, gtfs_zip
 
 from chicago_streets.ingest.gtfs.load import load_feed
 from chicago_streets.ingest.gtfs.schedule import (
+    NEAR_SECONDS,
     RouteTrips,
     bus_routes,
     feed_in_force,
@@ -221,3 +222,70 @@ def test_pick_trips_finds_a_run_that_starts_after_midnight_under_the_next_date_u
         ("22", 2400, 5432): None,  # 00:40 on its own day is not the next date's 00:40.
         ("9", 87000, 5433): "b",  # The pid breaks a tie there too.
     }
+
+
+P5432, P5433 = "68205432", "68205433"
+
+
+@pytest.mark.parametrize(
+    ("starts", "runs", "expected"),
+    [
+        pytest.param({("22", 30060): [("t", P5432)]}, [("22", 30000, 5432)], ["t"], id="a-minute-later-on-its-pid"),
+        pytest.param(
+            {("22", 30000 + NEAR_SECONDS): [("t", P5432)]}, [("22", 30000, 5432)], ["t"], id="the-windows-last-second"
+        ),
+        pytest.param(
+            {("22", 30001 + NEAR_SECONDS): [("t", P5432)]}, [("22", 30000, 5432)], [None], id="a-second-past-the-window"
+        ),
+        pytest.param({("22", 29940): [("t", P5432)]}, [("22", 30000, 5432)], [None], id="a-trip-before-the-start"),
+        pytest.param({("22", 30060): [("t", P5433)]}, [("22", 30000, 5432)], [None], id="another-pid"),
+        pytest.param({("22", 30060): [("t", None)]}, [("22", 30000, 5432)], [None], id="a-trip-with-no-shape"),
+        pytest.param({("9", 30060): [("t", P5432)]}, [("22", 30000, 5432)], [None], id="another-route"),
+        pytest.param(
+            {("22", 30030): [("a", P5432)], ("22", 30090): [("b", P5432)]},
+            [("22", 30000, 5432)],
+            [None],
+            id="two-trips-in-the-window",
+        ),
+        pytest.param(
+            {("22", 30030): [("a", P5432)], ("22", 30090): [("b", P5433)]},
+            [("22", 30000, 5432)],
+            ["a"],
+            id="two-trips-and-one-on-its-pid",
+        ),
+        pytest.param(
+            {("22", 30060): [("t", P5432)]},
+            [("22", 30000, 5432), ("22", 30060, 5432)],
+            [None, "t"],
+            id="a-trip-another-run-names-by-its-start",
+        ),
+        pytest.param(
+            {("22", 30060): [("a", P5432), ("b", P5432)]},
+            [("22", 30000, 5432), ("22", 30060, 5432)],
+            [None, None],
+            id="a-trip-in-a-tie-another-run-names",
+        ),
+        pytest.param(
+            {("22", 30060): [("t", P5432)]},
+            [("22", 30000, 5432), ("22", 30030, 5432)],
+            [None, None],
+            id="two-runs-that-would-share-a-trip",
+        ),
+        pytest.param(
+            {("22", 30000): [("a", P5433), ("b", P5433)], ("22", 30060): [("t", P5432)]},
+            [("22", 30000, 5432)],
+            [None],
+            id="a-tie-at-its-start-is-not-tried",
+        ),
+    ],
+)
+def test_pick_trips_gives_a_run_with_no_trip_at_its_start_the_one_free_trip_on_its_pid_that_starts_just_after(
+    starts, runs, expected
+):
+    assert pick_trips(runs, starts=starts, next_starts={}) == dict(zip(runs, expected, strict=True))
+
+
+def test_pick_trips_finds_a_near_trip_under_the_next_date_too():
+    next_starts = {("22", 2460): [("t", P5432)]}
+
+    assert pick_trips([("22", 88800, 5432)], starts={}, next_starts=next_starts) == {("22", 88800, 5432): "t"}
