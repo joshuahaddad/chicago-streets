@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto'
 import { type IncomingMessage, type Server, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { answerMap } from './mock-map.ts'
 import type { Day, DayRoute, Flag, Pattern, PatternDetails, RunDetails, RunRow, StopDetails } from '../src/lib/types.ts'
 
 const DAYS = ['2026-01-07', '2026-01-06', '2026-01-05']
@@ -181,13 +182,18 @@ async function answer(request: IncomingMessage): Promise<unknown> {
   if (first === 'details' && second === 'run') return details.run(third ?? '', rest[0] ?? '', Number(rest[1]))
   if (first === 'details' && second === 'stop') return details.stop(third ?? '', url.searchParams.get('day'))
   if (first === 'details' && second === 'pattern') return details.pattern(Number(third), url.searchParams.get('day'))
-  return undefined
+  return answerMap({ pattern, runs }, [first ?? '', second ?? '', third ?? ''], url.searchParams)
 }
 
 /** Serve the made-up API. Port 0 picks a free one. */
 export function startMock(port = 0): Promise<{ url: string; server: Server }> {
   const server = createServer(async (request, response) => {
     const body = await answer(request)
+    if (body instanceof Uint8Array) {
+      response.writeHead(200, { 'content-type': 'application/vnd.apache.arrow.stream' })
+      response.end(body)
+      return
+    }
     response.writeHead(body === undefined ? 404 : 200, { 'content-type': 'application/json' })
     response.end(JSON.stringify(body ?? { detail: 'The mock has no such thing' }))
   })
