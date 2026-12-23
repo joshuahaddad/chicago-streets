@@ -12,8 +12,8 @@ from datetime import date
 import psycopg
 
 from chicago_streets.ingest.gtfs.schedule import pick_trip, stop_time_utc, trip_starts
-from chicago_streets.labels.arrivals import WINDOW
 from chicago_streets.labels.departure_seen import DayResult
+from chicago_streets.labels.labeller import WINDOW
 
 RUNS = """
     SELECT DISTINCT rt, stst, pid FROM positions

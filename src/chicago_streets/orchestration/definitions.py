@@ -22,7 +22,7 @@ CHICAGO = "America/Chicago"
 # The first service day with positions.
 FIRST_SERVICE_DAY = "2026-12-04"
 # When a service day is built, Chicago time on the day after. Its positions are read for 30 hours from its
-# start (`labels.arrivals.WINDOW`), so the last are in by 06:00, or 07:00 the day the clocks go back.
+# start (`labels.labeller.WINDOW`), so the last are in by 06:00, or 07:00 the day the clocks go back.
 BUILD_HOUR = 7
 BUILD_MINUTE = 30
 # A rebuild that fails is tried again: Postgres restarting is the likely cause.

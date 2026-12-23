@@ -1,10 +1,10 @@
-"""Stop departures from positions: the labeller behind the `arrivals` labels.
+"""Stop departures from positions: the labeller.
 
 The rules, and the measurements behind each threshold, are in docs/design/0005-stop-departures.md. A run is
 (`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't where their `pdist` says (`placed`), starts the
 trip at the later of `trip_start` and `first_stop_start`, cleans the rest (`clean`), and interpolates each stop's
 times on distance. `PatternFetches` says how well a departure's pattern was known. `labels.departure_seen` runs
-both for a service day; `arrivals` is a view of each departure's newest row there (note 0008).
+both for a service day; a label is each departure's newest row there (note 0008, `datasets.labels`).
 """
 
 import bisect

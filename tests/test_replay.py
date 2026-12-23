@@ -6,7 +6,7 @@ Every pattern and ping here is made up.
 import random
 from datetime import datetime, timedelta
 
-from chicago_streets.labels.arrivals import Ping, Stop, label_run
+from chicago_streets.labels.labeller import Ping, Stop, label_run
 from chicago_streets.labels.replay import Committed, Version, known_events, replay, version_at
 
 T0 = datetime(2026, 12, 16, 15, 0, 0)  # Naive UTC.

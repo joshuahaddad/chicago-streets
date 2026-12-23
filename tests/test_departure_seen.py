@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import psycopg
 import pytest
-from test_arrivals import DAY, PID, fetch, run_positions
+from test_labeller import DAY, PID, fetch, run_positions
 
 from chicago_streets.datasets import labels as dataset
 from chicago_streets.labels.departure_seen import rebuild_day

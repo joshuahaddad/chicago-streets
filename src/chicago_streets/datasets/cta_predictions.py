@@ -20,7 +20,7 @@ from datetime import date
 import polars as pl
 
 from chicago_streets.ingest.gtfs.schedule import stop_time_utc
-from chicago_streets.labels.arrivals import WINDOW
+from chicago_streets.labels.labeller import WINDOW
 
 # The body is parsed in the CASE, not filtered in the WHERE, so no plan parses an errored request's body.
 # With unixTime=true, `prdtm` is milliseconds since the epoch: 13 digits.
