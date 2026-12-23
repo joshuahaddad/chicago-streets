@@ -13,6 +13,8 @@ type Props = {
   /** Null or undefined leaves the cell blank. */
   value: (row: number, column: number) => number | null | undefined
   color: (value: number) => string
+  /** The share of a cell's side to fill, 1 by default. A smaller square says fewer things are behind the value. */
+  weight?: (row: number, column: number) => number
   tooltip: (cell: Cell, value: number | null | undefined) => ReactNode
   onCell?: (cell: Cell) => void
   selected?: Cell | undefined
@@ -27,7 +29,7 @@ const GAP = 1
 
 /** A grid of coloured cells. Hover, tap or arrow keys read a cell; click or Enter opens it. */
 export function Heatmap(props: Props) {
-  const { label, rows, columns, value, color, tooltip, onCell, selected, rowHeight = 20, minCell = 18, labelWidth = 72 } = props
+  const { label, rows, columns, value, color, weight, tooltip, onCell, selected, rowHeight = 20, minCell = 18, labelWidth = 72 } = props
   const scroller = useRef<HTMLDivElement>(null)
   const { width } = useSize(scroller)
   const [active, setActive] = useState<(Cell & { x: number; y: number }) | null>(null)
@@ -118,13 +120,14 @@ export function Heatmap(props: Props) {
             columns.map((columnName, column) => {
               const v = value(row, column)
               const missing = v === null || v === undefined || Number.isNaN(v)
+              const share = missing || !weight ? 1 : weight(row, column)
               return (
                 <rect
                   key={`${rowName}/${columnName}`}
-                  x={column * cell}
-                  y={row * rowHeight}
-                  width={cell - GAP}
-                  height={rowHeight - GAP}
+                  x={column * cell + ((1 - share) * (cell - GAP)) / 2}
+                  y={row * rowHeight + ((1 - share) * (rowHeight - GAP)) / 2}
+                  width={share * (cell - GAP)}
+                  height={share * (rowHeight - GAP)}
                   fill={missing ? '#f6f8fa' : color(v)}
                 />
               )

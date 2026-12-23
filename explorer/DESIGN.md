@@ -70,6 +70,10 @@ A second bus on the map for CTA's forecast was tried and left out. Drawn from th
 
 Health reads a small summary of each day from `EXPLORER_DATA_DIR/health/`, keyed by the day's `exported_at`, so a new export replaces it. A missing summary is made on the first request. Making all of them at once takes 10 to 18 s. Its endpoints are under `/api/health/`.
 
+### Time-space's and Compare's endpoints
+
+`/api/timespace/{day}/holes` and `/patterns` are for a day. `/api/timespace/{day}/{pid}/` gives `stops`, `pings`, `departures` and `timetable` for a pattern. `/api/compare/` gives `days`, `patterns` and `buses` to choose from, then `pattern/{pid}` with its `runs` and `legs`, `trips/{pid}`, `trip/{pid}/{stst}`, `stop/{stpid}` with its `departures`, and `bus/{vid}`.
+
 ## Who owns what
 
 Each view owns `explorer/server/views/<view>.py` and `explorer/web/src/views/<view>/`, and edits nothing else. The shell registers all of them from the start, so no view has to touch a shared file.
