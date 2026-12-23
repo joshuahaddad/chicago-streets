@@ -66,6 +66,27 @@ def test_each_run_and_pid_gets_its_trip_in_the_feed_known_from_the_feeds_fetch(c
     assert (result.runs, result.rows) == (3, 4)
 
 
+def test_a_run_that_starts_after_midnight_gets_the_trip_the_feed_files_under_the_next_date(conn, tmp_path):
+    late = "22,68201,6820000004,0,682000000701,68205432,North,1,4\n"
+    load_tied(
+        conn,
+        tmp_path / "a.zip",
+        trips_txt=TIED_TRIPS + late,
+        stop_times_txt=TIED_STOP_TIMES + "6820000004,00:40:00,00:40:00,1001,1,Howard,0,0\n",
+    )
+    thursday = date(2026, 11, 19)
+    ping(conn, stst=88800, day=thursday)  # 24:40 on Thursday is 00:40 on Friday.
+    ping(conn, stst=88800, vid="8124")  # Friday's next date is a Saturday, when the service doesn't run.
+
+    rebuild_day(conn, thursday)
+    rebuild_day(conn, FRIDAY)
+
+    assert [(stsd, stst, trip_id) for stsd, _, stst, _, _, trip_id, _ in stored(conn)] == [
+        (thursday, 88800, "6820000004"),
+        (FRIDAY, 88800, None),
+    ]
+
+
 def test_a_tie_no_pid_breaks_and_a_route_the_feed_lacks_have_no_trip(conn, tmp_path):
     load_tied(conn, tmp_path / "a.zip")
     ping(conn, stst=29700, pid=9999)

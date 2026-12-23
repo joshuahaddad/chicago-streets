@@ -3,15 +3,15 @@
 Note 0008's second table of derived facts. A run is a route (`rt`), a service day (`stsd`) and a scheduled start
 (`stst`), as Bus Tracker sends them. `rebuild_day` reads the runs the day's positions name, with each pattern
 (`pid`) a run reported, and picks each one's trip in every loaded feed whose service dates cover the day
-(`pick_trip`). `trip_id` is null when no single trip matches. `known_at` is when the feed was fetched, so a run's
-trip as known at a time is its row with the newest `known_at` at or before then.
+(`pick_trips`, note 0009). `trip_id` is null when no single trip matches. `known_at` is when the feed was fetched,
+so a run's trip as known at a time is its row with the newest `known_at` at or before then.
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 import psycopg
 
-from chicago_streets.ingest.gtfs.schedule import pick_trip, stop_time_utc, trip_starts
+from chicago_streets.ingest.gtfs.schedule import pick_trips, stop_time_utc, trip_starts
 from chicago_streets.labels.departure_seen import DayResult
 from chicago_streets.labels.labeller import WINDOW
 
@@ -32,11 +32,12 @@ def day_rows(conn: psycopg.Connection, stsd: date) -> tuple[int, list[Row]]:
     runs = conn.execute(RUNS, (start, start + WINDOW, stsd)).fetchall()
     rows: list[Row] = []
     for feed_id, fetched_at in conn.execute(FEEDS, (stsd,)).fetchall():
-        starts = trip_starts(conn, feed_id=feed_id, service_date=stsd)
-        rows += [
-            (stsd, rt, stst, pid, feed_id, pick_trip(starts.get((rt, stst), []), pid=pid), fetched_at)
-            for rt, stst, pid in runs
-        ]
+        trips = pick_trips(
+            runs,
+            starts=trip_starts(conn, feed_id=feed_id, service_date=stsd),
+            next_starts=trip_starts(conn, feed_id=feed_id, service_date=stsd + timedelta(days=1)),
+        )
+        rows += [(stsd, rt, stst, pid, feed_id, trips[rt, stst, pid], fetched_at) for rt, stst, pid in runs]
     return len({(rt, stst) for rt, stst, _ in runs}), rows
 
 
