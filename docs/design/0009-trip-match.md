@@ -62,7 +62,7 @@ Rows whose block is unknown (34, 36 for rule 2; 2, 4 for rule 3) are left out of
 
 ## Tradeoffs
 
-- Rule 3 is not certain. 0.5% and 2.5% of its rows disagree on block (4 of 878, 19 of 775), against 0.7% and 0.6% for the exact rule. Two runs can get the same trip: it happened twice on 12-20 and never on 12-17.
+- Rule 3 is not certain. 0.5% and 2.5% of its rows disagree on block (4 of 878, 19 of 775), against 0.7% and 0.6% for the exact rule. Two runs can get the same trip: 10 trips on 12-20 have two or more runs, and none on 12-17.
 - Six-digit `pid`s have no shape, so rule 3 never matches them. They are detours, about 250 runs a weekday.
 - The 120 seconds is measured on two days of two schedule periods. A new period could move it.
 
