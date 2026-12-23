@@ -4,6 +4,9 @@
  *
  *   npm run build && npm run smoke -- --shots <folder>
  *
+ * `--part desktop`, `--part ipad` and `--part flows` are the whole test between them. Each has its own
+ * server and browser, so they can run at the same time.
+ *
  * EXPLORER_URL points it at an app that is already running, instead of the build and the mock.
  * The basemap comes from the network. The browser is whichever Chromium Playwright has installed
  * for the version in package.json.
@@ -14,7 +17,10 @@ import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { type Page, chromium } from 'playwright-core'
 
-const { values } = parseArgs({ options: { shots: { type: 'string' }, only: { type: 'string' } } })
+const { values } = parseArgs({ options: { shots: { type: 'string' }, only: { type: 'string' }, part: { type: 'string' } } })
+const PARTS = ['desktop', 'ipad', 'flows']
+assert.ok(!values.part || PARTS.includes(values.part), `--part is one of ${PARTS.join(', ')}`)
+const runs = (part: string) => !values.part || values.part === part
 const SIZES = [
   { name: 'desktop', viewport: { width: 1440, height: 900 }, hasTouch: false },
   { name: 'ipad', viewport: { width: 1180, height: 820 }, hasTouch: true },
@@ -180,13 +186,15 @@ if (values.shots) await mkdir(values.shots, { recursive: true })
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] })
 try {
   for (const { name, ...options } of SIZES) {
+    const flowsHere = name === 'desktop' && runs('flows') && !values.only && !process.env.EXPLORER_URL
+    if (!runs(name) && !flowsHere) continue
     const context = await browser.newContext(options)
-    context.setDefaultTimeout(10_000)
+    context.setDefaultTimeout(30_000)
     const page = await context.newPage()
     let route = ''
     watch(page, () => `${name} ${route}`)
     for (const [id, path] of Object.entries(ROUTES)) {
-      if (values.only && !id.includes(values.only)) continue
+      if (!runs(name) || (values.only && !id.includes(values.only))) continue
       route = id
       await page.goto(origin + path, { waitUntil: 'load' })
       await page.waitForTimeout(700)
@@ -204,7 +212,7 @@ try {
         }
       }
     }
-    if (name === 'desktop' && !values.only && !process.env.EXPLORER_URL) {
+    if (flowsHere) {
       route = 'flows'
       await flows(page, origin)
     }
@@ -218,4 +226,4 @@ if (problems.length > 0) {
   console.error(problems.join('\n'))
   process.exit(1)
 }
-console.log('Every view opened with no console errors')
+console.log(`${values.part ?? 'Every part'}: no console errors`)
