@@ -23,6 +23,7 @@ class Manifest(TypedDict):
     withdrawn: int
     verdicts: dict[str, int]
     runs_without_a_trip: int
+    runs_on_two_routes: int
     labels_without_a_schedule: int
     pings_outside_the_window: int
     pings_without_a_run: int

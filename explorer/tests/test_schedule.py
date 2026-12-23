@@ -35,11 +35,15 @@ def labels(*rows, day=DAY, times):
         [("7", stst, stop, visit, at) for stst, _, stop, visit, at in rows], schema=schema, orient="row"
     )
     trips = pl.DataFrame(
-        list({("7", stst, trip) for stst, trip, *_ in rows}),
-        schema={"vid": pl.String, "stst": pl.Int32, "trip_id": pl.String},
+        list({("7", stst, 1, trip) for stst, trip, *_ in rows}),
+        schema={"vid": pl.String, "stst": pl.Int32, "pid": pl.Int32, "trip_id": pl.String},
         orient="row",
     )
-    return add_schedule(frame, trips, times, day).select("delay_s", "scheduled_at").rows()
+    return (
+        add_schedule(frame.with_columns(pl.lit(1, dtype=pl.Int32).alias("pid")), trips, times, day)
+        .select("delay_s", "scheduled_at")
+        .rows()
+    )
 
 
 def test_a_run_after_midnight_takes_its_times_from_the_next_dates_trip():
@@ -84,13 +88,28 @@ def test_a_stop_visited_twice_gets_each_visits_own_time():
     assert found == [(300.0, chicago(17, 9, 5)), (0.0, chicago(17, 9, 10)), (None, None)]
 
 
-def test_a_run_on_two_pids_gets_the_trip_of_the_one_it_reported_most_that_has_a_trip():
-    run_pids = pl.DataFrame(
-        {"rt": ["9"] * 3, "vid": ["7"] * 3, "stst": [100] * 3, "pid": [1, 2, 3], "pings": [90, 9, 1]}
+def picked(run_pids, run_trips):
+    """{pid: trip} for vehicle 7's run at 100, from (rt, pid, pings) and (rt, pid, trip)."""
+    reported = pl.DataFrame(
+        [(rt, "7", 100, pid, pings) for rt, pid, pings in run_pids],
+        schema=["rt", "vid", "stst", "pid", "pings"],
+        orient="row",
     )
-    run_trips = pl.DataFrame({"rt": ["9"] * 3, "stst": [100] * 3, "pid": [1, 2, 3], "trip_id": [None, "two", "three"]})
+    trips = pl.DataFrame(
+        [(rt, 100, pid, trip) for rt, pid, trip in run_trips], schema=["rt", "stst", "pid", "trip_id"], orient="row"
+    )
+    return dict(pick_run_trips(reported, trips).select("pid", "trip_id").iter_rows())
 
-    assert pick_run_trips(run_pids, run_trips).rows() == [("7", 100, "two")]
+
+def test_a_pid_with_no_trip_takes_the_one_of_the_runs_most_reported_pid_that_has_one():
+    trips = [("9", 1, None), ("9", 2, "two"), ("9", 3, "three")]
+
+    assert picked([("9", 1, 90), ("9", 2, 9), ("9", 3, 1)], trips) == {1: "two", 2: "two", 3: "three"}
+
+
+def test_a_run_on_two_routes_has_each_routes_own_trip_and_never_the_others():
+    assert picked([("9", 1, 90), ("10", 2, 9)], [("9", 1, "nine"), ("10", 2, "ten")]) == {1: "nine", 2: "ten"}
+    assert picked([("9", 1, 90), ("10", 2, 9)], [("9", 1, "nine"), ("10", 2, None)]) == {1: "nine", 2: None}
 
 
 def missing(matched=(), before=(), starts=None, next_starts=None):

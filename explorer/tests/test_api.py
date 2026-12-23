@@ -118,6 +118,17 @@ def test_a_run_row_sums_up_its_pings_and_labels(client):
     assert row["max_place_error_ft"] == pytest.approx(0, abs=0.1)
 
 
+def test_a_run_on_two_routes_is_one_row_found_by_either(client, data):
+    path = data / f"day={DAY}" / "runs.parquet"
+    two = pl.when(pl.col("vid") == "8").then(pl.lit(["X9", "10"])).otherwise(pl.col("rts")).alias("rts")
+    write_parquet(pl.read_parquet(path).with_columns(two), path)
+
+    for rt in ("X9", "10"):
+        assert [r["vid"] for r in client.get(f"/api/days/2026-12-17/runs?rt={rt}").json()] == ["8"]
+    # Its patterns could be either route's, so they aren't listed under one.
+    assert client.get("/api/days/2026-12-17/routes").json()[1] == {"rt": "X9", "runs": 1, "pids": []}
+
+
 def test_a_pattern_is_its_newest_version_unless_one_is_named(client):
     newest = client.get("/api/patterns/1").json()
     first = client.get(f"/api/patterns/1?version={ms(V1)}").json()

@@ -35,9 +35,10 @@ def one(rows: list[Json], missing: str) -> Json:
 
 
 def routes_by_pid(store: Store, day: date | None) -> pl.LazyFrame:
-    """Each (`pid`, `rt`) that ran on `day`, or on any exported day."""
+    """Each (`pid`, `rt`) that ran on `day`, or on any exported day. A run on two routes doesn't say which is which."""
     return (
         store.scan_days("runs", None if day is None else [day])
+        .filter(pl.col("rts").list.len() == 1)
         .select("rt", pl.col("pids").alias("pid"))
         .explode("pid")
         .unique()
@@ -68,7 +69,9 @@ def routes(day: date, store: StoreDep) -> list[Json]:
     found = (
         store.scan(day, "runs")
         .group_by("rt")
-        .agg(pl.len().alias("runs"), pl.col("pids").list.explode().unique().sort())
+        .agg(pl.len().alias("runs"))
+        .join(routes_by_pid(store, day).group_by("rt").agg(pl.col("pid").sort().alias("pids")), on="rt", how="left")
+        .with_columns(pl.col("pids").fill_null([]))
         .sort(route_order())
     )
     return json_rows(found.collect())
@@ -81,7 +84,7 @@ def runs(
     """The day's runs on a route, a pattern, a vehicle, or all of those together."""
     wanted: list[pl.Expr] = []
     if rt is not None:
-        wanted.append(pl.col("rt") == rt)
+        wanted.append(pl.col("rts").list.contains(rt))
     if pid is not None:
         wanted.append(pl.col("pids").list.contains(pid))
     if vid is not None:
@@ -121,7 +124,7 @@ def run_details(day: date, vid: str, stst: int, store: StoreDep) -> Json:
     """The run's row, and the direction and end stops of the pattern versions it started and ended on."""
     this = (pl.col("vid") == vid, pl.col("stst") == stst)
     row = one(json_rows(store.scan(day, "runs").filter(*this).collect()), f"no run {day}/{vid}/{stst}")
-    on = store.scan(day, "pings").filter(pl.col("rt") == row["rt"], *this).drop_nulls("version")
+    on = store.scan(day, "pings").filter(pl.col("rt").is_in(row["rts"]), *this).drop_nulls("version")
     ends = json_rows(on.sort("tmstmp").select("pid", "version").collect())
     if not ends:
         return {"day": str(day), **row, "rtdir": None, "first_stop": None, "last_stop": None}

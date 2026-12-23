@@ -98,22 +98,28 @@ def day_base(day: date, *, starts_at: str = "first_departure", stst: str = "stst
 
 
 def pick_run_trips(run_pids: pl.DataFrame, run_trips: pl.DataFrame) -> pl.DataFrame:
-    """Each run's one trip, `(vid, stst, trip_id)`: the trip of the pid it reported most, among pids with a trip."""
-    return (
-        run_pids.join(run_trips.drop_nulls("trip_id"), on=["rt", "stst", "pid"])
-        .sort(["vid", "stst", "pings", "pid"], descending=[False, False, True, False])
-        .unique(["vid", "stst"], keep="first", maintain_order=True)
-        .select("vid", "stst", "trip_id")
+    """The trip of each pid a run reported, `(vid, stst, pid, rt, pings, trip_id)`, the most reported pid first.
+
+    A pid with no trip of its own, such as a detour the run changed to, takes the one of the run's most reported pid
+    that has one on the same route. A run can report two routes, and then each has its own trip.
+    """
+    own = run_pids.join(run_trips, on=["rt", "stst", "pid"], how="left").sort(
+        ["vid", "stst", "pings", "pid"], descending=[False, False, True, False]
+    )
+    route = ["vid", "stst", "rt"]
+    of_route = own.drop_nulls("trip_id").unique(route, keep="first").select(*route, route_trip="trip_id")
+    return own.join(of_route, on=route, how="left", maintain_order="left").select(
+        "vid", "stst", "pid", "rt", "pings", pl.coalesce("trip_id", "route_trip").alias("trip_id")
     )
 
 
 def add_schedule(labels: pl.DataFrame, trips: pl.DataFrame, stop_times: pl.DataFrame, day: date) -> pl.DataFrame:
-    """`labels` with `scheduled_at` and `delay_s`, from each run's trip in `trips`, matched on stop and visit."""
+    """`labels` with `scheduled_at` and `delay_s`, from the trip of the label's pid in `trips`, on stop and visit."""
     first = stop_times.group_by("trip_id").agg(pl.col("departure_time").min().alias("first_departure"))
-    base = trips.join(first, on="trip_id", how="left").with_columns(day_base(day).alias("base")).drop("first_departure")
+    base = trips.join(first, on="trip_id", how="left").select("vid", "stst", "pid", "trip_id", base=day_base(day))
     times = stop_times.select("trip_id", pl.col("stop_id").alias("stpid"), "visit", "departure_time")
     return (
-        labels.join(base, on=["vid", "stst"], how="left")
+        labels.join(base, on=["vid", "stst", "pid"], how="left")
         .join(times, on=["trip_id", "stpid", "visit"], how="left")
         .with_columns((pl.col("base") + pl.duration(seconds="departure_time")).alias("scheduled_at"))
         .with_columns(((pl.col("departed_at") - pl.col("scheduled_at")).dt.total_microseconds() / 1e6).alias("delay_s"))

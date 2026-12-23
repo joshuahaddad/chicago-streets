@@ -76,7 +76,8 @@ def summarise_runs(
 ) -> pl.DataFrame:
     """One row a run: its pings by verdict, its labels, and its trip. `max_place_error_ft` is over its kept pings."""
     of_pings = pings.sort("tmstmp").group_by(RUN).agg(
-        pl.col("rt").first(),
+        pl.col("rt").mode(maintain_order=True).first(),
+        pl.col("rt").unique(maintain_order=True).alias("rts"),
         pl.col("pid").unique(maintain_order=True).alias("pids"),
         pl.col("des").last(),
         pl.col("tablockid").last(),
@@ -98,7 +99,7 @@ def summarise_runs(
         of_pings.join(of_labels, on=RUN, how="left").join(expected, on=RUN, how="left").join(trips, on=RUN, how="left")
     )
     return runs.with_columns(pl.col("stops_labelled", "withdrawn").fill_null(0)).select(
-        "rt", *RUN, "pids", "des", "tablockid", "trip_id", "feed_id", "first_ping", "last_ping", "pings",
+        "rt", *RUN, "rts", "pids", "des", "tablockid", "trip_id", "feed_id", "first_ping", "last_ping", "pings",
         *[v for v in VERDICTS if v != KEPT], "stops_expected", "stops_labelled", "withdrawn", "max_bracket_s",
         "max_gap_s", "max_place_error_ft", "median_delay_s",
     ).sort("rt", *RUN)  # fmt: skip
@@ -169,12 +170,13 @@ def build_day(conn: psycopg.Connection, url: str, day: date, *, folder: Path, da
     seen = pl.read_database_uri(SEEN, url, engine="adbc", execute_options={"parameters": (day,)})
     schedule = read_schedule(conn, url, day)
     run_pids = pings.group_by("rt", *RUN, "pid").agg(pl.len().alias("pings"))
-    trips = pick_run_trips(run_pids, schedule.run_trips)
-    routes = pings.select("rt", *RUN).unique()
+    trips = pick_run_trips(run_pids, schedule.run_trips).unique([*RUN, "pid"], keep="first", maintain_order=True)
     labels = add_schedule(newest_labels(seen), trips, schedule.stop_times, day)
-    labels = labels.join(routes, on=RUN, how="left").select(LABEL_COLUMNS).sort("rt", *RUN, "departed_at", "seq")
-    trips = trips.with_columns(pl.lit(schedule.feed_id).alias("feed_id"))
-    runs = summarise_runs(pings, labels, judged.runs, trips)
+    labels = labels.join(trips.select(*RUN, "pid", "rt"), on=[*RUN, "pid"], how="left")
+    labels = labels.select(LABEL_COLUMNS).sort("rt", *RUN, "departed_at", "seq")
+    run_trips = trips.drop_nulls("trip_id").unique(RUN, keep="first", maintain_order=True)
+    run_trips = run_trips.select(*RUN, "trip_id", pl.lit(schedule.feed_id).alias("feed_id"))
+    runs = summarise_runs(pings, labels, judged.runs, run_trips)
     tripless = runs.filter(pl.col("trip_id").is_null())
     missing = add_evidence(missing_trips(conn, schedule, day), pings, tripless)
 
@@ -184,7 +186,11 @@ def build_day(conn: psycopg.Connection, url: str, day: date, *, folder: Path, da
         one_verdict_a_ping(pings),
         departures_match(judged.events, current),
         equal_counts("label_count", datasets_labels=label_dataset.load(url, day).height, exported=current.height),
-        equal_counts("one_route_a_run", runs=runs.height, run_routes=routes.height),
+        equal_counts(
+            "one_row_a_run_and_a_label",
+            rows=runs.height + labels.height,
+            distinct=pings.select(RUN).n_unique() + seen.select(*RUN, "stpid", "visit").n_unique(),
+        ),
         Check(name="newest_feed", ok=schedule.newest, counts={}, examples=[]),
     ]
     write_parquet(pings.sort("rt", *RUN, "tmstmp"), folder / "pings.parquet")
@@ -204,6 +210,7 @@ def build_day(conn: psycopg.Connection, url: str, day: date, *, folder: Path, da
         "withdrawn": labels.height - current.height,
         "verdicts": {v: verdicts.get(v, 0) for v in VERDICTS},
         "runs_without_a_trip": runs["trip_id"].null_count(),
+        "runs_on_two_routes": runs.filter(pl.col("rts").list.len() > 1).height,
         "labels_without_a_schedule": current["scheduled_at"].null_count(),
         "pings_outside_the_window": counted[1],
         "pings_without_a_run": counted[2],
