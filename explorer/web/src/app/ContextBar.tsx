@@ -14,7 +14,7 @@ import type { RegisteredView } from './registry'
 const messageOf = (result: ApiResult<unknown>) =>
   result.error ? result.error.message : result.data === undefined && result.status === 'loading' ? 'Loading…' : undefined
 
-/** The patterns of a route, which name its pids. One that fails is only left unnamed. */
+/** The patterns of a route, which name its pids, busiest first. One that fails is only left unnamed. */
 function usePatterns(pids: number[] | undefined): Map<number, Pattern> {
   const [patterns, setPatterns] = useState(new Map<number, Pattern>())
   useEffect(() => {
@@ -94,12 +94,11 @@ function RoutePickers({ day, rt, pid, withPattern }: { day: string | undefined; 
           value={pid}
           options={(pids ?? []).map((id) => {
             const pattern = patterns.get(id)
+            const last = pattern?.points.findLast((point) => point.typ === 'S')
             return {
               value: id,
               label: pattern ? `${id} ${pattern.rtdir}` : String(id),
-              ...(pattern
-                ? { note: `${pattern.points.filter((point) => point.typ === 'S').length} stops, ${formatDistance(pattern.ln)}` }
-                : {}),
+              ...(pattern ? { note: `to ${last?.stpnm ?? 'an unnamed stop'}, ${formatDistance(pattern.ln)}` } : {}),
             }
           })}
           onChange={(next) => setScope({ pid: next })}

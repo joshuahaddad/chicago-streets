@@ -24,6 +24,7 @@ type Row = {
 
 const columns: Column<Row>[] = [
   { key: 'rt', header: 'Route', width: '72px', render: (r) => r.rt, sort: (r) => r.rt },
+  { key: 'pid', header: 'Pattern', width: '72px', render: (r) => r.pid, sort: (r) => r.pid },
   { key: 'dir', header: 'Direction', width: '100px', render: (r) => r.rtdir, sort: (r) => r.rtdir },
   {
     key: 'way',

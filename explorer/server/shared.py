@@ -35,13 +35,17 @@ def one(rows: list[Json], missing: str) -> Json:
 
 
 def routes_by_pid(store: Store, day: date | None) -> pl.LazyFrame:
-    """Each (`pid`, `rt`) that ran on `day`, or on any exported day. A run on two routes doesn't say which is which."""
+    """Each (`pid`, `rt`) that ran on `day`, or on any exported day, with its `runs`.
+
+    A run on two routes doesn't say which is which, so it isn't counted.
+    """
     return (
         store.scan_days("runs", None if day is None else [day])
         .filter(pl.col("rts").list.len() == 1)
         .select("rt", pl.col("pids").alias("pid"))
         .explode("pid")
-        .unique()
+        .group_by("rt", "pid")
+        .agg(pl.len().alias("runs"))
     )
 
 
@@ -65,12 +69,13 @@ def days(store: StoreDep) -> list[Json]:
 
 @router.get("/days/{day}/routes")
 def routes(day: date, store: StoreDep) -> list[Json]:
-    """The day's routes, with their runs and the patterns they reported."""
+    """The day's routes, with their runs and the patterns they reported, busiest first."""
+    by_pid = routes_by_pid(store, day).sort(pl.col("runs") * -1, "pid")
     found = (
         store.scan(day, "runs")
         .group_by("rt")
         .agg(pl.len().alias("runs"))
-        .join(routes_by_pid(store, day).group_by("rt").agg(pl.col("pid").sort().alias("pids")), on="rt", how="left")
+        .join(by_pid.group_by("rt", maintain_order=True).agg(pl.col("pid").alias("pids")), on="rt", how="left")
         .with_columns(pl.col("pids").fill_null([]))
         .sort(route_order())
     )
