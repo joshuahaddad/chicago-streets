@@ -130,7 +130,8 @@ function tripColumns(day: string): Column<TripRow>[] {
   ]
 }
 
-function Rows({ data, id, day }: { data: BehindData; id: MeasureId; day: string }) {
+function Rows({ data, day }: { data: BehindData; day: string }) {
+  const { measure: id } = data
   const runs = useMemo(() => runColumns(id, day), [id, day])
   const trips = useMemo(() => tripColumns(day), [day])
   const rows = data.rows
@@ -152,7 +153,7 @@ function Rows({ data, id, day }: { data: BehindData; id: MeasureId; day: string 
 export function Behind({ id, day, hour, rt }: Props) {
   const { list } = measureOf(id)
   const result = useApi(json<BehindData>('/api/health/runs', { measure: id, day, hour, rt }))
-  const total = result.data?.total
+  const total = result.stale ? undefined : result.data?.total
   const shown = result.data?.rows.length ?? 0
   return (
     <section id={BEHIND} className={`card ${styles.behind}`} aria-label="Behind the cell">
@@ -168,8 +169,8 @@ export function Behind({ id, day, hour, rt }: Props) {
         </Link>
       </header>
       <div className={styles.behindBody}>
-        <Async result={result} label="Loading runs" isEmpty={(d) => d.total === 0} empty={<Empty title="Nothing here">No {list.title} here.</Empty>}>
-          {(data) => <Rows data={data} id={id} day={day} key={`${id}/${day}/${hour}/${rt}`} />}
+        <Async result={result} label="runs" isEmpty={(d) => d.total === 0} empty={<Empty title="Nothing here">No {list.title} here.</Empty>}>
+          {(data) => <Rows data={data} day={day} key={`${data.measure}/${day}/${hour}/${rt}`} />}
         </Async>
       </div>
     </section>

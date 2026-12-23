@@ -9,7 +9,8 @@ export type Overview = {
   figures: (Figure & { measure: string; day: string })[]
 }
 export type Cell = Figure & { row: string; column: string | null; trips: number | null }
-export type GridData = { rows: string[]; columns: string[]; cells: Cell[] }
+/** Answers say what they are for: while the next one loads, the last is still on screen. */
+export type GridData = { measure: MeasureId; by: By; rows: string[]; columns: string[]; cells: Cell[] }
 export type RunRow = { rt: string; vid: string; stst: number; bad: number; of: number; worst: number | null; at: number }
 export type TripRow = {
   rt: string
@@ -23,9 +24,10 @@ export type TripRow = {
   run_stst: number | null
   at: number
 }
-export type Behind = { total: number; rows: (RunRow | TripRow)[] }
+export type Behind = { measure: MeasureId; total: number; rows: (RunRow | TripRow)[] }
 type Extreme = { rt: string; vid: string; stst: number; value: number }
 export type ShapeData = {
+  name: ShapeName
   edges: number[]
   bins: { count: number; usual: number | null }[]
   count: number
@@ -77,7 +79,7 @@ export const shapes = {
   run_missing: { title: 'Runs by the share of their stops with no label', of: 'runs', without: 'have no stored pattern', edge: (v: number) => formatPercent(v, 0), value: (v: number) => formatPercent(v, 0) },
 } as const
 
-const percentLabel = (share: number) => `${Number((share * 100).toFixed(2))}%`
+const percentLabel = (share: number) => `${Number((share * 100).toFixed(3))}%`
 const shares = (...breaks: number[]): Scale => ({ breaks, colors: heatRamp, labels: breaks.map(percentLabel) })
 const [early5, early1, onTime, late1, late5, late15] = delaySteps.map((s) => s.color) as [string, string, string, string, string, string]
 

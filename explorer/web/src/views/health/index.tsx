@@ -143,7 +143,8 @@ function sizing(cells: Cell[]): (runs: number) => number {
   return (n) => Math.max(0.3, Math.min(1, Math.sqrt(n / enough)))
 }
 
-function Heat({ data, id, by, day, hour, rt, overview }: HeatProps & { data: GridData }) {
+function Heat({ data, day, hour, rt, overview }: Omit<HeatProps, 'id' | 'by'> & { data: GridData }) {
+  const { measure: id, by } = data
   const measure = measureOf(id)
   const dayOf = useCallback((place: Place) => (by === 'day-hour' ? place.row : by === 'route-day' ? place.column! : day), [by, day])
   const hourOf = (place: Place) => (by === 'route-day' || place.column === null ? undefined : Number(place.column))
@@ -178,13 +179,14 @@ function Heat({ data, id, by, day, hour, rt, overview }: HeatProps & { data: Gri
         />
       )
     }
-    const why = cell && cell.runs > 0 ? 'nothing to judge it by' : cell && cell.trips ? `though ${formatNumber(cell.trips)} trips were due` : 'and none due'
-    return <TooltipRows title={title} rows={[{ label: why, value: cell && cell.runs > 0 ? 'Not known' : 'Nothing heard' }]} />
+    if (cell && cell.runs > 0) return <TooltipRows title={title} rows={[{ label: 'with nothing to judge it by', value: 'Not known' }]} />
+    if (cell?.trips) return <TooltipRows title={title} rows={[{ label: `though ${formatNumber(cell.trips)} trips were due`, value: 'Nothing heard' }]} />
+    return <TooltipRows title={title} rows={[{ label: 'and no trip due', value: 'Nothing here' }]} />
   }
 
   const pick = (place: Place) => {
     const next = { day: dayOf(place), hour: hourOf(place) }
-    if (!exported.has(next.day)) return
+    if (!exported.has(next.day) || !cells.has(`${place.row}/${place.column}`)) return
     go(by === 'day-hour' ? next : { ...next, rt: place.row })
     showBehind()
   }
@@ -211,8 +213,7 @@ function Heat({ data, id, by, day, hour, rt, overview }: HeatProps & { data: Gri
   )
 }
 
-function HeatCard(props: HeatProps) {
-  const { id, by, day, rt } = props
+function HeatCard({ id, by, day, hour, rt, overview }: HeatProps) {
   const measure = measureOf(id)
   const { parent, cuts } = family(id)
   const grid = useApi(
@@ -236,8 +237,8 @@ function HeatCard(props: HeatProps) {
       )}
       <Key measure={measure} />
       <div className={styles.heatBody}>
-        <Async result={grid} label="Loading the heatmap">
-          {(data) => <Heat {...props} data={data} />}
+        <Async result={grid} label="the heatmap">
+          {(data) => <Heat data={data} day={day} hour={hour} rt={rt} overview={overview} />}
         </Async>
       </div>
       {by !== 'day-hour' && <p className={styles.foot}>Worst routes first, a route with few runs lower down than one with many.</p>}
@@ -252,7 +253,7 @@ export default function Health() {
   const overview = useApi(json<Overview>('/api/health/overview', { rt }))
   return (
     <View layout="scroll">
-      <Async result={overview} label="Loading every day (about 10 seconds when some are new)">
+      <Async result={overview} label="every day (up to 20 seconds when they are all new)">
         {(data) => {
           const kind = data.days.find((d) => d.day === day)?.kind ?? 'weekday'
           const others = data.days.filter((d) => d.kind === kind && d.exported && d.day !== day).length

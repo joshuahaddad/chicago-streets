@@ -150,11 +150,12 @@ function health(kind: string | undefined, query: URLSearchParams): unknown {
     const rows = query.get('by') === 'day-hour' ? DAYS : ROUTES
     const columns = byDay ? DAYS.toReversed() : Array.from({ length: 20 }, (_, i) => String(i + 5))
     const cells = rows.flatMap((row, r) => [...columns, null].map((column, c) => ({ row, column, trips: 40, ...figure(r, c) })))
-    return { rows, columns, cells }
+    return { measure: query.get('measure'), by: query.get('by'), rows, columns, cells }
   }
   if (kind === 'runs') {
     const rows = runs(day).filter((r) => r.stops_expected! > r.stops_labelled)
     return {
+      measure: query.get('measure'),
       total: rows.length,
       rows: rows.map((r) => ({ rt: r.rt, vid: r.vid, stst: r.stst, bad: 3, of: STOPS, worst: r.max_bracket_s, at: r.first_ping })),
     }
@@ -162,6 +163,7 @@ function health(kind: string | undefined, query: URLSearchParams): unknown {
   if (kind !== 'shape') return undefined
   const end = { rt: 'F1', vid: '9100', stst: 18_000 }
   return {
+    name: query.get('name'),
     edges: [0.05, 0.2, 0.5],
     bins: [120, 30, 9, 1].map((count) => ({ count, usual: count * 1.2 })),
     count: 160,

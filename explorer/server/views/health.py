@@ -288,8 +288,8 @@ def kind_of(day: date) -> str:
     return {5: "Saturday", 6: "Sunday"}.get(day.weekday(), "weekday")
 
 
-def all_cells(store: Store) -> pl.DataFrame:
-    """Every measure's cells on every finished day, each with its `kind` of day."""
+def all_cells(store: Store, *wanted: pl.Expr) -> pl.DataFrame:
+    """Every measure's cells on every finished day that are `wanted`, each with its `kind` of day."""
     days = store.days()
     if not days:
         raise NotExported("no day is exported")
@@ -297,7 +297,7 @@ def all_cells(store: Store) -> pl.DataFrame:
         summary(store, day, "cells").with_columns(pl.lit(day).alias("day"), pl.lit(kind_of(day)).alias("kind"))
         for day in days
     ]
-    return pl.concat(each).collect()
+    return pl.concat(each).filter(*wanted).collect()
 
 
 def cells(every: pl.DataFrame, measure: str) -> pl.DataFrame:
@@ -368,9 +368,9 @@ def overview(store: StoreDep, rt: str | None = None) -> Json:
     """Every measure on every day, over the whole day, for one route or all of them."""
     exported = set(store.days())
     figures = []
-    every = all_cells(store)
+    every = all_cells(store, of_route(rt))
     for name in MEASURES:
-        whole = cells(every, name).filter(of_route(rt), pl.col("hour").is_null()).drop_nulls("kind")
+        whole = cells(every, name).filter(pl.col("hour").is_null()).drop_nulls("kind")
         figures += json_rows(whole.select(pl.lit(name).alias("measure"), "day", "bad", "of", "value", "runs"))
     return {
         "days": [{"day": str(d), "kind": kind_of(d), "exported": d in exported} for d in calendar(store)],
@@ -431,6 +431,8 @@ def grid(store: StoreDep, measure: str, by: By, day: date | None = None, rt: str
         else []
     )
     return {
+        "measure": measure,
+        "by": by,
         "rows": rows,
         "columns": columns,
         "cells": json_rows(found.select("row", "column", "bad", "of", "value", "runs", "trips")),
@@ -452,7 +454,7 @@ def runs(store: StoreDep, measure: str, day: date, hour: int | None = None, rt: 
         wanted.append(hour_of(day, chosen.time) == hour)
     rows = rows_of(store, day, chosen.source).filter(*wanted)
     if chosen.source == "trips":
-        return missing_trips(store, day, rows.filter(chosen.bad))
+        return {"measure": measure} | missing_trips(store, day, rows.filter(chosen.bad))
     at = pl.col("first_ping" if chosen.source == "runs" else chosen.time)
     found = (
         rows.select(
@@ -474,7 +476,7 @@ def runs(store: StoreDep, measure: str, day: date, hour: int | None = None, rt: 
         .sort(*chosen.order, "vid", "stst", descending=[*[True] * len(chosen.order), False, False], nulls_last=True)
         .collect()
     )
-    return {"total": found.height, "rows": json_rows(found.head(MOST_RUNS))}
+    return {"measure": measure, "total": found.height, "rows": json_rows(found.head(MOST_RUNS))}
 
 
 def missing_trips(store: Store, day: date, trips: pl.LazyFrame) -> Json:
@@ -531,6 +533,7 @@ def shape(store: StoreDep, name: str, day: date, rt: str | None = None) -> Json:
     )
     least, most = pl.collect_all([values.bottom_k(1, by="value"), values.top_k(1, by="value")])
     return {
+        "name": name,
         "edges": list(chosen.edges),
         "bins": [{"count": today.get(n, 0), "usual": usual.get(n, 0.0) if usual else None} for n in bins],
         "count": count,

@@ -207,6 +207,7 @@ def test_a_run_is_listed_with_its_worst_value_and_when(client):
 
     when = int((at(SATURDAY, 9) - datetime(1970, 1, 1)).total_seconds() * 1000)
     assert found == {
+        "measure": "bracket_120",
         "total": 1,
         "rows": [{"rt": "9", "vid": "1", "stst": 32_400, "bad": 2, "of": 2, "worst": 1200, "at": when}],
     }

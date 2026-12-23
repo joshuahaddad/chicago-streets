@@ -34,11 +34,11 @@ function binName(name: ShapeName, edges: number[], i: number): string {
 }
 
 /** Counts by bin on a log scale, so 60 impossible values show beside 300,000 likely ones. */
-function Bars({ data, name, over, kind }: { data: ShapeData; name: ShapeName; over: Measure['over']; kind: string }) {
+function Bars({ data, over, kind }: { data: ShapeData; over: Measure['over']; kind: string }) {
   const box = useRef<HTMLDivElement>(null)
   const { width } = useSize(box)
   const [active, setActive] = useState<{ bin: number; x: number; y: number } | null>(null)
-  const { bins, edges } = data
+  const { name, bins, edges } = data
   const step = width / bins.length
   const top = Math.log10(Math.max(10, ...bins.flatMap((b) => [b.count, b.usual ?? 0]))) + 0.4
   const height = (count: number) => (count < 0.5 ? 0 : ((Math.log10(count) + 0.4) / top) * HEIGHT)
@@ -95,7 +95,8 @@ function Bars({ data, name, over, kind }: { data: ShapeData; name: ShapeName; ov
   )
 }
 
-function Ends({ data, name, day }: { data: ShapeData; name: ShapeName; day: string }) {
+function Ends({ data, day }: { data: ShapeData; day: string }) {
+  const { name } = data
   const end = (which: 'least' | 'most') => {
     const it = data[which]
     if (!it) return null
@@ -123,7 +124,7 @@ export function Shape({ id, day, rt, kind }: { id: MeasureId; day: string; rt: s
   const result = useApi(name ? json<ShapeData>('/api/health/shape', { name, day, rt }) : null)
   if (!name) return null
   const { title, of, without } = shapes[name]
-  const data = result.data
+  const data = result.stale ? undefined : result.data
   return (
     <ChartCard
       title={title}
@@ -135,11 +136,11 @@ export function Shape({ id, day, rt, kind }: { id: MeasureId; day: string; rt: s
         </>
       }
     >
-      <Async result={result} label="Loading the shape" isEmpty={(d) => d.count === 0} empty={<Empty title={`No ${of} that day`} />}>
+      <Async result={result} label="the shape" isEmpty={(d) => d.count === 0} empty={<Empty title={`No ${of} that day`} />}>
         {(d) => (
           <>
-            <Bars data={d} name={name} over={over} kind={kind} />
-            <Ends data={d} name={name} day={day} />
+            <Bars data={d} over={over} kind={kind} />
+            <Ends data={d} day={day} />
           </>
         )}
       </Async>
