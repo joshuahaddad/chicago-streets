@@ -74,6 +74,8 @@ type Props = {
   height?: number
   /** Which axes zoom and pan. */
   zoom?: 'x' | 'xy' | 'none'
+  /** A fixed width in px for the y axis's labels, so charts one above the other line up. */
+  gutter?: number
   /** The part shown, to keep it in the URL. Leave both out and the plot keeps it itself. */
   view?: PlotView | undefined
   onView?: (view: PlotView | undefined) => void
@@ -290,7 +292,7 @@ function shifted([d0, d1]: Domain, [full0, full1]: Domain, by: number): Domain {
  * resets. Arrow keys walk a line's points, `+`, `-` and `0` zoom, Enter clicks.
  */
 export function Plot(props: Props) {
-  const { label, x: xAxis, y: yAxis, marks, height: fixedHeight, zoom = 'x', cursor, tooltip, onClick, onView } = props
+  const { label, x: xAxis, y: yAxis, marks, height: fixedHeight, zoom = 'x', gutter, cursor, tooltip, onClick, onView } = props
   const root = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const { width, height } = useSize(root)
@@ -308,7 +310,7 @@ export function Plot(props: Props) {
   const plotHeight = Math.max(0, height - TOP - BOTTOM)
   const y = useMemo(() => linear(view.y, [TOP + plotHeight, TOP]), [view, plotHeight])
   const yTicks = useSame(ticksOf(yAxis, view.y, y, Math.max(2, plotHeight / 44), 15))
-  const left = Math.min(width * 0.3, 14 + Math.max(24, ...yTicks.map((t) => textWidth(t.label))))
+  const left = gutter ?? Math.min(width * 0.3, 14 + Math.max(24, ...yTicks.map((t) => textWidth(t.label))))
   const plotWidth = Math.max(0, width - left - RIGHT)
   const x = useMemo(() => linear(view.x, [left, left + plotWidth]), [view, left, plotWidth])
   const xTicks = useSame(ticksOf(xAxis, view.x, x, Math.max(2, plotWidth / 80), 48))
