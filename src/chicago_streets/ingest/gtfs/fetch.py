@@ -12,10 +12,11 @@ A failed download or a Postgres failure records nothing, so the next day's run t
 so later runs get a 304 for it until CTA publishes a newer feed. To load a refused feed on purpose,
 call `load_feed` on its kept zip, or delete its row and let the next run fetch it again.
 
-`main` is the scheduled job's command, `python -m chicago_streets.ingest.gtfs.fetch`. It reads its
-settings from the environment (`read_settings`): `DATABASE_URL`, a libpq connection string, and
-`GTFS_ARCHIVE_DIR`, the directory that keeps the zips. It exits 0 when the run succeeded, a 304
-included, and 1 when it failed.
+The daily run is Dagster's `gtfs_feed` asset (`orchestration.definitions`), which calls `fetch_and_load`.
+`main` is the same fetch as a command, `python -m chicago_streets.ingest.gtfs.fetch`, for a run by
+hand. It reads its settings from the environment (`read_settings`): `DATABASE_URL`, a libpq connection
+string, and `GTFS_ARCHIVE_DIR`, the directory that keeps the zips. It exits 0 when the run succeeded,
+a 304 included, and 1 when it failed.
 """
 
 import logging

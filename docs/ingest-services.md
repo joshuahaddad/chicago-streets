@@ -10,7 +10,7 @@ The ingest services poll Bus Tracker's vehicle positions and store them in Postg
 | `writer` | [`ingest/bus_tracker/stream.py`](../src/chicago_streets/ingest/bus_tracker/stream.py) `main`: the stream into Postgres | unless stopped |
 | `poller` | [`ingest/bus_tracker/poller.py`](../src/chicago_streets/ingest/bus_tracker/poller.py) `main`: Bus Tracker onto the stream | unless stopped; 60 s to stop |
 | `watcher` | [`ingest/bus_tracker/watcher.py`](../src/chicago_streets/ingest/bus_tracker/watcher.py) `main`: Bus Tracker's patterns into Postgres, versioned | unless stopped; 30 s to stop |
-| `gtfs-fetch` | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `main`: one fetch and load of the schedule | only when run |
+| `gtfs-fetch` | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `main`: one fetch and load of the schedule, by hand. Dagster's `gtfs_feed` asset runs the same fetch each day ([orchestration](orchestration.md)) | only when run |
 
 ## Setup
 
