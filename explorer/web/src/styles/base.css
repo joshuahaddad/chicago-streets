@@ -1015,7 +1015,7 @@ main:focus {
 .map-legend {
   top: 10px;
   left: 10px;
-  max-width: calc(100% - 70px);
+  max-width: min(380px, calc(100% - 70px));
   padding: 6px 10px;
 }
 

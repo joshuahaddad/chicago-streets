@@ -1,7 +1,7 @@
 import 'maplibre-gl/dist/maplibre-gl.css'
 import type { Layer, PickingInfo } from '@deck.gl/core'
 import { MapboxOverlay } from '@deck.gl/mapbox'
-import { type MapLibreEvent, Map as MapLibreMap, NavigationControl, type StyleSpecification, setWorkerUrl } from 'maplibre-gl'
+import { type MapLibreEvent, Map as MapLibreMap, MercatorCoordinate, NavigationControl, type StyleSpecification, setWorkerUrl } from 'maplibre-gl'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { Tooltip } from '@/ui/Tooltip'
@@ -14,7 +14,7 @@ const PLAIN: StyleSpecification = {
   sources: {},
   layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f2f3f0' } }],
 }
-const PADDING = 48
+const PADDING = 32
 const CHICAGO: Camera = [-87.68, 41.86, 10]
 
 /** Longitude, latitude and zoom. `p.camera()` keeps one in the URL. */
@@ -55,6 +55,21 @@ const same = (a: readonly number[] | undefined, b: readonly number[] | undefined
 const cameraOf = (map: MapLibreMap): Camera => {
   const { lng, lat } = map.getCenter()
   return [lng, lat, map.getZoom()]
+}
+
+/** Room round a box so that the legend covers none of it: centred if that is clear, else below the legend or beside it. */
+function clearOf(legend: HTMLElement | null, map: MapLibreMap, [west, south, east, north]: Bounds) {
+  const even = { top: PADDING, bottom: PADDING, left: PADDING, right: PADDING }
+  if (!legend) return even
+  const { clientWidth, clientHeight } = map.getContainer()
+  const [legendRight, legendBottom] = [legend.offsetLeft + legend.offsetWidth, legend.offsetTop + legend.offsetHeight]
+  const zoom = (padding: typeof even) => map.cameraForBounds([west, south, east, north], { padding })?.zoom ?? 0
+  const [a, b] = [MercatorCoordinate.fromLngLat([west, north]), MercatorCoordinate.fromLngLat([east, south])]
+  const px = 512 * 2 ** zoom(even)
+  if ((clientWidth - (b.x - a.x) * px) / 2 > legendRight || (clientHeight - (b.y - a.y) * px) / 2 > legendBottom) return even
+  const below = { ...even, top: Math.min(legendBottom + PADDING / 2, clientHeight * 0.4) }
+  const beside = { ...even, left: legendRight + PADDING / 2 }
+  return clientWidth - beside.left > 2 * PADDING && zoom(beside) > zoom(below) ? beside : below
 }
 
 /** The basemap with deck.gl layers over it. It fills its parent. */
@@ -127,9 +142,8 @@ export function MapView({ layers, camera, onCamera, fit, tooltip, children }: Pr
     if (camera && !same(camera, before.camera) && !same(camera, cameraOf(map))) {
       map.jumpTo({ center: [camera[0], camera[1]], zoom: camera[2] })
     } else if (fit && !same(fit, before.fit) && (before.fit || !camera)) {
-      const top = Math.min((legend.current?.offsetHeight ?? 0) + PADDING, map.getContainer().clientHeight * 0.4)
       map.fitBounds([fit[0], fit[1], fit[2], fit[3]], {
-        padding: { top, bottom: PADDING, left: PADDING, right: PADDING },
+        padding: clearOf(legend.current, map, fit),
         maxZoom: 15,
         animate: before.fit !== undefined,
       })
