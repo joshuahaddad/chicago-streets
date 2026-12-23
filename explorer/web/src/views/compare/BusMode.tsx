@@ -197,7 +197,7 @@ function Gantt({ days, toolbar, bus, fleet }: { days: CompareDay[]; toolbar: Rea
           : 'No two of its runs overlap. '}
         {bus.jumps.length > 0
           ? `${plural(bus.jumps.length, 'time')} it went from one run to another faster than 100 mph: ${bus.jumps.map((j) => `${formatDay(j.day)} at ${formatClock(j.at)}`).slice(0, 4).join(', ')}.`
-          : 'It never changed runs faster than a bus can drive.'}{' '}
+          : 'No change of run looks faster than 100 mph.'}{' '}
         <span className="muted">
           {formatNumber(withAny)} of {formatNumber(fleet.length)} buses have an overlap.
         </span>
