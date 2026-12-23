@@ -280,7 +280,7 @@ export function Strings({ day, info, pings: pingTable, departures: departureTabl
         <TooltipRows
           title={nameOf(ping.id)}
           rows={[
-            { label: 'set aside', value: verdictOf(ping.verdict).label },
+            { label: 'not kept', value: verdictOf(ping.verdict).label },
             { label: 'clock', value: formatServiceTime(at, { withSeconds: true }) },
             { label: 'along the pattern', value: formatDistance(feet) },
           ]}
@@ -336,7 +336,7 @@ export function Strings({ day, info, pings: pingTable, departures: departureTabl
             checked={state.timetable}
             onChange={(on) => set({ timetable: on })}
           />
-          <Checkbox label={`Pings set aside (${formatNumber(dropped.length)})`} checked={state.dropped} onChange={(on) => set({ dropped: on })} />
+          <Checkbox label={`Pings not kept (${formatNumber(dropped.length)})`} checked={state.dropped} onChange={(on) => set({ dropped: on })} />
           {others.length > 0 && (
             <Checkbox label={`Other patterns (${others.length})`} checked={state.shared} onChange={(on) => set({ shared: on })} />
           )}

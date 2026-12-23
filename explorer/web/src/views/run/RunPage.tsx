@@ -101,13 +101,13 @@ function Facts({ model, onGo, onDropped }: { model: Model; onGo: (pin: Pin, from
   const { run, stops, pings, sec, silences } = model
   const widest = maxBy(stops.filter(isLabelled), (s) => s.bracket_s)
   const silence = maxBy(silences, (s) => s.to - s.from)
-  const farthest = maxBy(pings, (p) => p.place_error_ft)
+  const farthest = maxBy(pings.filter((p) => p.verdict === 'kept'), (p) => p.place_error_ft)
   const dropped = pings.filter((p) => p.verdict !== 'kept' && p.verdict !== 'before_start').length
   return (
     <div className={styles.facts}>
       <Fact label="Labelled" value={run.stops_expected === null ? 'none, no stored pattern' : `${run.stops_labelled} of ${run.stops_expected} stops`} />
       {run.withdrawn > 0 && <Fact label="Withdrawn" value={formatNumber(run.withdrawn)} />}
-      {run.median_delay_s !== null && <Fact label="Median" value={formatDelay(run.median_delay_s)} />}
+      {run.median_delay_s !== null && <Fact label="Median delay" value={formatDelay(run.median_delay_s)} />}
       {widest?.from_ping && widest.to_ping && (
         <Fact
           label="Bracket up to"
@@ -127,7 +127,7 @@ function Facts({ model, onGo, onDropped }: { model: Model; onGo: (pin: Pin, from
           onClick={() => onGo({ ping: farthest }, sec(farthest.tmstmp), sec(farthest.tmstmp))}
         />
       )}
-      {dropped > 0 && <Fact label="Dropped" value={`${dropped} of ${run.pings} pings`} odd onClick={onDropped} />}
+      {dropped > 0 && <Fact label="Pings set aside" value={`${dropped} of ${run.pings}`} odd onClick={onDropped} />}
     </div>
   )
 }

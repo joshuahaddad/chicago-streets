@@ -2,8 +2,13 @@ import { isOutline, shapeSvg } from '@/chart/shapes'
 import { formatNumber } from '@/lib/format'
 import { type Shape, VERDICTS, type Verdict, verdictStyle } from '@/lib/tokens'
 
-export function Mark({ color, shape = 'square', size = 12 }: { color: string; shape?: Shape | 'line'; size?: number }) {
+type Key = Shape | 'line' | 'dashes'
+
+export function Mark({ color, shape = 'square', size = 12 }: { color: string; shape?: Key; size?: number }) {
   if (shape === 'line') return <span className="line-key" style={{ background: color }} aria-hidden />
+  if (shape === 'dashes') {
+    return <span className="line-key" style={{ background: `linear-gradient(90deg, ${color} 6px, transparent 6px 9px, ${color} 9px)` }} aria-hidden />
+  }
   const outline = isOutline(shape)
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden className="mark">
@@ -12,7 +17,7 @@ export function Mark({ color, shape = 'square', size = 12 }: { color: string; sh
   )
 }
 
-export type LegendItem = { label: string; color: string; shape?: Shape | 'line'; count?: number; title?: string }
+export type LegendItem = { label: string; color: string; shape?: Key; count?: number; title?: string }
 
 type LegendProps = {
   title?: string

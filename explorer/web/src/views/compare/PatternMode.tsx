@@ -273,7 +273,7 @@ function TimeByHour({ shown, kind, picked, title, feet, whole, onWhole }: TimePr
                   { label: `all ${kindName}`, color: kindColor(kind), shape: 'line' as const },
                 ]
               : kinds.map((k) => ({ label: k.label, color: k.color, shape: 'line' as const }))),
-            ...(whole ? [{ label: `- - the timetable’s, ${kindName}`, color: ink.text, shape: 'line' as const }] : []),
+            ...(whole ? [{ label: `the timetable’s, ${kindName}`, color: ink.text, shape: 'dashes' as const }] : []),
           ]}
         />
       }
@@ -308,7 +308,7 @@ function TimeByHour({ shown, kind, picked, title, feet, whole, onWhole }: TimePr
 }
 
 const HOURS = Array.from({ length: 24 }, (_, i) => i + 4)
-const hourNames = HOURS.map((h) => String(h % 24))
+const hourNames = HOURS.map((h) => String(h % 24).padStart(2, '0'))
 const hourTitle = (hour: number) => `${formatServiceTime(hour * HOUR)} to ${formatServiceTime((hour + 1) * HOUR)}`
 
 function DaysByHour({ shown, days, picked, feet, onDay }: { shown: Leg[]; days: CompareDay[]; picked: string | undefined; feet: number; onDay: (day: string) => void }) {

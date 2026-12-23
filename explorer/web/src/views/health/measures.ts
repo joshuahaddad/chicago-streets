@@ -161,8 +161,8 @@ export const measures = {
     list: { title: 'runs over 15 min off', order: 'the farthest first, minus being early', bad: 'Departures', worst: 'Farthest off', worstFormat: formatDuration },
   },
   delay_median: {
-    label: 'Middle delay',
-    means: 'The middle departure’s delay, of those with a scheduled time: minus is early. By the time of departure.',
+    label: 'Median delay',
+    means: 'The median departure’s delay, of those with a scheduled time: minus is early. By the time of departure.',
     unit: 'departures over 15 min off',
     scale: {
       breaks: [-300, -60, 60, 300, 900],
@@ -189,7 +189,7 @@ export const measures = {
   pings: {
     label: 'Pings against normal',
     short: 'Pings heard',
-    means: 'Pings heard, against the middle count of the other days of its kind at that hour.',
+    means: 'Pings heard, against the median count of the other days of its kind at that hour.',
     unit: 'pings',
     scale: {
       breaks: [0.5, 0.8, 0.93, 1.07, 1.25],

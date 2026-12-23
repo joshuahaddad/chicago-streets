@@ -56,7 +56,7 @@ const columns: Column<Found>[] = [
   { key: 'pings', header: 'Pings', width: '62px', ...right, render: (r) => formatNumber(r.pings), sort: (r) => r.pings },
   {
     key: 'dropped',
-    header: 'Dropped',
+    header: 'Set aside',
     width: 'minmax(90px, 0.7fr)',
     ...right,
     render: (r) => (

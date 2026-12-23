@@ -47,6 +47,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow-y: auto;
   container-type: size;
 }
 
@@ -275,7 +276,8 @@ button.fact:hover {
 
 @container (max-width: 940px) {
   .columns {
-    grid-template: minmax(0, 1.6fr) minmax(0, 1fr) / minmax(0, 1fr);
+    flex-shrink: 0;
+    grid-template: minmax(460px, 1.6fr) minmax(280px, 1fr) / minmax(0, 1fr);
   }
 
   .side {

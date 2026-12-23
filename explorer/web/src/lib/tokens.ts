@@ -13,7 +13,7 @@ export type Shape = 'circle' | 'square' | 'diamond' | 'triangle' | 'triangle-dow
 
 export const verdictStyle: Record<Verdict, { color: string; shape: Shape; label: string; meaning: string }> = {
   kept: { color: '#257de0', shape: 'circle', label: 'Kept', meaning: 'Used for the label' },
-  before_start: { color: '#d08a2e', shape: 'square', label: 'Before start', meaning: 'Set aside by the trip-start rule' },
+  before_start: { color: '#d08a2e', shape: 'square', label: 'Before start', meaning: 'Before the trip began: mostly a bus waiting at the first stop' },
   off_start: { color: '#8a4f14', shape: 'diamond', label: 'Off start', meaning: 'At or before the first stop, but over 1,500 ft from it' },
   stale: { color: '#64309a', shape: 'ring', label: 'Stale', meaning: 'Distance frozen after a silence' },
   backward: { color: '#c795e8', shape: 'triangle-down', label: 'Backward', meaning: 'Behind the farthest point reached' },

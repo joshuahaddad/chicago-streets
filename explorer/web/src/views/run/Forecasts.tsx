@@ -1,6 +1,7 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { memo } from 'react'
 import type { PlotHit, PlotMark } from '@/chart/Plot'
+import { formatDuration } from '@/lib/format'
 import { formatClock } from '@/lib/time'
 import { ink, seriesColors, verdictStyle } from '@/lib/tokens'
 import { Legend } from '@/ui/Legend'
@@ -11,11 +12,12 @@ import styles from './run.module.css'
 
 const CTA = seriesColors[2]
 const clock = (epochMs: number) => formatClock(epochMs, { withSeconds: true })
-const minutes = (seconds: number) => (seconds < 600 ? (seconds / 60).toFixed(1) : String(Math.round(seconds / 60)))
+/** To 5 s: a forecast is to the minute, and a departure is known to about 30 s. */
+const rough = (seconds: number) => formatDuration(Math.round(seconds / 5) * 5)
 
-/** CTA's time against what happened: `4.2 min too early`. */
+/** CTA's time against what happened: `4 min 10 s too early`. */
 export const missText = (seconds: number): string =>
-  Math.abs(seconds) < 30 ? 'about right' : `${minutes(Math.abs(seconds))} min too ${seconds < 0 ? 'early' : 'late'}`
+  Math.abs(seconds) < 30 ? 'about right' : `${rough(Math.abs(seconds))} too ${seconds < 0 ? 'early' : 'late'}`
 
 const lineOf = (forecasts: Forecast[], f: Forecast): PlotMark & { type: 'line' } => ({
   type: 'line',
@@ -83,7 +85,7 @@ export function ForecastTip({ forecast, stop }: { forecast: Forecast; stop: Fore
         { label: stop.kind === 'departure' ? 'CTA’s departure' : 'CTA’s arrival', value: clock(stop.at), color: CTA },
         { label: 'what the label says', value: stop.actual === null ? 'No label' : clock(stop.actual), color: verdictStyle.kept.color },
         ...(stop.miss_s === null ? [] : [{ label: 'against the label', value: missText(stop.miss_s) }]),
-        { label: `asked, ${minutes(Math.max(0, ahead))} min ahead`, value: clock(forecast.made_at) },
+        { label: `asked, ${rough(Math.max(0, ahead))} ahead`, value: clock(forecast.made_at) },
       ]}
     />
   )
@@ -127,11 +129,11 @@ export const ForecastBar = memo(function ForecastBar({ forecasts, chosen, onChoo
       />
       <p>
         Left of the bus’s path, CTA was too early. Right of it, too late. A line ends at 30 minutes or at the second-last stop because CTA’s
-        forecast does. CTA’s times are arrivals, where a label is a departure. Before a trip starts, its first stop’s time is usually the
+        forecast does. CTA’s times are arrivals, so a miss is against when the label has the bus arrive. Before a trip starts, its first stop’s time is usually the
         timetable’s.
       </p>
     </div>
   )
 })
 
-const text = (seconds: number | undefined) => (seconds === undefined ? '–' : `${minutes(seconds)} min`)
+const text = (seconds: number | undefined) => (seconds === undefined ? '–' : rough(seconds))
