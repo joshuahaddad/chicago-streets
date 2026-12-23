@@ -74,6 +74,10 @@ Health reads a small summary of each day from `EXPLORER_DATA_DIR/health/`, keyed
 
 `/api/timespace/{day}/holes` and `/patterns` are for a day. `/api/timespace/{day}/{pid}/` gives `stops`, `pings`, `departures` and `timetable` for a pattern. `/api/compare/` gives `days`, `patterns` and `buses` to choose from, then `pattern/{pid}` with its `runs` and `legs`, `trips/{pid}`, `trip/{pid}/{stst}`, `stop/{stpid}` with its `departures`, and `bus/{vid}`.
 
+### Replay's and Live's endpoints
+
+`/api/replay/{timeline,pings,lines,far}/{day}` give a day's bus counts by minute, its pings, its patterns' lines and the runs that kept a ping far off their line. `/api/live/buses` gives every bus's newest ping with a 10-minute trail, how old the read is, and an error in words when Postgres can't be read. Every open tab shares one read for 5 seconds.
+
 ## Who owns what
 
 Each view owns `explorer/server/views/<view>.py` and `explorer/web/src/views/<view>/`, and edits nothing else. The shell registers all of them from the start, so no view has to touch a shared file.
