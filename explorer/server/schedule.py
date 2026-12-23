@@ -180,7 +180,7 @@ def add_evidence(missing: pl.DataFrame, pings: pl.DataFrame, tripless: pl.DataFr
     near = starts.filter(
         pl.col("trip_stst") - pl.col("stst") >= 0, pl.col("trip_stst") - pl.col("stst") <= NEAR_SECONDS
     )
-    times = {rt: at.sort() for rt, at in pings.group_by("rt").agg("tmstmp").iter_rows()}
+    times = {str(rt): of_route["tmstmp"].sort() for (rt,), of_route in pings.select("rt", "tmstmp").group_by("rt")}
     heard = [
         0
         if (at := times.get(rt)) is None

@@ -26,15 +26,17 @@ Verdicts come from calling the labeller's own functions and seeing what each ste
 
 Times are UTC. Parquet holds `Datetime("ms")`. The API sends epoch milliseconds, and the web app shows Chicago time.
 
-- `pings.parquet`, sorted by `rt, vid, stst, tmstmp`: `vid, stst, rt, pid, version, tmstmp, inserted_at, lat, lon, hdg, pdist, dly, des, tablockid, verdict, speed_mph` (from the last kept ping, null when not kept), `gap_s` (since the run's last ping), `place_error_ft` (from the ping to where its `pdist` lies on the pattern's line).
-- `labels.parquet`: `rt, vid, stst, stpid, visit, seq, pid, version, arrived_at, departed_at, bracket_s, pattern_gap_s, pattern_backfilled, known_at, withdrawn, scheduled_at, delay_s` (departure less schedule).
-- `runs.parquet`, one row a run: `rt, vid, stst, pids, des, tablockid, trip_id, feed_id, first_ping, last_ping, pings`, one count for each verdict other than `kept`, `stops_expected, stops_labelled, withdrawn, max_bracket_s, max_gap_s, max_place_error_ft, median_delay_s`.
-- `missing_trips.parquet`: scheduled trips no run was matched to.
-- `manifest.json`: row counts, the checks' results and when the day was exported. It is written last, so a day without one isn't finished.
+- `pings.parquet`, sorted by `rt, vid, stst, tmstmp`: `vid, stst, rt, pid, version, tmstmp, inserted_at, lat, lon, hdg, pdist, dly, des, tablockid, verdict, speed_mph` (from the last kept ping, null when not kept or when a pid change starts a new track), `gap_s` (since the run's last ping), `place_error_ft` (from the ping to where its `pdist` lies on the pattern's line, null for `no_pattern`).
+- `labels.parquet`: `rt, vid, stst, stpid, visit, seq, pid, version, arrived_at, departed_at, bracket_s, pattern_gap_s, pattern_backfilled, known_at, withdrawn, scheduled_at, delay_s` (departure less schedule). One row a visit, its newest. A `withdrawn` one keeps the values of its last departure, and its `known_at` is when it was withdrawn.
+- `runs.parquet`, one row a run: `rt, vid, stst, pids, des, tablockid, trip_id, feed_id, first_ping, last_ping, pings`, one count for each verdict other than `kept`, `stops_expected, stops_labelled, withdrawn, max_bracket_s, max_gap_s, max_place_error_ft, median_delay_s`. `pids` is a list, in the order the run reported them. `trip_id` is the trip of the pid it reported most that has one, and its labels' schedule comes from it. `stops_expected` counts the stops on the stretches of pattern the run was cleaned onto, null with no stored pattern. `max_place_error_ft` is over the kept pings.
+- `missing_trips.parquet`: bus trips scheduled that service day, in the newest feed, that no run was matched to: `rt, trip_id, feed_id, service_date, pid, block_id, stst, starts_at, ends_at, stops, maybe_run, route_pings`. The service day is Bus Tracker's, so a trip CTA files at 00:30 on the 18th is in the 17th's file, with `service_date` the 18th and `stst` 88200. Missing isn't the same as cancelled: `maybe_run` is true when a run without a trip starts where this one would, and `route_pings` counts the route's pings during the trip, 0 when nothing was heard.
+- `manifest.json`: row counts, pings by verdict, the checks' results and when the day was exported (`explorer/server/manifest.py`). It is written last, so a day without one isn't finished.
 
-Once, not per day: `pattern_versions.parquet` and `pattern_points.parquet`, with `pdist` filled in for the waypoints by distance between the stops on either side.
+Once, not per day: `pattern_versions.parquet` and `pattern_points.parquet`, with `pdist` filled in for the waypoints by distance between the stops on either side. A version is its `first_seen`, in the `version` column, as in the other files. Every export writes them again.
 
 An export writes to a temporary folder and renames it, so running it again is safe.
+
+An export checks itself: the ping count against the database, one verdict a ping, the departures `label_run` gives from the same pings against the stored labels in every value, the label count against `datasets.labels.load`, one route a run, and that `run_trip` has the newest feed. A day that fails a check is still written, with the counts and `checks_ok` false in its manifest.
 
 ## Views
 
@@ -62,17 +64,21 @@ Flags are one JSON object a line in `EXPLORER_DATA_DIR/flags.jsonl`: `id, create
 
 Light and neutral, dense but calm, near GitHub's Primer and Buildkite. A slim global nav, a context bar, and a details panel on the right. Colour is used sparingly and always means something: blues, purples and earth tones. No dark neon, gradients or rainbow palettes. It works on a desktop and an iPad.
 
+## For a view's own endpoints
+
+`server/store.py` gives lazy scans of a day's files (`StoreDep`, then `store.scan(day, "pings").filter(...)`). `server/responses.py` turns a DataFrame into JSON rows (`json_rows`) or an Arrow stream (`arrow_response`). `server/database.py` makes a database URL read-only (`read_only_url`), for Live. Filter on `rt` first: `pings` and `labels` are sorted by it, so the rest of the file isn't read.
+
 ## Shared endpoints
 
-The data layer owns these, and the shell and every view may use them. A view's own endpoints live under `/api/<view>/`. Small answers are JSON. Anything over about 5,000 rows is an Arrow IPC stream. A missing thing is a 404 with `{"detail": "..."}`.
+The data layer owns these, and the shell and every view may use them. A view's own endpoints live under `/api/<view>/`. Small answers are JSON. Anything over about 5,000 rows is an Arrow IPC stream: times are Float64 epoch milliseconds, whole numbers Int32, strings dictionaries, all in one batch, so the browser never sees a BigInt. A missing thing is a 404 with `{"detail": "..."}`.
 
 | endpoint | gives |
 |---|---|
 | `GET /api/days` | `[{day, runs, pings, labels, routes, checks_ok, exported_at}]`, newest first |
 | `GET /api/days/{day}/routes` | `[{rt, runs, pids}]` |
-| `GET /api/days/{day}/runs?rt=&pid=&vid=` | rows of `runs.parquet`, at least one filter needed |
-| `GET /api/patterns/{pid}?version=` | `{pid, version, versions, rtdir, ln, points: [{seq, typ, stpid, stpnm, lat, lon, pdist}]}`, the newest version by default |
-| `GET /api/details/run/{day}/{vid}/{stst}` | the run's row, its route and first and last stop names |
-| `GET /api/details/stop/{stpid}?day=` | name, place, the patterns and routes through it, labels that day, median delay, the share with a bracket over 120 s |
-| `GET /api/details/pattern/{pid}?day=` | route, direction, stops, length, runs that day, median run time, coverage |
-| `GET /api/flags`, `POST /api/flags`, `DELETE /api/flags/{id}` | the flags file. `target` is `{type: run, stop, pattern, ping or other, id}` |
+| `GET /api/days/{day}/runs?rt=&pid=&vid=` | rows of `runs.parquet`, at least one filter needed (422 without) |
+| `GET /api/patterns/{pid}?version=` | `{pid, version, versions, rtdir, ln, points: [{seq, typ, stpid, stpnm, lat, lon, pdist}]}`, the newest version by default. `version` and `versions` are epoch milliseconds, oldest first. A run may be on an older version: pass its ping's or label's `version` |
+| `GET /api/details/run/{day}/{vid}/{stst}` | the run's row, with `day, rtdir, first_stop, last_stop` |
+| `GET /api/details/stop/{stpid}?day=` | `{stpid, stpnm, lat, lon, patterns: [{pid, rt, rtdir}], routes, day, labels, median_delay_s, share_long_bracket}`. The last three are null without `day`. A long bracket is over 120 s |
+| `GET /api/details/pattern/{pid}?day=` | `{pid, version, routes, rtdir, stops, first_stop, last_stop, ln, day, runs, median_run_s, coverage}`. The last three are null without `day`. The run time is from first to last labelled departure, over runs with 90% of their stops labelled. Coverage is labelled over expected stops |
+| `GET /api/flags`, `POST /api/flags`, `DELETE /api/flags/{id}` | the flags file. `POST` takes `{kind, note, url, target}` and answers 201 with the stored flag. `target` is `{type: run, stop, pattern, ping or other, id}`. `url` is stored as a path, without the host |
