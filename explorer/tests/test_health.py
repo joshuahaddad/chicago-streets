@@ -40,7 +40,9 @@ def label(
 
 
 def run(day, vid, *, rt="9", stst=32_400, trip="t", expected=10, labelled=10):
-    return {"rt": rt, "vid": vid, "stst": stst, "trip_id": trip, "first_ping": at(day, stst // 3600), "pings": 5} | {
+    return {"rt": rt, "vid": vid, "stst": stst, "trip_id": trip, "pings": 5} | {
+        "first_ping": at(day, stst // 3600, 5),
+        "last_ping": at(day, stst // 3600, 40),
         "stops_expected": expected,
         "stops_labelled": labelled,
     }
@@ -59,6 +61,7 @@ TYPES = {
     "departed_at": MS,
     "known_at": MS,
     "first_ping": MS,
+    "last_ping": MS,
     "starts_at": MS,
     "delay_s": pl.Float64,
     "pattern_gap_s": pl.Float64,
@@ -213,6 +216,16 @@ def test_a_run_is_listed_with_its_worst_value_and_when(client):
     }
 
 
+def ms(when):
+    return int((when - datetime(1970, 1, 1)).total_seconds() * 1000)
+
+
+def test_a_withdrawn_label_is_replayed_from_its_departure(client):
+    # It was withdrawn at 25:00, long after the bus had gone.
+    [row] = client.get(f"/api/health/runs?measure=withdrawn&day={SATURDAY}").json()["rows"]
+    assert row["at"] == ms(at(SATURDAY, 9))
+
+
 def test_a_missing_trip_is_listed_with_the_run_that_may_have_been_it(client):
     rows = client.get(f"/api/health/runs?measure=missing&day={SATURDAY}").json()["rows"]
 
@@ -221,6 +234,8 @@ def test_a_missing_trip_is_listed_with_the_run_that_may_have_been_it(client):
         ("silent", None, None),
         ("maybe", "2", 36_000),
     ]
+    # Due at 10:00, which is before that run's first ping.
+    assert [r["at"] for r in rows] == [ms(at(SATURDAY, 9)), ms(at(SATURDAY, 9)), ms(at(SATURDAY, 10, 5))]
 
 
 def test_a_shape_counts_each_value_once_and_names_the_ends(client):

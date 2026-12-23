@@ -59,7 +59,7 @@ def holes(store: Store, day: date, _exported_at: Any) -> list[Json]:
         ]
     )
     by_minute = (
-        pl.DataFrame({"minute": pl.int_range(span["first"].min(), span["last"].max() + 1, dtype=pl.Int32, eager=True)})
+        span.select(minute=pl.int_range(pl.col("first").min(), pl.col("last").max() + 1, dtype=pl.Int32))
         .join(steps.group_by("minute").agg(pl.col("step").sum()), on="minute", how="left")
         .join(pings, on="minute", how="left")
         .sort("minute")

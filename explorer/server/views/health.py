@@ -48,13 +48,15 @@ class Measure:
     """`bad` out of `of`, each summed over a source's rows, or the `median` of a column.
 
     `time` is what puts a row in an hour: a UTC time, or `stst` for a run and a trip. `worst` is what a run is known
-    by in the list behind a cell, `at` the time of it, and `order` what the list is sorted by, greatest first.
+    by in the list behind a cell, `at` a time on the run to replay it from, `time` unless given, and `order` what the
+    list is sorted by, greatest first.
     """
 
     source: Source
     bad: pl.Expr
     of: pl.Expr = field(default_factory=lambda: pl.lit(1))
     time: str = "stst"
+    at: str | None = None
     median: str | None = None
     worst: pl.Expr = field(default_factory=lambda: pl.lit(None, dtype=pl.Float64))
     order: tuple[pl.Expr, ...] = (pl.col("bad"), pl.col("worst").abs())
@@ -90,7 +92,7 @@ MEASURES: dict[str, Measure] = {
     ),
     "bracket_120": share_over("bracket_s", LONG_BRACKET_S),
     "bracket_600": share_over("bracket_s", GAP_BRACKET_S),
-    "withdrawn": Measure(source="labels", bad=pl.col("withdrawn"), time="known_at"),
+    "withdrawn": Measure(source="labels", bad=pl.col("withdrawn"), time="known_at", at="departed_at"),
     "pattern_gap": share_over("pattern_gap_s", UNCHECKED_S),
     "delay_median": share_over("delay_s", FAR_DELAY_S, worst_first=True),
     "delay_far": share_over("delay_s", FAR_DELAY_S, worst_first=True),
@@ -455,7 +457,7 @@ def runs(store: StoreDep, measure: str, day: date, hour: int | None = None, rt: 
     rows = rows_of(store, day, chosen.source).filter(*wanted)
     if chosen.source == "trips":
         return {"measure": measure} | missing_trips(store, day, rows.filter(chosen.bad))
-    at = pl.col("first_ping" if chosen.source == "runs" else chosen.time)
+    at = pl.col("first_ping" if chosen.source == "runs" else chosen.at or chosen.time)
     found = (
         rows.select(
             "rt",
@@ -480,17 +482,25 @@ def runs(store: StoreDep, measure: str, day: date, hour: int | None = None, rt: 
 
 
 def missing_trips(store: Store, day: date, trips: pl.LazyFrame) -> Json:
-    """Trips with no run, the ones that most likely didn't run first, each with the run that may have been it."""
-    tripless = store.scan(day, "runs").filter(pl.col("trip_id").is_null()).select("rt", "vid", run_stst="stst")
+    """Trips with no run, the ones that most likely didn't run first, each with the run that may have been it.
+
+    `at` is when the trip was due to start, or the nearest time to it that the run was heard.
+    """
+    tripless = (
+        store.scan(day, "runs")
+        .filter(pl.col("trip_id").is_null())
+        .select("rt", "vid", "first_ping", "last_ping", run_stst="stst")
+    )
     near = (pl.col("stst") - pl.col("run_stst")).is_between(0, NEAR_SECONDS)
     may_be = (
         trips.join(tripless, on="rt").filter(near).sort("run_stst", "vid").unique("trip_id", keep="last").select(
-            "trip_id", "vid", "run_stst"
+            "trip_id", "vid", "run_stst", "first_ping", "last_ping"
         )
     )  # fmt: skip
     found = (
         trips.join(may_be, on="trip_id", how="left")
-        .select("rt", "trip_id", "pid", "stst", "stops", "maybe_run", "route_pings", "vid", "run_stst", at="starts_at")
+        .with_columns(at=pl.col("starts_at").clip("first_ping", "last_ping"))
+        .select("rt", "trip_id", "pid", "stst", "stops", "maybe_run", "route_pings", "vid", "run_stst", "at")
         .sort("maybe_run", pl.col("route_pings") == 0, "at", "rt", "trip_id")
         .collect()
     )
