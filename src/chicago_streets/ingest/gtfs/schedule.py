@@ -11,13 +11,13 @@ routes in force on a date with that day's scheduled trips, for grouping busy rou
 after a time, looking `HORIZON_DAYS` service days ahead. A service runs on a date when its calendar
 range and weekday include the date, or calendar_dates adds it, and calendar_dates doesn't remove it.
 
-`match_trip` finds the trip a vehicle is running, as of when it was observed, from the keys Bus
-Tracker sends: route, service date (`stsd`), scheduled start (`stst`, the departure at the trip's
-first stop) and pattern (`pid`). Route, date and start name one trip on most observations. When they
-name more, `pick_trip` breaks the tie on `pid`, which is the last five digits of the trip's
-`shape_id` (the first digits are the schedule period, the pick, so no pick is hard-coded). Only a
-single trip is a match: no trip, or a tie `pid` can't break, is None. The match is computed when it
-is asked for, never stored, so a feed loaded later can't leave it wrong.
+A vehicle's trip is found from the keys Bus Tracker sends: route, service date (`stsd`), scheduled start
+(`stst`, the departure at the trip's first stop) and pattern (`pid`). `trip_starts` reads a feed's trips on a
+date by route and start. Route, date and start name one trip on most observations. When they name more,
+`pick_trip` breaks the tie on `pid`, which is the last five digits of the trip's `shape_id` (the first digits are
+the schedule period, the pick, so no pick is hard-coded). Only a single trip is a match: no trip, or a tie `pid`
+can't break, is None. `labels.run_trip` stores the pick for each run in each feed, with when the feed was fetched
+(note 0008).
 """
 
 import math
@@ -80,18 +80,16 @@ SELECT_FIRST_DEPARTURE = """
       AND st.departure_time >= %(from_seconds)s
 """
 
-# The trips of a route on the date whose first stop's departure is %(scheduled_start)s, with their shapes.
-SELECT_TRIP_CANDIDATES = """
-    SELECT t.trip_id, t.shape_id
+# Every trip of the feed on the date: its route, its first stop's departure and its shape.
+SELECT_TRIP_STARTS = """
+    SELECT t.route_id, st.departure_time, t.trip_id, t.shape_id
     FROM gtfs_trips t
     JOIN gtfs_stop_times st ON st.feed_id = t.feed_id AND st.trip_id = t.trip_id
     WHERE t.feed_id = %(feed_id)s
-      AND t.route_id = %(route_id)s
       AND t.service_id IN ({active_services})
       AND st.stop_sequence = (
           SELECT min(stop_sequence) FROM gtfs_stop_times WHERE feed_id = t.feed_id AND trip_id = t.trip_id
       )
-      AND st.departure_time = %(scheduled_start)s
 """
 
 SELECT_FEED_IN_FORCE = """
@@ -173,14 +171,6 @@ def next_departure(conn: psycopg.Connection, *, route_ids: list[str], after: dat
     return min(found, default=None)
 
 
-@dataclass(frozen=True, kw_only=True)
-class TripMatch:
-    """The trip a vehicle is running: its ID within the feed it comes from."""
-
-    feed_id: str
-    trip_id: str
-
-
 def pick_trip(candidates: list[tuple[str, str | None]], *, pid: int) -> str | None:
     """The one trip among `candidates` (trip ID, shape ID): the only one, or the only one whose shape ends in `pid`.
 
@@ -193,24 +183,16 @@ def pick_trip(candidates: list[tuple[str, str | None]], *, pid: int) -> str | No
     return on_pattern[0] if len(on_pattern) == 1 else None
 
 
-def match_trip(
-    conn: psycopg.Connection,
-    *,
-    route_id: str,
-    service_date: date,
-    scheduled_start: int,
-    pid: int,
-    observed_at: datetime,
-) -> TripMatch | None:
-    """The trip on `route_id` starting at `scheduled_start` on `service_date`, in the feed in force at `observed_at`.
+def trip_starts(
+    conn: psycopg.Connection, *, feed_id: str, service_date: date
+) -> dict[tuple[str, int], list[tuple[str, str | None]]]:
+    """{(route, first stop's departure): [(trip ID, shape ID)]} for every trip of `feed_id` on `service_date`.
 
-    `scheduled_start` is seconds from the start of the service day, as Bus Tracker's `stst`;
-    `observed_at` is naive UTC. None when no feed covers the date, or no single trip matches.
+    The departure is seconds from the start of the service day, as Bus Tracker's `stst`. An entry is `pick_trip`'s
+    candidates for a run on that route with that start.
     """
-    feed = feed_in_force(conn, observed_at=observed_at, service_date=service_date)
-    if feed is None:
-        return None
-    params = {"feed_id": feed, "service_date": service_date, "route_id": route_id, "scheduled_start": scheduled_start}
-    candidates = conn.execute(on_date(SELECT_TRIP_CANDIDATES, service_date), params).fetchall()
-    trip_id = pick_trip(candidates, pid=pid)
-    return None if trip_id is None else TripMatch(feed_id=feed, trip_id=trip_id)
+    params = {"feed_id": feed_id, "service_date": service_date}
+    starts: dict[tuple[str, int], list[tuple[str, str | None]]] = {}
+    for route_id, start, trip_id, shape_id in conn.execute(on_date(SELECT_TRIP_STARTS, service_date), params):
+        starts.setdefault((route_id, start), []).append((trip_id, shape_id))
+    return starts
