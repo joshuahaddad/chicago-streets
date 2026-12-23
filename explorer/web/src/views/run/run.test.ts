@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { type Ping, type RunAnswer, busAt, droppedGroups, modelOf, pingNear, placeOn } from './model.ts'
+
+const DAY = '2026-12-17'
+const START = Date.parse('2026-12-17T15:00:00Z') // 32,400 s into the service day
+const points = [0, 1000, 3000].map((pdist, i) => ({
+  seq: i + 1,
+  typ: 'S' as const,
+  stpid: `S${i}`,
+  stpnm: `Stop ${i}`,
+  lat: 41.8,
+  lon: -87.7 + pdist / 100_000,
+  pdist,
+}))
+const ping = (seconds: number, pdist: number, verdict: Ping['verdict'] = 'kept'): Ping => ({
+  tmstmp: START + seconds * 1000, pid: 1, lat: 41.8, lon: -87.7, pdist, verdict, speed_mph: null, gap_s: null,
+  place_error_ft: 0, stretch: 0, along: pdist, why: '', against: null,
+})
+const pings = [ping(0, 0, 'before_start'), ping(30, 0), ping(90, 2000), ping(120, 1000, 'backward'), ping(150, 900, 'backward'), ping(450, 3000)]
+const stretch = { pid: 1, version: 0, track: 0, since: START, offset: 0, rtdir: 'Eastbound', ln: 3000, points }
+const model = modelOf({ day: DAY, run: {} as RunAnswer['run'], stretches: [stretch], pings, stops: [] })
+
+test('a place on a line is between the points on either side, and at an end when past it', () => {
+  assert.ok(Math.abs(placeOn(points, 2000)!.lon - -87.68) < 1e-9)
+  assert.equal(placeOn(points, 9999)!.lon, points[2]!.lon)
+  assert.equal(placeOn([], 5), undefined)
+})
+
+test('the bus is where the kept pings put it, whatever was dropped between them', () => {
+  assert.ok(Math.abs(busAt(model, 32_460)!.lon - -87.69) < 1e-9)
+  assert.equal(busAt(model, 32_410), undefined)
+  assert.equal(busAt(model, 40_000), undefined)
+})
+
+test('silences, and the nearest ping within a minute, count every ping', () => {
+  assert.deepEqual(model.silences, [{ from: 32_550, to: 32_850 }])
+  assert.equal(pingNear(model, 32_524)!.tmstmp, START + 120_000)
+  assert.equal(pingNear(model, 32_700), undefined)
+})
+
+test('dropped pings in a row with one verdict are one group', () => {
+  assert.deepEqual(droppedGroups(pings).map((g) => [g.verdict, g.pings.length]), [['before_start', 1], ['backward', 2]])
+})
