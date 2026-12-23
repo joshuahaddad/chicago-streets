@@ -62,6 +62,10 @@ The chart's caption says what the lines can't show: they end at 30 minutes or at
 
 A second bus on the map for CTA's forecast was tried and left out. Drawn from the newest forecast it is never more than about 3 minutes old, so CTA nearly always looks right.
 
+### Health's summaries
+
+Health reads a small summary of each day from `EXPLORER_DATA_DIR/health/`, keyed by the day's `exported_at`, so a new export replaces it. A missing summary is made on the first request. Making all of them at once takes 10 to 18 s. Its endpoints are under `/api/health/`.
+
 ## Who owns what
 
 Each view owns `explorer/server/views/<view>.py` and `explorer/web/src/views/<view>/`, and edits nothing else. The shell registers all of them from the start, so no view has to touch a shared file.
