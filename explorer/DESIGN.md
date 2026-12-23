@@ -61,3 +61,18 @@ Flags are one JSON object a line in `EXPLORER_DATA_DIR/flags.jsonl`: `id, create
 ## Look
 
 Light and neutral, dense but calm, near GitHub's Primer and Buildkite. A slim global nav, a context bar, and a details panel on the right. Colour is used sparingly and always means something: blues, purples and earth tones. No dark neon, gradients or rainbow palettes. It works on a desktop and an iPad.
+
+## Shared endpoints
+
+The data layer owns these, and the shell and every view may use them. A view's own endpoints live under `/api/<view>/`. Small answers are JSON. Anything over about 5,000 rows is an Arrow IPC stream. A missing thing is a 404 with `{"detail": "..."}`.
+
+| endpoint | gives |
+|---|---|
+| `GET /api/days` | `[{day, runs, pings, labels, routes, checks_ok, exported_at}]`, newest first |
+| `GET /api/days/{day}/routes` | `[{rt, runs, pids}]` |
+| `GET /api/days/{day}/runs?rt=&pid=&vid=` | rows of `runs.parquet`, at least one filter needed |
+| `GET /api/patterns/{pid}?version=` | `{pid, version, versions, rtdir, ln, points: [{seq, typ, stpid, stpnm, lat, lon, pdist}]}`, the newest version by default |
+| `GET /api/details/run/{day}/{vid}/{stst}` | the run's row, its route and first and last stop names |
+| `GET /api/details/stop/{stpid}?day=` | name, place, the patterns and routes through it, labels that day, median delay, the share with a bracket over 120 s |
+| `GET /api/details/pattern/{pid}?day=` | route, direction, stops, length, runs that day, median run time, coverage |
+| `GET /api/flags`, `POST /api/flags`, `DELETE /api/flags/{id}` | the flags file. `target` is `{type: run, stop, pattern, ping or other, id}` |
