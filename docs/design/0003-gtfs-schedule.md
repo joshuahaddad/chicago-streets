@@ -78,4 +78,4 @@ Full copies trade about 5 to 6 GB a year for an as-of query that filters on one 
 3. **`origtatripno` and `schd_trip_id`.** Whether a live field equals `schd_trip_id`, which would make the match one join. One recorded poll answers it.
 4. **Refusal thresholds.** The validator codes known to be harmless, how many weeks a feed must cover, and the row-count range.
 5. **Six-digit pids.** They have no shape, so the match's tie-break on `pid` doesn't apply to them. How often they occur and what breaks their ties.
-6. **The scheduled job.** Its form on the home server (cron, a systemd timer, a container) is a change to the host's own configuration, outside this repo.
+6. **The scheduled job.** Settled: it is the Dagster asset `gtfs_feed`, with a daily schedule ([orchestration](../orchestration.md)).

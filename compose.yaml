@@ -1,6 +1,7 @@
 # The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller; note 0006's
 # pattern watcher; the predictions poller (#54); and the GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
-# Then Dagster, which builds what is derived from the ingested tables (docs/orchestration.md).
+# Then Dagster, which fetches the GTFS schedule each day and builds what is derived from the ingested tables
+# (docs/orchestration.md).
 #
 # `.env` (untracked) sets POSTGRES_PASSWORD, CTA_BUS_TRACKER_KEY_FILE (the key file's path on the host)
 # and KEY_FILE_UID (the uid that owns that file, so the poller and the watcher can read it).
@@ -148,6 +149,7 @@ services:
     # A stop ends the pass after the call in flight, whose deadline is 25 s.
     stop_grace_period: 30s
 
+  # One fetch by hand, as at first setup. Dagster runs the same fetch each day (`dagster-code`).
   gtfs-fetch:
     <<: *ingest
     profiles: ["fetch"]
@@ -179,12 +181,16 @@ services:
         condition: service_healthy
 
   # The code location: it serves the definitions to the other two, and each run is a process in it. So it
-  # is the one that reads the project's tables.
+  # is the one that reads the project's tables, and that keeps the GTFS zips the daily fetch downloads.
   dagster-code:
     <<: *dagster
     command: ["dagster", "code-server", "start", "-h", "0.0.0.0", "-p", "4000", "-m", "chicago_streets.orchestration.definitions"]
     environment:
       <<: [*environment, *dagster-environment]
+      GTFS_ARCHIVE_DIR: /archive
+    volumes:
+      - dagster:/dagster
+      - gtfs-archive:/archive
     healthcheck:
       test: ["CMD", "dagster", "api", "grpc-health-check", "-p", "4000"]
       interval: 10s
