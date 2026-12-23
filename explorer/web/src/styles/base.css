@@ -170,7 +170,7 @@ main:focus {
 .nav a[aria-current] {
   background: var(--bg-active);
   color: var(--accent-strong);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .context {
