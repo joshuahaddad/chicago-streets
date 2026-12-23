@@ -61,6 +61,17 @@ export function busAt(chunk: Chunk, lines: Lines, bus: number, s: number): Bus |
   }
 }
 
+/** How many buses are drawn at `s`, and how many of those as silent. */
+export function countBuses({ track, buses }: Chunk, s: number): { reporting: number; quiet: number } {
+  const counts = { reporting: 0, quiet: 0 }
+  for (let bus = 0; bus < buses; bus++) {
+    const i = pingAt(track, bus, s)
+    const age = i < 0 ? 0 : s - track.s[i]!
+    if (i >= 0 && age < track.shown[i]!) counts[age >= QUIET_AFTER_S ? 'quiet' : 'reporting']++
+  }
+  return counts
+}
+
 /** The bus of a vehicle, or -1 when this chunk has none. */
 export const busOf = (chunk: Chunk, vid: string): number => {
   const code = chunk.vid.values.indexOf(vid)

@@ -45,7 +45,7 @@ export function BusCard({ id, run, bus, other, following, onFollow, onOther }: P
       {bus ? (
         <dl>
           <dt>Last ping</dt>
-          <dd>{bus.quiet ? <b>quiet for {formatDuration(bus.age)}</b> : `${Math.floor(bus.age)} s ago`}</dd>
+          <dd>{bus.quiet ? <b>silent for {formatDuration(bus.age)}</b> : `${Math.floor(bus.age)} s ago`}</dd>
           {bus.same >= STILL_S && (
             <>
               <dt>Same place for</dt>

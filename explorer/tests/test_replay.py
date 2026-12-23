@@ -98,15 +98,16 @@ def test_the_delay_is_the_last_departures_and_a_withdrawn_label_has_none(client)
     assert delays == [None, 60, 60, 300]
 
 
-def test_each_minute_counts_the_buses_as_the_map_draws_them(client):
+def test_the_timeline_counts_the_buses_as_the_map_draws_them(client):
     found = client.get(f"/api/replay/timeline/{DAY}").json()
 
-    assert (found["from"], found["to"], found["step"]) == (NINE, NINE + 720, 60)
-    assert found["reporting"] == [2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1]
-    assert found["quiet"] == [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]
-    # A route's own timeline covers the same minutes.
+    assert (found["from"], found["to"], found["step"]) == (NINE, NINE + 700, 20)
+    # Bus 7 is silent from two minutes after its ping at 30 s until its next at 600 s.
+    assert found["reporting"] == [2] * 6 + [1] * 2 + [0] * 22 + [1] * 6
+    assert found["quiet"] == [0] * 8 + [1] * 22 + [0] * 6
+    # A route's own timeline covers the same span.
     alone = client.get(f"/api/replay/timeline/{DAY}?rt=20").json()
-    assert alone["reporting"] == [1, 1] + [0] * 11
+    assert alone["reporting"] == [1] * 6 + [0] * 30
 
 
 def test_a_stretch_brings_the_pings_it_needs_from_either_side(client):

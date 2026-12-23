@@ -11,7 +11,7 @@ import { BusCard } from './BusCard.tsx'
 import { useClock } from './clock.ts'
 import type { Chunk, LineSet } from './data.ts'
 import { type Bus, type ColorBy, busAt, busOf, colorsOf, draw, frameFor } from './frame.ts'
-import { frameLayers, lineLayers, ringLayer, runLayers, runLineLayer } from './layers.ts'
+import { frameLayers, lineLayers, recentPings, ringLayer, runLayers, runLineLayer } from './layers.ts'
 import { OFF_LINE_FT } from './motion.ts'
 import type { Run } from './useReplay.ts'
 import styles from './replay.module.css'
@@ -42,7 +42,7 @@ type Props = {
 const busRows = (bus: Bus) => [
   { label: 'at its last stop', value: formatDelay(bus.delay) },
   { label: 'speed', value: formatSpeed(bus.speed) },
-  { label: bus.quiet ? 'quiet for' : 'since its last ping', value: formatDuration(Math.floor(bus.age)) },
+  { label: bus.quiet ? 'silent for' : 'since its last ping', value: formatDuration(Math.floor(bus.age)) },
   ...(bus.verdict === 'kept' ? [] : [{ label: 'verdict', value: verdictOf(bus.verdict).label }]),
   ...(bus.placeError > OFF_LINE_FT ? [{ label: 'from its line', value: formatDistance(bus.placeError) }] : []),
 ]
@@ -110,11 +110,14 @@ export function Stage(props: Props) {
     if (moving) shown.current = moving
   })
 
+  const [newest, count] = run ? recentPings(run.chunk, s) : [-1, 0]
+  const recent = useMemo(() => (run ? runLayers(run.chunk, run.lines, newest, count) : []), [run, newest, count])
+
   const bus = run && busAt(run.chunk, run.lines, 0, s)
   const now = id && !bus && drawing ? busAt(drawing.chunk, drawing.lines, busOf(drawing.chunk, id.vid), s) : undefined
   const other = now && now.stst !== id?.stst ? now : undefined
   // oxlint-disable-next-line react/refs -- the last picture, only read when there is no new one
-  const layers = [...still, ...runLine, ...(run ? runLayers(run.chunk, run.lines, s) : []), ...(moving ?? shown.current ?? []), ...(bus ? [ringLayer('chosen-bus', [bus])] : [])]
+  const layers = [...still, ...runLine, ...recent, ...(moving ?? shown.current ?? []), ...(bus ? [ringLayer('chosen-bus', [bus])] : [])]
 
   const follow = useFollow(following, onFollow)
   const zoom = Math.max(camera?.[2] ?? FOLLOW_ZOOM, 11)

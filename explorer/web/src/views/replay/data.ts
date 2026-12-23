@@ -6,7 +6,7 @@ import { FT_PER_DEGREE, LON_SCALE, type Lines, type Track, trackOf } from './mot
 
 export type Scope = { rt?: string; pid?: number | undefined }
 
-/** Buses at each minute of the day, as the map draws them: `from + i * step` in service seconds. */
+/** Buses all through the day, as the map draws them: `from + i * step` in service seconds. */
 export type Timeline = { from: number; to: number; step: number; reporting: number[]; quiet: number[] }
 
 /** A run's kept ping that is farthest from where its pdist puts it, when that is over 1,500 ft. */

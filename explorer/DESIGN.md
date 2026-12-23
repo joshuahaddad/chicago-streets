@@ -76,7 +76,7 @@ Health reads a small summary of each day from `EXPLORER_DATA_DIR/health/`, keyed
 
 ### Replay's and Live's endpoints
 
-`/api/replay/{timeline,pings,lines,far}/{day}` give a day's bus counts by minute, its pings, its patterns' lines and the runs that kept a ping far off their line. `/api/live/buses` gives every bus's newest ping with a 10-minute trail, how old the read is, and an error in words when Postgres can't be read. Every open tab shares one read for 5 seconds.
+`/api/replay/{timeline,pings,lines,far}/{day}` give a day's bus counts every 20 seconds, its pings, its patterns' lines and the runs that kept a ping far off their line. `/api/live/buses` gives every bus's newest ping with a 10-minute trail, how old the read is, and an error in words when Postgres can't be read. Every open tab shares one read for 5 seconds.
 
 ## Who owns what
 

@@ -27,7 +27,7 @@ QUIET_AFTER_S = 120
 GONE_AFTER_S = 900
 # A run's last ping with more than this left of its pattern isn't the end of its trip.
 UNFINISHED_FT = 2640
-STEP_S = 60
+STEP_S = 20
 # A kept ping farther than this from where its pdist puts it: the labeller's own limit, which it only checks at a
 # trip's start.
 FAR_FT = 1500
@@ -146,7 +146,7 @@ def count_at(pings: pl.DataFrame, seconds: np.ndarray) -> tuple[list[int], list[
 
 @router.get("/timeline/{day}")
 def timeline(day: date, store: StoreDep, rt: str | None = None, pid: int | None = None) -> Mapping[str, Any]:
-    """The buses reporting and the buses gone quiet at each minute of the day, as the map draws them."""
+    """The buses reporting and the buses gone quiet every STEP_S of the day, as the map draws them."""
     pings = open_day(store, day).pings
     first = int(pings.select(pl.col("s").min()).item()) // STEP_S * STEP_S
     last = int(pings.select(pl.col("s").max()).item())

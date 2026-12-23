@@ -8,11 +8,14 @@ import { heatRamp, ink } from '@/lib/tokens'
 import { Tooltip, TooltipRows } from '@/ui/Tooltip'
 import { clock, useClock } from './clock.ts'
 import type { Timeline as Counts } from './data.ts'
+import { outagesIn } from './outages.ts'
 import styles from './replay.module.css'
 
 const INSET = 8
 const HEIGHT = 58
-const TOP = 6
+const TOP = 10
+/** An outage is drawn at least this wide: a minute of the day is under a pixel. */
+const OUTAGE_PX = 7
 
 export const REPORTING_COLOR = heatRamp[3]
 export const QUIET_COLOR = ink.muted
@@ -27,7 +30,7 @@ function Playhead({ x }: { x: (s: number) => number }) {
   return <div className={styles.playhead} style={{ transform: `translateX(${x(s)}px)` }} />
 }
 
-/** The day as a scrubber: how many buses were reporting at each minute, with those gone quiet on top. */
+/** The day as a scrubber: how many buses were reporting, with the silent ones on top. A cap marks each outage. */
 export function Timeline({ counts, domain, run }: { counts: Counts; domain: Domain; run?: Domain | undefined }) {
   const ref = useRef<HTMLDivElement>(null)
   const { width } = useSize(ref)
@@ -47,6 +50,12 @@ export function Timeline({ counts, domain, run }: { counts: Counts; domain: Doma
       most,
       reporting: area(() => 0, (i) => counts.reporting[i]!),
       quiet: area((i) => counts.reporting[i]!, (i) => counts.reporting[i]! + counts.quiet[i]!),
+      outages: outagesIn(counts).map((outage) => {
+        const wide = Math.max(OUTAGE_PX, x(outage.to) - x(outage.from))
+        const all = countsAt(counts, outage.from)
+        const top = y(all.reporting + all.quiet)
+        return { ...outage, left: (x(outage.from) + x(outage.to) - wide) / 2, wide, top, height: (HEIGHT - top) * outage.share }
+      }),
     }
   }, [counts, x])
 
@@ -76,6 +85,12 @@ export function Timeline({ counts, domain, run }: { counts: Counts; domain: Doma
         <svg width={width} height={HEIGHT} aria-hidden>
           <path d={drawn.reporting} fill={REPORTING_COLOR} />
           <path d={drawn.quiet} fill={QUIET_COLOR} />
+          {drawn.outages.map(({ from, left, wide, top, height }) => (
+            <g key={from} fill={QUIET_COLOR}>
+              <rect x={left} y={top} width={wide} height={height} />
+              <rect x={left - 2} y={0} width={wide + 4} height={4} />
+            </g>
+          ))}
           <line x1={INSET} x2={width - INSET} y1={HEIGHT - 0.5} y2={HEIGHT - 0.5} stroke={ink.axis} />
           {run && (
             <rect x={x(run[0])} width={Math.max(2, x(run[1]) - x(run[0]))} y={HEIGHT - 3} height={3} fill={ink.selected} />
@@ -91,7 +106,7 @@ export function Timeline({ counts, domain, run }: { counts: Counts; domain: Doma
             title={formatServiceTime(hover.s)}
             rows={[
               { label: 'reporting', value: formatNumber(at.reporting), color: REPORTING_COLOR },
-              { label: 'quiet', value: formatNumber(at.quiet), color: QUIET_COLOR },
+              { label: 'silent', value: formatNumber(at.quiet), color: QUIET_COLOR },
             ]}
           />
         </Tooltip>

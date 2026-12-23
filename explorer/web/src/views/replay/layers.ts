@@ -10,6 +10,7 @@ export const OFF_LINE_COLOR = seriesColors[2]
 /** How long a chosen bus's pings stay behind it. */
 const PINGS_BACK_S = 600
 
+const ARROW = { arrow: { x: 0, y: 0, width: 64, height: 64, mask: true } }
 let arrowAtlas: string | undefined
 function arrow(): string {
   if (arrowAtlas) return arrowAtlas
@@ -60,7 +61,7 @@ export function lineLayers(lines: LineSet, { faint, onStop, selectedStop }: { fa
 export function frameLayers(frame: Frame, { few, verdicts, onBus }: { few: boolean; verdicts: boolean; onBus: (bus: number) => void }): Layer[] {
   const size = few ? { radiusMinPixels: 6, radiusMaxPixels: 10 } : { radiusMinPixels: 3.2, radiusMaxPixels: 9 }
   return [
-    trailLayer('trails', frame.trails, few),
+    trailLayer('trails', frame.trails, few, true),
     trailLayer('trail-heads', frame.heads, few),
     ...offLineLayers('off-line', frame.tethers),
     new ScatterplotLayer({
@@ -96,7 +97,7 @@ export function frameLayers(frame: Frame, { few, verdicts, onBus }: { few: boole
         },
       },
       iconAtlas: arrow(),
-      iconMapping: { arrow: { x: 0, y: 0, width: 64, height: 64, mask: true } },
+      iconMapping: ARROW,
       getIcon: () => 'arrow',
       sizeUnits: 'meters',
       getSize: 120,
@@ -116,17 +117,27 @@ export function frameLayers(frame: Frame, { few, verdicts, onBus }: { few: boole
   ]
 }
 
-const trailLayer = (id: string, { pieces, from, to, color }: Trails, few: boolean): Layer =>
+const dataOf = ({ pieces, from, to, color }: Trails) => ({
+  length: pieces,
+  attributes: {
+    getSourcePosition: { value: from, size: 2 },
+    getTargetPosition: { value: to, size: 2 },
+    getColor: { value: color, size: 4 },
+  },
+})
+
+/** The trails are a new object only at a joint. The same `data` between joints spares deck.gl sending them again. */
+const keptData = new WeakMap<Trails, ReturnType<typeof dataOf>>()
+function keep(trails: Trails) {
+  const data = keptData.get(trails) ?? dataOf(trails)
+  keptData.set(trails, data)
+  return data
+}
+
+const trailLayer = (id: string, trails: Trails, few: boolean, still = false): Layer =>
   new LineLayer({
     id,
-    data: {
-      length: pieces,
-      attributes: {
-        getSourcePosition: { value: from, size: 2 },
-        getTargetPosition: { value: to, size: 2 },
-        getColor: { value: color, size: 4 },
-      },
-    },
+    data: still ? keep(trails) : dataOf(trails),
     getWidth: few ? 4 : 2,
     widthUnits: 'pixels',
   })
@@ -157,12 +168,18 @@ const offLineLayers = (id: string, data: Tether[], color: string = OFF_LINE_COLO
   }),
 ]
 
-/** A chosen run: its line, and its pings of the last ten minutes, each tied to where its pdist puts it. */
-export function runLayers(run: Chunk, lines: LineSet, s: number): Layer[] {
+/** A chosen run's pings of the last ten minutes: from its newest at `s`, and how many. */
+export function recentPings({ track, buses }: Chunk, s: number): [newest: number, count: number] {
+  const newest = buses > 0 ? pingAt(track, 0, s) : -1
+  let i = newest
+  while (i >= 0 && s - track.s[i]! <= PINGS_BACK_S) i--
+  return [newest, newest - i]
+}
+
+/** A chosen run's recent pings, each tied to where its pdist puts it. */
+export function runLayers(run: Chunk, lines: LineSet, newest: number, count: number): Layer[] {
   const { track } = run
-  const now = run.buses > 0 ? pingAt(track, 0, s) : -1
-  const recent: number[] = []
-  for (let i = now; i >= 0 && s - track.s[i]! <= PINGS_BACK_S; i--) recent.push(i)
+  const recent = Array.from({ length: count }, (_, k) => newest - k)
   const ties: Tether[] = []
   for (const i of recent) {
     const end = { lon: 0, lat: 0 }

@@ -124,7 +124,7 @@ function FarOff({ found, chosen, onGo }: { found: Far[]; chosen: RunId | undefin
   )
 }
 
-const quiet = { label: 'quiet 2+ min', color: ink.muted, shape: 'ring', title: 'No ping for over 2 minutes. It is drawn where it was last heard.' } as const
+const quiet = { label: 'silent 2+ min', color: ink.muted, shape: 'ring', title: 'No ping for over 2 minutes. It is drawn where it was last heard.' } as const
 const offLine = { label: 'to where its pdist puts it', color: OFF_LINE_COLOR, shape: 'line', title: 'Over 500 ft from there' } as const
 const unknown = { label: 'unknown', color: UNKNOWN_COLOR, shape: 'circle' } as const
 
@@ -225,7 +225,7 @@ export default function Replay() {
             <MapLegend color={color} />
           </Stage>
           <div className={styles.deck}>
-            <Transport counts={counts.data} domain={domain} speed={speed} onSpeed={(next) => set({ speed: next }, { replace: true })} />
+            <Transport chunk={chunk} counts={counts.data} domain={domain} speed={speed} onSpeed={(next) => set({ speed: next }, { replace: true })} />
             <Timeline counts={counts.data} domain={domain} run={run && [run.from, run.to]} />
           </div>
         </div>

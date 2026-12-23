@@ -40,10 +40,10 @@ export const speedSteps: Step[] = [
 /** Departure less schedule, in seconds: blue early, grey on time, earth late. */
 export const delaySteps: Step[] = [
   { upTo: -300, color: '#1757ac', label: '5+ min early' },
-  { upTo: -60, color: '#6aabf1', label: '1–5 early' },
-  { upTo: 60, color: '#b1b8c0', label: 'on time' },
-  { upTo: 300, color: '#e0ae66', label: '1–5 late' },
-  { upTo: 900, color: '#c07a22', label: '5–15 late' },
+  { upTo: -60, color: '#6aabf1', label: '1–5 min early' },
+  { upTo: 60, color: '#b1b8c0', label: 'within 1 min' },
+  { upTo: 300, color: '#e0ae66', label: '1–5 min late' },
+  { upTo: 900, color: '#c07a22', label: '5–15 min late' },
   { upTo: Infinity, color: '#7a430d', label: '15+ min late' },
 ]
 
