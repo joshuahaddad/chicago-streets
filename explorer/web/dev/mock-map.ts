@@ -108,6 +108,7 @@ export function answerMap(world: World, [view, what, day]: string[], query: URLS
   if (view === 'live' && what === 'buses') return live(world)
   if (view !== 'replay' || !day) return undefined
   if (what === 'timeline') return timeline(world, day, query)
+  if (what === 'far') return []
   if (what === 'pings') return tableToIPC(pings(world, day, query), 'stream')
   if (what === 'lines') return tableToIPC(lines(world, day, query), 'stream')
   return undefined
