@@ -1,0 +1,99 @@
+.live {
+  position: relative;
+  display: flex;
+}
+
+.live[data-old] :global(.map-canvas) {
+  filter: grayscale(1) opacity(0.6);
+}
+
+.running,
+.stopped {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.running svg {
+  color: var(--accent);
+}
+
+.stopped {
+  flex: 1;
+  margin: -6px -16px;
+  padding: 10px 16px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.card {
+  position: absolute;
+  z-index: 3;
+  bottom: 10px;
+  left: 10px;
+  width: 340px;
+  max-height: calc(100% - 70px);
+  overflow-y: auto;
+  padding: 10px 14px 12px;
+  background: rgb(255 255 255 / 0.96);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.card header {
+  display: flex;
+  justify-content: space-between;
+}
+
+.card h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.card h3 {
+  margin: 10px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.card dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 2px 0;
+}
+
+.card dt {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.card dd {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.card li {
+  padding: 2px 0 2px 12px;
+  text-indent: -12px;
+}
+
+.card li::before {
+  display: inline-block;
+  width: 12px;
+  color: var(--text-muted);
+  content: '·';
+  text-indent: 0;
+}
+
+.gone {
+  position: absolute;
+  z-index: 3;
+  bottom: 10px;
+  left: 10px;
+  padding: 6px 10px;
+  background: rgb(255 255 255 / 0.96);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
