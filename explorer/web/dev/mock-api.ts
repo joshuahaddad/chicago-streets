@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { type IncomingMessage, type Server, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Day, DayRoute, Flag, Pattern, PatternDetails, RunDetails, RunRow, StopDetails } from '../src/lib/types.ts'
+import type { NearAnswer, RunAnswer } from '../src/views/run/model.ts'
 
 const DAYS = ['2026-01-07', '2026-01-06', '2026-01-05']
 const ROUTES = ['F1', 'F2', 'F3', 'F4']
@@ -174,6 +175,56 @@ function health(kind: string | undefined, query: URLSearchParams): unknown {
   }
 }
 
+const feetAt = (i: number) => (i === 30 ? 9000 : Math.min(LENGTH, i * 400))
+
+/** The Run view's own endpoint: a bus on time but for one ping that went back. */
+function laidOut(day: string, vid: string, stst: number): RunAnswer | undefined {
+  const row = DAYS.includes(day) ? runs(day).find((r) => r.vid === vid && r.stst === stst) : undefined
+  const on = row && pattern(row.pids[0]!)
+  if (!row || !on) return undefined
+  const start = row.first_ping
+  const pings = Array.from({ length: 67 }, (_, i): RunAnswer['pings'][number] => {
+    const { lat, lon } = on.points.findLast((p) => p.pdist <= feetAt(i))!
+    return {
+      tmstmp: start + i * 30_000,
+      pid: on.pid,
+      lat,
+      lon,
+      pdist: feetAt(i),
+      verdict: i === 30 ? 'backward' : 'kept',
+      speed_mph: i === 0 || i === 30 ? null : 9.1,
+      gap_s: i === 0 ? null : 30,
+      place_error_ft: 20,
+      stretch: 0,
+      along: feetAt(i),
+      why: i === 30 ? 'It went back 2,600 ft from the last kept ping.' : 'It is 400 ft on from the last kept ping, 30 s before.',
+      against: i === 0 ? null : start + (i - 1) * 30_000,
+    }
+  })
+  const stops = on.points
+    .filter((p) => p.typ === 'S')
+    .map((p): RunAnswer['stops'][number] => {
+      const before = Math.floor(p.pdist / 400)
+      const left = p.pdist < LENGTH ? Math.round(start + (p.pdist / 400) * 30_000) : null
+      return {
+        stpid: p.stpid!, stpnm: p.stpnm!, visit: 1, seq: p.seq, pid: on.pid, stretch: 0, lat: p.lat, lon: p.lon,
+        along: p.pdist, expected: true, arrived_at: left, departed_at: left, bracket_s: left && 30,
+        pattern_gap_s: 3600, pattern_backfilled: false, known_at: left, withdrawn: false,
+        scheduled_at: left && left - 60_000, delay_s: left && 60,
+        from_ping: left && start + before * 30_000, to_ping: left && start + (before + 1) * 30_000,
+      }
+    })
+  const stretch = { pid: on.pid, version: on.version, track: 0, since: start, offset: 0, rtdir: on.rtdir, ln: on.ln, points: on.points }
+  return { day, run: row, stretches: [stretch], pings, stops }
+}
+
+function near(day: string, vid: string, stst: number): NearAnswer {
+  return {
+    bus: runs(day).filter((r) => r.vid === vid),
+    trip: DAYS.flatMap((d) => runs(d).filter((r) => r.vid === vid && r.stst === stst).map((r) => ({ ...r, day: d }))),
+  }
+}
+
 const flags: Flag[] = []
 
 async function bodyOf(request: IncomingMessage): Promise<Omit<Flag, 'id' | 'created_at'>> {
@@ -223,6 +274,9 @@ async function answer(request: IncomingMessage): Promise<unknown> {
     }
   }
   if (first === 'health') return health(second, url.searchParams)
+  if (first === 'run' && second && third) {
+    return rest[1] === 'near' ? near(second, third, Number(rest[0])) : laidOut(second, third, Number(rest[0]))
+  }
   if (first === 'patterns') return pattern(Number(second))
   if (first === 'details' && second === 'run') return details.run(third ?? '', rest[0] ?? '', Number(rest[1]))
   if (first === 'details' && second === 'stop') return details.stop(third ?? '', url.searchParams.get('day'))

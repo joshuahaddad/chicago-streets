@@ -54,6 +54,10 @@ Every view's whole state is in its URL, so any view can be linked, flagged and s
 
 Clicking a bus, stop or pattern anywhere opens the same details panel on the right. It links to that thing in the other views.
 
+### Run's endpoints
+
+`/api/run/find?day=&rt=&pid=` lists runs with what makes each one suspicious. `/api/run/{day}/{vid}/{stst}` is a run laid out for drawing, with each ping's verdict in words. `/near` after it gives the bus's other runs that day and the same trip on other days, and `/cta` CTA's forecasts.
+
 ### CTA's predictions
 
 The Run view has a "Show CTA preds" button. It draws each of CTA's forecasts as a line over the bus's real path on the distance and time chart, with one forecast selected. `GET /api/run/{stsd}/{vid}/{stst}/cta` reads them from Postgres when asked, the only read of it outside Live. It gives `{asks: [{made_at, cta_at, delayed, stops: [{stpid, at, kind, feet_away}]}]}`, and a 404 for a day before 2026-12-19.

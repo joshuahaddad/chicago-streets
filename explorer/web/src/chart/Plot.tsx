@@ -79,7 +79,11 @@ type Props = {
   onView?: (view: PlotView | undefined) => void
   /** A vertical line that moves without a redraw, for a playhead. */
   cursor?: number | undefined
+  /** A fixed width for the y labels, cut to fit it, so that charts stacked on one time axis line up. */
+  gutter?: number
   tooltip?: (hit: PlotHit) => ReactNode
+  /** Where the pointer is in data units, with the nearest point if one is close. Both null once it leaves. */
+  onHover?: (hit: PlotHit | null, at: { x: number; y: number } | null) => void
   /** A click, with the nearest point if one is close and the place clicked in data units. */
   onClick?: (hit: PlotHit | null, at: { x: number; y: number }) => void
 }
@@ -290,7 +294,7 @@ function shifted([d0, d1]: Domain, [full0, full1]: Domain, by: number): Domain {
  * resets. Arrow keys walk a line's points, `+`, `-` and `0` zoom, Enter clicks.
  */
 export function Plot(props: Props) {
-  const { label, x: xAxis, y: yAxis, marks, height: fixedHeight, zoom = 'x', cursor, tooltip, onClick, onView } = props
+  const { label, x: xAxis, y: yAxis, marks, height: fixedHeight, zoom = 'x', cursor, gutter, tooltip, onClick, onHover, onView } = props
   const root = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const { width, height } = useSize(root)
@@ -308,7 +312,7 @@ export function Plot(props: Props) {
   const plotHeight = Math.max(0, height - TOP - BOTTOM)
   const y = useMemo(() => linear(view.y, [TOP + plotHeight, TOP]), [view, plotHeight])
   const yTicks = useSame(ticksOf(yAxis, view.y, y, Math.max(2, plotHeight / 44), 15))
-  const left = Math.min(width * 0.3, 14 + Math.max(24, ...yTicks.map((t) => textWidth(t.label))))
+  const left = gutter ?? Math.min(width * 0.3, 14 + Math.max(24, ...yTicks.map((t) => textWidth(t.label))))
   const plotWidth = Math.max(0, width - left - RIGHT)
   const x = useMemo(() => linear(view.x, [left, left + plotWidth]), [view, left, plotWidth])
   const xTicks = useSame(ticksOf(xAxis, view.x, x, Math.max(2, plotWidth / 80), 48))
@@ -450,6 +454,11 @@ export function Plot(props: Props) {
   const isInside = (at: { x: number; y: number }) =>
     at.x >= left && at.x <= left + plotWidth && at.y >= TOP && at.y <= TOP + plotHeight
 
+  const leave = () => {
+    setHit(null)
+    onHover?.(null, null)
+  }
+
   const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     event.currentTarget.setPointerCapture(event.pointerId)
     pointers.current.set(event.pointerId, local(event))
@@ -468,9 +477,12 @@ export function Plot(props: Props) {
         const now = Math.hypot(at.x - other.x, at.y - other.y)
         if (was > 0 && now > 0) zoomAt(was / now, (at.x + other.x) / 2, (at.y + other.y) / 2)
       } else if (moved.current > 4) panBy(at.x - before.x, at.y - before.y)
-      if (moved.current > 4) return setHit(null)
+      if (moved.current > 4) return leave()
     }
-    setHit(isInside(at) ? nearest(index, marks, x, y, at.x, at.y) : null)
+    if (!isInside(at)) return leave()
+    const found = nearest(index, marks, x, y, at.x, at.y)
+    setHit(found)
+    onHover?.(found, { x: x.invert(at.x), y: y.invert(at.y) })
   }
   const onPointerUp = (event: PointerEvent) => {
     pointers.current.delete(event.pointerId)
@@ -490,14 +502,18 @@ export function Plot(props: Props) {
       if (!mark || (mark.type !== 'line' && mark.type !== 'points')) return
       let next = hit ? hit.index + step : step > 0 ? 0 : mark.x.length - 1
       while (Number.isNaN((mark.x[next] ?? 0) + (mark.y[next] ?? 0))) next += step
-      if (next >= 0 && next < mark.x.length) setHit({ id: mark.id, index: next, x: mark.x[next]!, y: mark.y[next]! })
+      if (next >= 0 && next < mark.x.length) {
+        const found = { id: mark.id, index: next, x: mark.x[next]!, y: mark.y[next]! }
+        setHit(found)
+        onHover?.(found, found)
+      }
     } else if (event.key === '+' || event.key === '=') zoomAt(0.6)
     else if (event.key === '-') zoomAt(1 / 0.6)
     else if (event.key === '0') setView(undefined)
     else if (event.key === 'Enter' && hit) onClick?.(hit, hit)
     else if (event.key === 'Escape' && hit) {
       event.stopPropagation()
-      setHit(null)
+      leave()
     }
   }
 
@@ -533,7 +549,7 @@ export function Plot(props: Props) {
         aria-label={`${label}. Arrow keys read the points.`}
         tabIndex={0}
         onKeyDown={onKeyDown}
-        onBlur={() => setHit(null)}
+        onBlur={leave}
       >
         <canvas
           ref={canvas}
@@ -543,7 +559,7 @@ export function Plot(props: Props) {
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={(event) => pointers.current.delete(event.pointerId)}
-          onPointerLeave={(event) => event.pointerType === 'mouse' && setHit(null)}
+          onPointerLeave={(event) => event.pointerType === 'mouse' && leave()}
           onDoubleClick={() => setView(undefined)}
         />
         {cursorAt !== undefined && cursorAt >= left && cursorAt <= left + plotWidth && (

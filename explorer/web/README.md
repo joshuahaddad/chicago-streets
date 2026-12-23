@@ -90,7 +90,7 @@ const marks = useMemo<PlotMark[]>(() => runs.map((r) => ({ type: 'line', id: r.i
   x={{ domain: [18_000, 90_000], kind: 'service-time' }} y={{ domain: [0, pattern.ln], kind: 'distance' }} />
 ```
 
-`Plot` is our own canvas chart, not a library: a time-space view is hundreds of lines with their own times, coloured by segment, which uPlot's shared x column doesn't fit, and SVG is too slow for. Marks are `line`, `points`, `rule`, `band`, and `draw` for anything else. There are also `Heatmap`, `TimeSlider`, `Table`, `StatTile`, and `ChartCard`, whose `table` gives a chart its table view.
+`Plot` is our own canvas chart, not a library: a time-space view is hundreds of lines with their own times, coloured by segment, which uPlot's shared x column doesn't fit, and SVG is too slow for. Marks are `line`, `points`, `rule`, `band`, and `draw` for anything else. `gutter` fixes the width of the y labels so stacked charts line up, and `onHover` reports the pointer in data units. There are also `Heatmap`, `TimeSlider`, `Table`, `StatTile`, and `ChartCard`, whose `table` gives a chart its table view.
 
 ## Time and colour
 
