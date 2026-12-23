@@ -116,8 +116,8 @@ def stops_of(store: Store, versions: pl.LazyFrame) -> pl.LazyFrame:
         store.shared("pattern_points")
         .filter(pl.col("typ") == "S")
         .join(versions, on=["pid", "version"], how="semi")
-        .sort("pid", "seq")
-        .with_columns(pl.int_range(1, pl.len() + 1).over("pid", "stpid").cast(pl.Int16).alias("visit"))
+        .sort("pid", "version", "seq")
+        .with_columns(pl.int_range(1, pl.len() + 1).over("pid", "version", "stpid").cast(pl.Int16).alias("visit"))
         .select("pid", "version", "seq", "stpid", "visit", "stpnm", "pdist")
     )
 
@@ -191,9 +191,9 @@ def timetable(store: Store, day: date, rt: str, labels: pl.LazyFrame, stops: pl.
     return due.select(columns).sort("pid", "stst", "place").collect()
 
 
-def on_pattern(stops: pl.LazyFrame, pid: int) -> pl.LazyFrame:
-    """The stops that are also on the chosen pattern, with `place`, their index on it."""
-    mine = stops.filter(pl.col("pid") == pid).sort("seq").with_row_index("place")
+def on_pattern(stops: pl.LazyFrame, chosen: pl.LazyFrame) -> pl.LazyFrame:
+    """The stops that are also among the `chosen` pattern version's, with `place`, their index there."""
+    mine = chosen.sort("seq").with_row_index("place")
     return stops.join(mine.select("stpid", "visit", pl.col("place").cast(pl.Int32)), on=["stpid", "visit"])
 
 
@@ -324,7 +324,8 @@ def departures(day: date, pid: int, store: StoreDep, rt: str | None = None) -> R
     """
     route = route_of(store, day, pid, rt)
     labels = store.scan(day, "labels").filter(pl.col("rt") == route)
-    places = on_pattern(stops_of(store, day_versions(labels, store)), pid)
+    stops = stops_of(store, day_versions(labels, store))
+    places = on_pattern(stops, stops.filter(pl.col("pid") == pid))
     rows = (
         labels.join(places.select("pid", "stpid", "visit", "place"), on=["pid", "stpid", "visit"])
         .filter(pl.len().over(RUN) > 1)
@@ -339,6 +340,7 @@ def get_timetable(day: date, pid: int, store: StoreDep, rt: str | None = None) -
     """When every scheduled trip of the route is due at each stop of the chosen pattern, in service seconds."""
     route = route_of(store, day, pid, rt)
     labels = store.scan(day, "labels").filter(pl.col("rt") == route)
-    places = on_pattern(stops_of(store, day_versions(labels, store)), pid)
+    stops = stops_of(store, day_versions(labels, store))
+    places = on_pattern(stops, stops.filter(pl.col("pid") == pid))
     due = timetable(store, day, route, labels, places)
     return arrow_response(due.filter(pl.len().over("pid", "stst") > 1))
