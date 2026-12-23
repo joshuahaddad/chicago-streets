@@ -13,6 +13,7 @@ from chicago_streets.ingest.gtfs.schedule import (
     feed_in_force,
     next_departure,
     pick_trip,
+    pick_trips,
     stop_time_utc,
     trip_starts,
 )
@@ -205,3 +206,18 @@ def test_trip_starts_has_no_trip_on_a_date_its_service_does_not_run(conn, tmp_pa
 )
 def test_pick_trip(candidates, pid, expected):
     assert pick_trip(candidates, pid=pid) == expected
+
+
+def test_pick_trips_finds_a_run_that_starts_after_midnight_under_the_next_date_unless_its_own_day_has_the_start():
+    starts = {("22", 29700): [("t1", "68205432")], ("22", 91200): [("own", "68205432")]}
+    next_starts = {("22", 2400): [("next", "68205432")], ("22", 4800): [("loses", "68205432")]}
+    next_tied = {("9", 600): [("a", "68205432"), ("b", "68205433")]}
+    runs = [("22", 29700, 5432), ("22", 88800, 5432), ("22", 91200, 5432), ("22", 2400, 5432), ("9", 87000, 5433)]
+
+    assert pick_trips(runs, starts=starts, next_starts=next_starts | next_tied) == {
+        ("22", 29700, 5432): "t1",
+        ("22", 88800, 5432): "next",  # 24:40 is 00:40 on the next date.
+        ("22", 91200, 5432): "own",  # Its own day files a 25:20 trip, so the next date's 01:20 is not looked at.
+        ("22", 2400, 5432): None,  # 00:40 on its own day is not the next date's 00:40.
+        ("9", 87000, 5433): "b",  # The pid breaks a tie there too.
+    }

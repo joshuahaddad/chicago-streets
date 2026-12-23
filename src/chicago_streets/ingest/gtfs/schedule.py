@@ -16,11 +16,13 @@ A vehicle's trip is found from the keys Bus Tracker sends: route, service date (
 date by route and start. Route, date and start name one trip on most observations. When they name more,
 `pick_trip` breaks the tie on `pid`, which is the last five digits of the trip's `shape_id` (the first digits are
 the schedule period, the pick, so no pick is hard-coded). Only a single trip is a match: no trip, or a tie `pid`
-can't break, is None. `labels.run_trip` stores the pick for each run in each feed, with when the feed was fetched
-(note 0008).
+can't break, is None. `pick_trips` does this for a day's runs, and looks for a run that starts after midnight
+under the next date, where CTA's feed files it (note 0009). `labels.run_trip` stores each run's trip in each feed,
+with when the feed was fetched (note 0008).
 """
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import LiteralString
@@ -39,6 +41,13 @@ BUS_ROUTE_TYPE = 3
 # How many service days next_departure looks ahead, today included: a weekday-only route on a Friday
 # evening is found on Monday.
 HORIZON_DAYS = 7
+# The seconds in a service day. A run's `stst` at or past this is a trip that starts after midnight.
+DAY_SECONDS = 86_400
+
+# {(route, first stop's departure): [(trip ID, shape ID)]}: a feed's trips on one date, as `trip_starts` reads them.
+type Starts = dict[tuple[str, int], list[tuple[str, str | None]]]
+# A run on one service day, as Bus Tracker names it: (`rt`, `stst`, `pid`).
+type Run = tuple[str, int, int]
 # gtfs_calendar's weekday columns, in date.weekday() order.
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
@@ -183,16 +192,27 @@ def pick_trip(candidates: list[tuple[str, str | None]], *, pid: int) -> str | No
     return on_pattern[0] if len(on_pattern) == 1 else None
 
 
-def trip_starts(
-    conn: psycopg.Connection, *, feed_id: str, service_date: date
-) -> dict[tuple[str, int], list[tuple[str, str | None]]]:
+def pick_trips(runs: Iterable[Run], *, starts: Starts, next_starts: Starts) -> dict[Run, str | None]:
+    """Each run's trip in one feed, or None: `starts` is the feed's trips on the runs' day, `next_starts` the day after.
+
+    A run's candidates are the trips of its route that start at its `stst` on its day. When there are none, they
+    are the trips that start at `stst` less a day on the next date: Bus Tracker keeps a trip that starts after
+    midnight on the day before, and CTA's feed files it under the next date. `pick_trip` takes one of them.
+    """
+    return {
+        (rt, stst, pid): pick_trip(starts.get((rt, stst)) or next_starts.get((rt, stst - DAY_SECONDS), []), pid=pid)
+        for rt, stst, pid in runs
+    }
+
+
+def trip_starts(conn: psycopg.Connection, *, feed_id: str, service_date: date) -> Starts:
     """{(route, first stop's departure): [(trip ID, shape ID)]} for every trip of `feed_id` on `service_date`.
 
     The departure is seconds from the start of the service day, as Bus Tracker's `stst`. An entry is `pick_trip`'s
     candidates for a run on that route with that start.
     """
     params = {"feed_id": feed_id, "service_date": service_date}
-    starts: dict[tuple[str, int], list[tuple[str, str | None]]] = {}
+    starts: Starts = {}
     for route_id, start, trip_id, shape_id in conn.execute(on_date(SELECT_TRIP_STARTS, service_date), params):
         starts.setdefault((route_id, start), []).append((trip_id, shape_id))
     return starts
