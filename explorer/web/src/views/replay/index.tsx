@@ -2,11 +2,13 @@ import { ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '@/lib/api'
 import { formatCompact, formatNumber } from '@/lib/format'
-import { defineParams, p } from '@/lib/params'
+import { formatSelection } from '@/lib/links'
+import { defineParams, p, toSearch, writeParams } from '@/lib/params'
 import type { Domain } from '@/lib/scale'
 import { select, useDay, useScope, useSelection } from '@/lib/selection'
 import { delaySteps, ink, speedSteps } from '@/lib/tokens'
 import type { RunId } from '@/lib/types'
+import { getLocation, navigate } from '@/lib/url'
 import { useApi } from '@/lib/useApi'
 import { useUrlState } from '@/lib/useUrlState'
 import { Empty, ErrorState, Loading } from '@/ui/Async'
@@ -129,7 +131,7 @@ const unknown = { label: 'unknown', color: UNKNOWN_COLOR, shape: 'circle' } as c
 function MapLegend({ color }: { color: ColorBy }) {
   return (
     <div className={styles.legend}>
-      {color === 'verdict' ? <VerdictLegend /> : <Legend title={color === 'delay' ? 'Delay at last stop' : 'Speed'} items={[...(color === 'delay' ? delaySteps : speedSteps), unknown]} />}
+      {color === 'verdict' ? <VerdictLegend /> : <Legend title={color === 'delay' ? 'Delay' : 'Speed'} items={[...(color === 'delay' ? delaySteps : speedSteps), unknown]} />}
       <Legend items={[quiet, offLine]} />
     </div>
   )
@@ -172,10 +174,13 @@ export default function Replay() {
 
   const goTo = useCallback(
     (d: Far) => {
-      set({ t: d.s, cam: [d.lon, d.lat, FAR_ZOOM], follow: false }, { replace: true })
-      select({ type: 'run', day, vid: d.vid, stst: d.stst })
+      // One step, so that the back button returns to the last run at its own time.
+      const { path, search } = getLocation()
+      const query = new URLSearchParams(writeParams(params, search, { t: d.s, cam: [d.lon, d.lat, FAR_ZOOM], follow: false }))
+      query.set('sel', formatSelection({ type: 'run', day, vid: d.vid, stst: d.stst }))
+      navigate(path + toSearch(query))
     },
-    [set, day],
+    [day],
   )
 
   // A link to a run opens on it. Choosing one here leaves the map where it is.

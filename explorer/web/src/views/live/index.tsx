@@ -51,7 +51,7 @@ function Status({ feed }: { feed: Feed }) {
     return (
       <div className={styles.stopped} role="alert">
         <CircleAlert size={16} aria-hidden />
-        <strong>{error ?? (stopped ? 'The feed has stopped' : 'No positions are stored')}.</strong>
+        <strong>{(error ?? (stopped ? 'The feed has stopped' : 'No positions are stored')).replace(/[^.?]$/, '$&.')}</strong>
         {newest && age !== undefined && (
           <span>
             The map is old: its newest ping is from {formatClock(newest, { withSeconds: true })}, {formatDuration(Math.floor(age))} ago.
