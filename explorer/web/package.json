@@ -1,0 +1,38 @@
+{
+  "name": "chicago-streets-explorer",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "dev:mock": "node dev/dev-with-mock.ts",
+    "mock": "node dev/mock-api.ts",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "oxlint --deny-warnings",
+    "test": "node --test 'src/**/*.test.ts'",
+    "smoke": "node e2e/smoke.ts",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build"
+  },
+  "dependencies": {
+    "@deck.gl/core": "^9.4.3",
+    "@deck.gl/layers": "^9.4.3",
+    "@deck.gl/mapbox": "^9.4.3",
+    "apache-arrow": "^21.2.0",
+    "lucide-react": "^1.95.0",
+    "maplibre-gl": "^6.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "oxlint": "^1.99.0",
+    "playwright-core": "1.65.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
+  }
+}
