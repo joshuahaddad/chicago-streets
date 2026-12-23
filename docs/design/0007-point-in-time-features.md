@@ -7,9 +7,9 @@
 It builds on:
 
 - `positions` (note 0004): one row per `(vid, tmstmp)`, with `inserted_at`. A repeated observation keeps the first row, so `inserted_at` is when we first knew the ping.
-- `arrivals` (note 0005): one row per departure, keyed `(vid, stsd, stst, stpid, visit)`, rebuilt one service day at a time.
+- The labels (notes 0005 and 0008): one row per departure, keyed `(vid, stsd, stst, stpid, visit)`, read from `departure_seen` by `datasets.labels.load`. `departure_seen` is rebuilt one service day at a time.
 - Patterns versioned by fetch time (note 0006). First versions are backdated to the `pid`'s first position, since patterns weren't stored before Dec 15.
-- `match_trip(observed_at=…)` (note 0003): matches against the newest GTFS feed fetched at or before `observed_at`.
+- `run_trip` (note 0008): each run's trip in each GTFS feed covering its day, with `known_at` = the feed's `fetched_at`.
 - The `predictions` service ([#67](https://github.com/joshuahaddad/chicago-streets/pull/67)), since 2026-12-19: CTA's own predictions for every bus in service, every 3 minutes, as #54's benchmark.
 
 Measured on 2026-12-18:
@@ -44,7 +44,7 @@ Measured on 2026-12-18:
 | source | available time | the join at t |
 |---|---|---|
 | `positions` | `inserted_at` | pings with `inserted_at` ≤ t |
-| GTFS | `fetched_at` | `match_trip(observed_at=t)` |
+| GTFS | `fetched_at` | the newest `run_trip` row with `known_at` ≤ t |
 | patterns | `first_seen` | the `pid`'s newest version with `first_seen` ≤ t |
 | other buses' departures | when their pings were written | `label_run` over their pings with `inserted_at` ≤ t |
 | batch features | when the nightly job ran | Feast's join on that time |
@@ -63,12 +63,12 @@ Measured on 2026-12-18:
 
 Feast's batch path doesn't do rolling features, and its join compares a single timestamp. One function also means no second code path in SQL.
 
-**Batch features go in Feast**, computed nightly from `arrivals`, with Postgres offline and Redis online.
+**Batch features go in Feast**, computed nightly from the labels, with Postgres offline and Redis online.
 
 - First set: usual travel time per stop-to-stop stretch by hour of week, and the same hour and weekday over the last N weeks. "This time last year" waits for a year of history.
 - Each value is stamped with when the nightly job computed it, so Feast's single-timestamp join is correct.
 - **Append-only.** A recomputation appends a corrected row with a new timestamp, so training on past dates sees what was served.
-- **History before launch is simulated:** day D's value comes from `arrivals` with `stsd` < D, stamped at D's 04:00 Chicago run. History can be recomputed freely until launch.
+- **History before launch is simulated:** day D's value comes from the labels with `stsd` < D, stamped at D's 04:00 Chicago run. History can be recomputed freely until launch.
 - **Nightly, not hourly.** These figures move slowly, and bus-ahead features catch sudden disruptions. A route's delay so far today is the next step if #54 does badly on disrupted days.
 - **One Dagster job computes and materializes**, so the stores can't drift apart silently.
 
@@ -89,7 +89,7 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 - **Accepted by design:** backdated pattern versions, simulated batch history, and CTA's request time as t in the benchmark.
 - **S3 owns the check:** it logs every feature vector served with t, recomputes them nightly from the tables, and counts differences per feature.
 
-**Only the (run, t) grain is stored; rows for the stops ahead are expanded on load.** The expensive work (pings known at t, the bus ahead's `label_run`, trip match, pattern version) depends on the bus and t, not the stop: about 460,000 rows a weekday. The per-stop part is a join with the pattern's stops and `arrivals`, about 25 stops a grid point. Full rows would be about 2.9 GB a day.
+**Only the (run, t) grain is stored; rows for the stops ahead are expanded on load.** The expensive work (pings known at t, the bus ahead's `label_run`, trip match, pattern version) depends on the bus and t, not the stop: about 460,000 rows a weekday. The per-stop part is a join with the pattern's stops and the labels, about 25 stops a grid point. Full rows would be about 2.9 GB a day.
 
 **The (run, t) rows are Parquet, one file per service day, as Dagster asset partitions** in S3-compatible object storage, set through a Dagster storage setting.
 
@@ -97,7 +97,7 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 - A training set is a window of days, partitioned by end date with the window size in its identity, plus the Feast batch features.
 - Every file is recomputable from Postgres.
 - DuckDB can query the Parquet in place, and ClickHouse or Trino can read it if that's outgrown: the start of note 0004's analytics store.
-- Postgres keeps what has to be live: positions, arrivals, patterns, GTFS and Feast's small offline tables.
+- Postgres keeps what has to be live: positions, `departure_seen`, `run_trip`, patterns, GTFS and Feast's small offline tables.
 - **Access uses the standard AWS settings**, so boto3, DuckDB and PyArrow need no store-specific code. `.env` holds only `GARAGE_CREDENTIALS_FILE`, the host path of an AWS credentials file (unquoted values: quotes are sent as part of the key). Compose mounts it as a secret, like the Bus Tracker key, and sets:
 
   | variable | value |

@@ -46,10 +46,10 @@ L0 already has this shape. Nothing is copied:
 | `pattern_version` | `(pid, first_seen)` | `first_seen` (the fetch time) |
 | `gtfs_feed` and its rows | `feed_id` | `fetched_at` |
 
-**L1 holds only what L0 can't answer through a join: `departure_seen` and `run_trip`.** Both are tables built by one builder per service day.
+**L1 holds only what L0 can't answer through a join: `departure_seen` and `run_trip`.** Both are tables, each rebuilt one service day at a time by its own builder in the `labels` package.
 
 - **No ping table.** Which version a ping is on is an as-of join of `positions` and `pattern_version` (below). Storing it would copy 5.3 GB to record nothing new.
-- **No views in L1.** A departure needs the labeller, which is Python and stateful, so it can't be a view. `run_trip` could be one, but then a trip match would come from SQL and a departure from Python, two ways to build a fact. One builder and one shape keep the derivation in one place.
+- **No views in L1.** A departure needs the labeller, which is Python and stateful, so it can't be a view. `run_trip` could be one, but then a trip match would come from SQL and a departure from Python, two ways to build a fact. Python builders and one shape keep the derivation in one place.
 
 **A ping's version, as known at T, is one rule shared by the builder and features.** It is the pid's newest version with `first_seen` ≤ `tmstmp`, unless a later version of that pid has `first_seen` ≤ T and `tmstmp` is after this version's `last_seen`. Then the ping falls in a gap and has no version, as in note 0006. Until the later version is fetched, nothing shows that the pattern changed, so the ping is placed on the old version. Once it is fetched, the departures it gave are withdrawn (below). A version's `last_seen` is final once a later version exists. So at T, this rule uses only what was known at T, and with everything known it gives exactly what `position_version` gives.
 
@@ -63,7 +63,7 @@ L0 already has this shape. Nothing is copied:
 
 **`run_trip`: each run's trip in each feed covering its day.** It is keyed `(stsd, rt, stst, pid, feed_id)`, with `trip_id` (null when no single trip matches) and `known_at` = the feed's `fetched_at`. The pick is `pick_trip`, read from one batched query per feed, as #72's `trip_starts` did. There is one row for each pid a run reported, because the trip pick depends on the pid. `match_trip` has no callers outside its tests, so it is removed in the same change. The feed in force at t is then the newest `run_trip` row with `known_at` ≤ t: the same as-of read as everything else.
 
-**One builder per service day, rerun safely.** `python -m chicago_streets.known <stsd>` writes both tables for a day, replacing that day's rows in one transaction, as `arrivals` does now. "Append-only" describes how data arriving changes the history. When a rule changes, the history is rebuilt as if that rule had always been in place, so rebuilding days is how a rule change takes effect. A day is built after its 30-hour position window closes.
+**One builder per table, rerun safely.** Dagster builds each table as its own daily asset, `departure_seen` and `run_trip` in `orchestration/definitions.py`. Each asset calls its table's `rebuild_day` (`labels/departure_seen.py`, `labels/run_trip.py`), which replaces that day's rows in one transaction, as `arrivals` did. There is no `known` package and no builder command. "Append-only" describes how data arriving changes the history. When a rule changes, the history is rebuilt as if that rule had always been in place, so rebuilding days is how a rule change takes effect. A day is built after its 30-hour position window closes.
 
 **The replay is one function of the inputs known by T.** For a run, it takes the run's pings with `inserted_at`, and the versions, and gives the rows. The day builder calls it with history. Serving (S3) can call it each time a ping is committed, and get the same rows a day later. How S3 runs it is S3's design.
 
@@ -73,10 +73,10 @@ Features at t read four kinds of input, each with an as-of read: pings (`positio
 
 ## How it's checked
 
-- **The final state equals today's labels.** For every built day, the labels read from `departure_seen` equal `label_run` over `position_version`, row for row. Built days are compared with the current `arrivals` table before it is dropped.
+- **The final state equals today's labels.** For every built day, the labels read from `departure_seen` equal `label_run` over `position_version`, row for row. Built days were compared with the `arrivals` table before it was dropped.
 - **An as-of read equals the replay at t.** Tests, and a sample of t on a production day: `departure_seen` as of t equals `label_run` on the pings and versions known at t. Breaking the version rule to use `last_seen` early, or the replay to use all pings, must fail it.
 - **A version gap withdraws departures.** A test: a ping in a gap is placed on the old version until the new version's `first_seen`, and from then its departure is a null row.
-- **`run_trip` agrees with `match_trip`** on every run of a production day, before `match_trip` is removed. Production has one feed, so a later feed is covered by a test.
+- **`run_trip` agreed with `match_trip`** on every run of four production days, before `match_trip` was removed. Production has one feed, so a later feed is covered by a test.
 - **Counts per day:** rows, revisions by cause (late ping, start rule, version gap), null rows, and build time. Dec 17's replay took 6 min with 5 workers, against 34–73 s for today's `arrivals` rebuild.
 
 ## Alternatives
