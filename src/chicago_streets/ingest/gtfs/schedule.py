@@ -18,12 +18,11 @@ date by route and start. Route, date and start name one trip on most observation
 the schedule period, the pick, so no pick is hard-coded). Only a single trip is a match: no trip, or a tie `pid`
 can't break, is None. `pick_trips` does this for a day's runs. It looks for a run that starts after midnight
 under the next date, where CTA's feed files it, and gives a run whose pattern starts before its trip's first stop
-the one free trip on its `pid` that starts up to `NEAR_SECONDS` later (note 0009). `labels.run_trip` stores each
+the one trip on its `pid` that starts up to `NEAR_SECONDS` later (note 0009). `labels.run_trip` stores each
 run's trip in each feed, with when the feed was fetched (note 0008).
 """
 
 import math
-from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -46,7 +45,7 @@ HORIZON_DAYS = 7
 # The seconds in a service day. A run's `stst` at or past this is a trip that starts after midnight.
 DAY_SECONDS = 86_400
 # How long after a run's `stst` its trip's first departure can be, when the run's pattern starts before the trip's
-# first stop. Note 0009 measured it: 60 loses a fifth of the right trips, and 180 adds more wrong ones than right.
+# first stop. Note 0009 measured it: 60 loses about a quarter of the trips, and 180 adds few.
 NEAR_SECONDS = 120
 
 # {(route, first stop's departure): [(trip ID, shape ID)]}: a feed's trips on one date, as `trip_starts` reads them.
@@ -212,24 +211,22 @@ def pick_trips(runs: Iterable[Run], *, starts: Starts, next_starts: Starts) -> d
        a trip that starts after midnight on the day before, and CTA's feed files it under the next date.
        `pick_trip` takes one of the candidates.
     3. A run with no candidates gets the trip on its `pid` that starts up to `NEAR_SECONDS` after its `stst`, when
-       that is the one such trip, no run names it by its start (rules 1 and 2), and no other run would get it.
+       that is the one such trip.
+
+    No pick depends on another run, so a run's trip is known once the feed is, before the day's later runs are seen.
     """
-    runs = list(runs)
 
     def starting(rt: str, start: int) -> list[tuple[str, str | None]]:
         return starts.get((rt, start)) or next_starts.get((rt, start - DAY_SECONDS), [])
 
-    named = {trip_id for rt, stst, _ in runs for trip_id, _ in starting(rt, stst)}
-    near: dict[Run, str] = {}
-    for rt, stst, pid in runs:
-        if not starting(rt, stst):
-            later = (trip for offset in range(1, NEAR_SECONDS + 1) for trip in starting(rt, stst + offset))
-            free = [trip_id for trip_id in on_pid(later, pid=pid) if trip_id not in named]
-            if len(free) == 1:
-                near[rt, stst, pid] = free[0]
-    wanted = Counter(near.values())
-    trips = {(rt, stst, pid): pick_trip(starting(rt, stst), pid=pid) for rt, stst, pid in runs}
-    return trips | {run: trip_id for run, trip_id in near.items() if wanted[trip_id] == 1}
+    def pick(rt: str, stst: int, pid: int) -> str | None:
+        if candidates := starting(rt, stst):
+            return pick_trip(candidates, pid=pid)
+        later = (trip for offset in range(1, NEAR_SECONDS + 1) for trip in starting(rt, stst + offset))
+        near = on_pid(later, pid=pid)
+        return near[0] if len(near) == 1 else None
+
+    return {(rt, stst, pid): pick(rt, stst, pid) for rt, stst, pid in runs}
 
 
 def trip_starts(conn: psycopg.Connection, *, feed_id: str, service_date: date) -> Starts:

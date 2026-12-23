@@ -256,20 +256,20 @@ P5432, P5433 = "68205432", "68205433"
         pytest.param(
             {("22", 30060): [("t", P5432)]},
             [("22", 30000, 5432), ("22", 30060, 5432)],
-            [None, "t"],
-            id="a-trip-another-run-names-by-its-start",
+            ["t", "t"],
+            id="another-run-that-starts-with-the-trip-changes-nothing",
         ),
         pytest.param(
             {("22", 30060): [("a", P5432), ("b", P5432)]},
-            [("22", 30000, 5432), ("22", 30060, 5432)],
-            [None, None],
-            id="a-trip-in-a-tie-another-run-names",
+            [("22", 30000, 5432)],
+            [None],
+            id="two-trips-at-one-start-in-the-window",
         ),
         pytest.param(
             {("22", 30060): [("t", P5432)]},
             [("22", 30000, 5432), ("22", 30030, 5432)],
-            [None, None],
-            id="two-runs-that-would-share-a-trip",
+            ["t", "t"],
+            id="another-run-near-the-trip-changes-nothing",
         ),
         pytest.param(
             {("22", 30000): [("a", P5433), ("b", P5433)], ("22", 30060): [("t", P5432)]},
@@ -279,7 +279,7 @@ P5432, P5433 = "68205432", "68205433"
         ),
     ],
 )
-def test_pick_trips_gives_a_run_with_no_trip_at_its_start_the_one_free_trip_on_its_pid_that_starts_just_after(
+def test_pick_trips_gives_a_run_with_no_trip_at_its_start_the_one_trip_on_its_pid_that_starts_just_after(
     starts, runs, expected
 ):
     assert pick_trips(runs, starts=starts, next_starts={}) == dict(zip(runs, expected, strict=True))
