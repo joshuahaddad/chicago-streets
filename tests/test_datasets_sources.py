@@ -1,15 +1,19 @@
 """Tests for the sources in chicago_streets.datasets: one a module, and each gives its contract's table."""
 
+import uuid
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 
+import psycopg
 import pytest
+from conftest import polled, vehicle
 
 from chicago_streets import datasets
-from chicago_streets.contracts import contract_of, contracted
-from chicago_streets.datasets.pings import pings
+from chicago_streets.contracts import contract_of
+from chicago_streets.datasets.pings import MAX_LAG, pings
+from chicago_streets.ingest.bus_tracker import writer
 
-SOURCES = contracted(datasets)
+SOURCES = datasets.sources()
 
 
 def test_a_module_has_one_source():
@@ -22,3 +26,26 @@ def test_a_source_gives_the_columns_of_its_contract(source, database):
     rows = source(database_url=database, start=datetime(2026, 11, 20), end=datetime(2026, 11, 21))
 
     assert rows.collect_schema() == contract_of(source).columns
+
+
+def test_pings_are_those_on_a_run_known_in_the_span_and_not_over_10_minutes_late(database):
+    noon, second = datetime(2026, 11, 20, 12), timedelta(seconds=1)
+    end = noon + timedelta(hours=1)
+    # By vid: when it was made and committed.
+    stored = {
+        "early": (noon - 2 * second, noon - second),
+        "first": (noon - second, noon),
+        "last": (noon, end),
+        "after": (noon, end + second),
+        "late": (noon - MAX_LAG - second, noon),
+        "no run": (noon, noon),
+    }
+    with psycopg.connect(database, autocommit=True) as conn:
+        for vid, (made, known_at) in stored.items():
+            local = f"{made - timedelta(hours=6):%Y%m%d %H:%M:%S}"  # CST.
+            record = vehicle(vid=vid, tmstmp=local)
+            writer.write_request(conn, polled(record, poll_id=uuid.uuid4()))
+            conn.execute("UPDATE positions SET inserted_at = %s WHERE vid = %s", (known_at, vid))
+        conn.execute("UPDATE positions SET stst = NULL WHERE vid = 'no run'")
+
+    assert sorted(pings(database, noon, end).collect()["vid"]) == ["first", "last"]

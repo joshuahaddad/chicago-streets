@@ -1,7 +1,6 @@
 """What a step promises about the table it returns (`Contract`), attached to its function by `contract`.
 
-A step is a plain function whose parameter names say what it needs, as Hamilton reads them. Its contract is the one
-place its output is described, so steps meet on contracts and never import each other.
+A step is a plain function whose parameter names say what it needs, as Hamilton reads them.
 """
 
 import importlib
@@ -54,7 +53,7 @@ def contract_of(function: Callable[..., object]) -> Contract | None:
 
 
 def contracted(package: ModuleType) -> list[Callable[..., object]]:
-    """Every function with a contract defined in the package's modules, so having one is all it takes to be found."""
+    """Every function with a contract defined in the package's modules, found by importing them all."""
     modules = [
         importlib.import_module(info.name) for info in pkgutil.walk_packages(package.__path__, f"{package.__name__}.")
     ]

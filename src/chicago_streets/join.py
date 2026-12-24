@@ -4,15 +4,12 @@ import sys
 from collections.abc import Callable, Sequence
 
 import polars as pl
-from hamilton import driver
+from hamilton import ad_hoc_utils, driver
 
 from chicago_streets import datasets
-from chicago_streets.contracts import Contract, contract_of, contracted
+from chicago_streets.contracts import Contract, contract_of
 
 type Feature = Callable[..., pl.LazyFrame]
-
-# The modules whose sources a feature can ask for, by its parameters' names: each in `datasets` with a contract.
-SOURCES = {sys.modules[source.__module__] for source in contracted(datasets)}
 
 
 def as_of(asks: pl.DataFrame, rows: pl.LazyFrame, contract: Contract) -> pl.DataFrame:
@@ -49,14 +46,17 @@ def with_features(database_url: str, asks: pl.DataFrame, features: Sequence[Feat
     start, end = asks.select(start=pl.col("made_at").min(), end=pl.col("made_at").max()).row(0)
     if start is None:
         raise ValueError("no asks to join features to")
-    modules = {*SOURCES, *(sys.modules[feature.__module__] for feature in features)}
-    graph = driver.Builder().with_modules(*modules).build()
+    module = ad_hoc_utils.create_temporary_module(*dict.fromkeys([*datasets.sources(), *features]))
+    try:
+        graph = driver.Builder().with_modules(module).build()
+    finally:
+        del sys.modules[module.__name__]
     for feature in features:
         contract = contract_of(feature)
         if contract is None or contract.max_age is None:
             raise ValueError(f"{feature.__name__} is not a feature: it has no contract with a max_age")
         # One pull a feature: a day-old batch row doesn't make a feature of the last 10 minutes read a day of pings.
         span = {"start": start - contract.max_age - contract.reach, "end": end}
-        rows = graph.execute([feature], inputs={"database_url": database_url, **span})[feature.__name__]
+        rows = graph.execute([feature.__name__], inputs={"database_url": database_url, **span})[feature.__name__]
         asks = as_of(asks, rows, contract)
     return asks

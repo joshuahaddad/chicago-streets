@@ -10,7 +10,9 @@ import inspect
 import pkgutil
 import re
 import subprocess
+import sys
 
+import pytest
 from conftest import REPO
 
 import chicago_streets
@@ -33,6 +35,8 @@ DATA_MODULES = re.compile(
     r"(?!chicago_streets\.datasets\.\w+\.[A-Z][A-Z0-9_]*$)"
     r"(psycopg\w*|adbc_\w+|sqlalchemy|redis|httpx|chicago_streets\.(database|datasets|join))(\.|$)"
 )
+# A source, a feature or a module of them, and not a module's constant.
+STEPS = re.compile(r"(?!chicago_streets\.\w+\.\w+\.[A-Z][A-Z0-9_]*$)chicago_streets\.(datasets|features)(\.|$)")
 DATA_NAMES = re.compile(r"open|(read|scan|write|sink)_\w+")
 
 
@@ -265,11 +269,12 @@ if __name__ == "__main__":
     )
 
 
-def test_features_read_and_write_no_data():
+@pytest.mark.parametrize("package", ["features", "evaluation"])
+def test_only_datasets_reads_data_to_model_with(package):
     # A feature gets its inputs as arguments, so a training set, a live request and a test can each give it theirs.
     bad = [
         f"{path.relative_to(REPO)}:{line} {name}"
-        for path in (PACKAGE / "features").rglob("*.py")
+        for path in (PACKAGE / package).rglob("*.py")
         for line, name in data_access(path.read_text())
     ]
     assert bad == []
@@ -319,15 +324,63 @@ def feature(pings, path):
     ]
 
 
-def test_datasets_import_no_feature():
-    # The other half of the ban above: sources and features meet in `join`, on contracts.
+def imported_steps(source):
+    """(line, name) for each import from `features` or `datasets` that isn't a module's constant."""
+    return [(line, name) for line, name in imports(source) if STEPS.match(name)]
+
+
+def test_steps_import_no_other_step():
+    # Sources and features meet in `join`, on contracts, so either can be swapped without the other knowing.
     bad = [
         f"{path.relative_to(REPO)}:{line} {name}"
-        for path in (PACKAGE / "datasets").rglob("*.py")
-        for line, name in imports(path.read_text())
-        if name.startswith("chicago_streets.features")
+        for package in ("datasets", "features")
+        for path in (PACKAGE / package).rglob("*.py")
+        for line, name in imported_steps(path.read_text())
     ]
     assert bad == []
+
+
+def test_the_step_check_finds_each_form():
+    source = """
+from chicago_streets import contracts, features
+from chicago_streets.datasets.pings import MAX_LAG, pings
+from chicago_streets.features.recent_speed import WINDOW, recent_speed
+import chicago_streets.datasets.pings
+from ..features import recent_speed
+"""
+    assert imported_steps(source) == [
+        (2, "chicago_streets.features"),
+        (3, "chicago_streets.datasets.pings.pings"),
+        (4, "chicago_streets.features.recent_speed.recent_speed"),
+        (5, "chicago_streets.datasets.pings"),
+        (6, "chicago_streets.features.recent_speed"),
+    ]
+
+
+def loaded_after(code):
+    """The modules a new Python has loaded once it has run `code`."""
+    command = [sys.executable, "-c", f"{code}\nimport sys\nprint(*sys.modules)"]
+    return set(subprocess.run(command, capture_output=True, text=True, check=True).stdout.split())
+
+
+def test_importing_a_sources_constant_loads_no_other_source():
+    loaded = loaded_after("from chicago_streets.datasets.pings import MAX_LAG")
+    sources = {name for name in loaded if name.startswith("chicago_streets.datasets.")}
+    assert sources == {"chicago_streets.datasets.pings"}
+
+
+def test_the_ingest_image_needs_nothing_from_the_orchestration_group():
+    # The image is built without the group. It runs `ingest`, and `labels` by hand.
+    code = """
+import importlib, pkgutil
+from chicago_streets import ingest, labels
+for package in (ingest, labels):
+    for info in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+        importlib.import_module(info.name)
+"""
+    loaded = loaded_after(code)
+    assert "chicago_streets.ingest.bus_tracker.poller" in loaded
+    assert {name.partition(".")[0] for name in loaded} & {"dagster", "hamilton", "pandas"} == set()
 
 
 def test_every_exception_derives_from_the_package_base():

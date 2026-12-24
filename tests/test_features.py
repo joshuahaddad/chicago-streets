@@ -1,5 +1,6 @@
 """Tests for chicago_streets.features and the join to them: each feature's rows, and that none knows the future."""
 
+import pkgutil
 import sys
 import uuid
 from datetime import date, datetime, timedelta
@@ -11,7 +12,7 @@ from conftest import polled, vehicle
 from hamilton import ad_hoc_utils, driver
 from polars.testing import assert_frame_equal
 
-from chicago_streets import features
+from chicago_streets import datasets, features
 from chicago_streets.contracts import Contract, contract, contract_of, contracted
 from chicago_streets.datasets.pings import pings
 from chicago_streets.features.recent_speed import recent_speed
@@ -42,8 +43,8 @@ def speeds(*pings):
 
 # No feature knows the future
 
-# Late pings in the middle and at the start of a window, two pings committed together, a second run, and a ping of
-# the service day before.
+# Late pings in the middle and at the start of a window, two pings committed together, a second run, a ping of the
+# service day before, and a row that needs a ping committed almost 20 minutes before it.
 PINGS = pl.LazyFrame(
     [
         ping(0, 600),
@@ -62,29 +63,58 @@ PINGS = pl.LazyFrame(
         ping(1, 600, vid="4", lag_s=200),
         ping(3, 3000, vid="4"),
         ping(5, 4000, vid="3", stsd=DAY - timedelta(days=1)),
+        ping(0, 600, vid="5", lag_s=0),
+        ping(10, 5000, vid="5", lag_s=590),
     ],
     schema=contract_of(pings).columns,
 )
 # What each input is here, by its name. A feature that needs one that isn't here fails the test below.
 INPUTS = {"pings": PINGS}
 FEATURES = contracted(features)
-MODULES = {sys.modules[feature.__module__] for feature in FEATURES}
 
 
-def test_the_features_are_found():
+def test_the_features_are_found_one_a_module():
     assert recent_speed in FEATURES
+    modules = [info.name for info in pkgutil.walk_packages(features.__path__, f"{features.__name__}.")]
+    # A module can also have a step that isn't a feature: it has no `max_age`.
+    assert sorted(step.__module__ for step in FEATURES if contract_of(step).max_age) == sorted(modules)
+
+
+@pytest.mark.parametrize("step", [*datasets.sources(), *FEATURES], ids=lambda step: step.__name__)
+def test_a_contract_has_a_key_values_and_known_at(step):
+    promised = contract_of(step)
+    assert promised.key
+    assert promised.columns["known_at"] == pl.Datetime("us")
+    assert {*promised.key, "known_at"} < promised.columns.keys()
 
 
 @pytest.mark.parametrize("feature", FEATURES, ids=lambda feature: feature.__name__)
-def test_the_rows_known_at_a_time_are_the_same_without_the_inputs_known_after_it(feature):
-    graph = driver.Builder().with_modules(*MODULES).build()
+def test_a_row_is_right_when_its_inputs_start_its_reach_before_it(feature):
+    rows = rows_of(feature)
+    everything, reach = rows(pl.lit(True)), contract_of(feature).reach
+    for t in everything["known_at"].unique():
+        then = pl.col("known_at") == t
+        assert_frame_equal(
+            rows(pl.col("known_at") >= t - reach).filter(then), everything.filter(then), check_row_order=False
+        )
+
+
+def rows_of(feature):
+    """A function that gives the feature's rows from the inputs that pass a filter."""
+    graph = driver.Builder().with_modules(ad_hoc_utils.create_temporary_module(*FEATURES)).build()
 
     def rows(known):
         inputs = {
             name: value.filter(known) if isinstance(value, pl.LazyFrame) else value for name, value in INPUTS.items()
         }
-        return graph.execute([feature], inputs=inputs)[feature.__name__].collect()
+        return graph.execute([feature.__name__], inputs=inputs)[feature.__name__].collect()
 
+    return rows
+
+
+@pytest.mark.parametrize("feature", FEATURES, ids=lambda feature: feature.__name__)
+def test_the_rows_known_at_a_time_are_the_same_without_the_inputs_known_after_it(feature):
+    rows = rows_of(feature)
     everything = rows(pl.lit(True))
     assert everything.height > 0
     assert everything.schema == contract_of(feature).columns
@@ -160,11 +190,14 @@ def test_a_training_set_and_a_live_request_get_the_same_values(database, conn):
     moments = [at(1), at(1, 30), at(2, 30), at(20)]
     asks = pl.DataFrame({"vid": "8123", "rt": "22", "made_at": moments})
 
+    modules = set(sys.modules)
     together = with_features(database, asks, [recent_speed])
     alone = pl.concat(with_features(database, asks[n], [recent_speed]) for n in range(asks.height))
 
     assert together["recent_fps"].to_list() == [None, 10.0, 15.0, None]
     assert together.equals(alone)
+    # A server makes a graph a request, so none may be left behind.
+    assert not [name for name in sys.modules.keys() - modules if name.startswith("temporary_module")]
 
 
 def test_only_the_features_asked_for_are_worked_out_and_joined_in_the_order_given():
