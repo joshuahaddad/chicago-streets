@@ -9,7 +9,7 @@ import pytest
 from conftest import polled, vehicle
 from polars.testing import assert_frame_equal
 
-from chicago_streets.features import recent_speed
+from chicago_streets.features import join, recent_speed
 from chicago_streets.features.feature import Feature, as_of
 from chicago_streets.features.join import FEATURES, with_features
 from chicago_streets.ingest.bus_tracker import writer
@@ -146,13 +146,36 @@ def test_a_training_set_and_a_live_request_get_the_same_values(database, conn):
     moments = [at(1), at(1, 30), at(2, 30), at(20)]
     asks = pl.DataFrame({"vid": "8123", "rt": "22", "made_at": moments})
 
-    together = with_features(database, asks)
-    alone = pl.concat(with_features(database, asks[n]) for n in range(asks.height))
+    features = [recent_speed.FEATURE]
+    together = with_features(database, asks, features)
+    alone = pl.concat(with_features(database, asks[n], features) for n in range(asks.height))
 
     assert together["recent_fps"].to_list() == [None, 10.0, 15.0, None]
     assert together.equals(alone)
 
 
+def test_only_the_features_asked_for_are_loaded_and_joined_in_the_order_given(monkeypatch):
+    loaded = []
+
+    def constant(name, key):
+        def load(*_):
+            loaded.append(name)
+            return pl.DataFrame({key: ["a"], name: [1], "known_at": [at(0)]})
+
+        return Feature(name=name, key=(key,), values=(name,), max_age=timedelta(minutes=10), load=load)
+
+    x, y, unasked = constant("x", "line"), constant("y", "station"), constant("z", "vid")
+    monkeypatch.setattr(join, "FEATURES", (x, y, unasked))
+    # No `vid`: an ask has only the keys of the features asked for.
+    asks = pl.DataFrame({"line": ["a"], "station": ["a"], "made_at": [at(1)]})
+
+    joined = with_features("postgresql://unused", asks, [y, x])
+
+    assert loaded == ["y", "x"]
+    assert joined.columns == ["line", "station", "made_at", "y", "x"]
+    assert joined.select("y", "x").rows() == [(1, 1)]
+
+
 def test_no_asks_is_an_error():
     with pytest.raises(ValueError, match="no asks"):
-        with_features("postgresql://unused", pl.DataFrame(schema={"vid": pl.String, "made_at": pl.Datetime("us")}))
+        with_features("postgresql://unused", pl.DataFrame(schema={"made_at": pl.Datetime("us")}), FEATURES)

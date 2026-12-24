@@ -8,6 +8,6 @@ Its module has three parts:
   each day. A streaming feature reads the pings of the span and calls `rows` on them, so it stores nothing.
 - `FEATURE`, its definition: the name, key, values, oldest usable age and `load`.
 
-`join.FEATURES` lists the definitions, and `join.with_features` joins them all to a frame of asks, for a training
-set and for one live request alike.
+`join.with_features` joins the features a model names to a frame of asks, for a training set and for one live
+request alike. `join.FEATURES` lists every definition, so the tests check each one; no model reads it.
 """
