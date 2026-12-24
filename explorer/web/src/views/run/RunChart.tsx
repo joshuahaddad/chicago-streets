@@ -1,45 +1,16 @@
 import { memo, useMemo } from 'react'
 import { Plot, type PlotHit, type PlotMark, type PlotView } from '@/chart/Plot'
-import { formatDelay, formatDuration, formatSpeed } from '@/lib/format'
-import { formatClock } from '@/lib/time'
-import { bracketColor, delayColor, speedColor, verdictStyle } from '@/lib/tokens'
-import { TooltipRows } from '@/ui/Tooltip'
+import { ink, speedColor } from '@/lib/tokens'
+import { LabelCard, PingCard } from '@/ui/DataCard'
 import { ForecastTip, chosenForecast, forecastOf, otherForecasts } from './Forecasts'
 import type { Forecast } from './forecast'
 import styles from './run.module.css'
 import { GUTTER, highlightMarks, runMarks } from './marks'
-import { type Model, type Ping, type Stop, isLabelled } from './model'
+import { type Model, type Ping, type Stop, factsOf } from './model'
 
 const LABEL_MARKS = ['brackets', 'labels', 'departures', 'schedule']
 
 export type Pointed = { t: number; ping?: Ping | undefined; stop?: Stop | undefined }
-
-const clock = (at: number | null) => (at === null ? '–' : formatClock(at, { withSeconds: true }))
-
-export function PingTip({ ping }: { ping: Ping }) {
-  const { label, color } = verdictStyle[ping.verdict]
-  return (
-    <>
-      <TooltipRows title={clock(ping.tmstmp)} rows={[{ label, value: `${ping.pdist.toLocaleString('en-US')} ft`, color }]} />
-      <p className={styles.why}>{ping.why}</p>
-    </>
-  )
-}
-
-export function StopTip({ stop }: { stop: Stop }) {
-  if (stop.departed_at === null) return <TooltipRows title={stop.stpnm} rows={[{ label: 'at this stop', value: 'No label' }]} />
-  return (
-    <TooltipRows
-      title={stop.stpnm}
-      rows={[
-        { label: isLabelled(stop) ? 'departed' : 'departed, since withdrawn', value: clock(stop.departed_at) },
-        { label: 'scheduled', value: clock(stop.scheduled_at) },
-        { label: 'against the schedule', value: formatDelay(stop.delay_s), color: delayColor(stop.delay_s) },
-        { label: 'between the two pings', value: formatDuration(stop.bracket_s), color: bracketColor(stop.bracket_s) },
-      ]}
-    />
-  )
-}
 
 type Props = {
   model: Model
@@ -57,7 +28,7 @@ type Props = {
   onChoose: (forecast: Forecast) => void
 }
 
-/** Distance along the run against time, with the speed between kept pings under it. */
+/** Distance along the run against time, with the speed between pings under it: bars by `pdist`, a line by GPS position. */
 export const RunChart = memo(function RunChart(props: Props) {
   const { model, view, onView, pings, stops, cursor, onPoint, onPin, forecasts, chosen, onChoose } = props
   const base = useMemo(() => runMarks(model), [model])
@@ -80,7 +51,7 @@ export const RunChart = memo(function RunChart(props: Props) {
     return xs.length === 0 ? model.x : [Math.min(from, ...xs) - 30, Math.max(to, ...xs) + 30]
   }, [model, forecasts])
 
-  const fastest = Math.max(40, ...model.kept.map((p) => p.speed_mph ?? 0))
+  const fastest = Math.max(40, ...model.kept.map((p) => p.speed_mph ?? 0), ...model.pings.map((p) => p.leg?.mph ?? 0))
   const speeds = useMemo<PlotMark[]>(
     () => [
       {
@@ -97,6 +68,22 @@ export const RunChart = memo(function RunChart(props: Props) {
           }
         },
       },
+      {
+        type: 'draw',
+        id: 'position-speeds',
+        draw: (ctx, { x, y }) => {
+          ctx.strokeStyle = ink.text
+          ctx.lineWidth = 1.25
+          ctx.beginPath()
+          for (const { tmstmp, leg } of model.pings) {
+            if (!leg) continue
+            const to = model.sec(tmstmp)
+            ctx.moveTo(x(to - leg.seconds), y(leg.mph))
+            ctx.lineTo(x(to), y(leg.mph))
+          }
+          ctx.stroke()
+        },
+      },
     ],
     [model],
   )
@@ -110,7 +97,6 @@ export const RunChart = memo(function RunChart(props: Props) {
     onPoint({ t: hit?.x ?? at.x, ...things(hit) })
   }
   const stopTicks = model.stops.flatMap((s) => (s.along === null ? [] : [{ value: s.along, label: s.stpnm }]))
-  const under = cursor === undefined ? undefined : model.kept.find((p) => model.sec(p.tmstmp) >= cursor)
 
   return (
     <>
@@ -138,8 +124,8 @@ export const RunChart = memo(function RunChart(props: Props) {
           }}
           tooltip={(hit) => {
             const { ping, stop } = things(hit)
-            if (ping) return <PingTip ping={ping} />
-            if (stop) return <StopTip stop={stop} />
+            if (ping) return <PingCard ping={factsOf(model, ping)} />
+            if (stop) return <LabelCard stop={stop.stpnm} label={stop} />
             const found = forecasts && forecastOf(forecasts, hit)
             return found && <ForecastTip {...found} />
           }}
@@ -147,14 +133,11 @@ export const RunChart = memo(function RunChart(props: Props) {
       </div>
       <div className={styles.speed}>
         <Plot
-          label="Speed between kept pings against time"
+          label="Speed between pings against time"
           zoom="none"
           gutter={GUTTER}
           x={{ domain: times, kind: 'service-time' }}
-          y={{
-            domain: [0, fastest],
-            label: `mph between kept pings${under ? `: ${formatSpeed(under.speed_mph)} here` : ''}`,
-          }}
+          y={{ domain: [0, fastest], label: 'mph · bars: pdist · line: GPS' }}
           marks={speeds}
           view={{ x: view?.x ?? times, y: [0, fastest] }}
           onView={() => undefined}

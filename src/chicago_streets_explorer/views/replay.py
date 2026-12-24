@@ -190,7 +190,7 @@ def pings(
         wanted.append(pl.col("s") >= from_s - GONE_AFTER_S)
     if to_s is not None:
         wanted.append(pl.col("s") <= to_s + QUIET_AFTER_S)
-    found = open_day(store, day).pings.lazy().filter(*wanted).drop("pid").collect()
+    found = open_day(store, day).pings.lazy().filter(*wanted).collect()
     return arrow_response(found.with_columns(pl.col(pl.Categorical).cast(pl.String)))
 
 

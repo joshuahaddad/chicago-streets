@@ -730,6 +730,36 @@ main:focus {
   font-variant-numeric: tabular-nums;
 }
 
+/* Data card */
+
+.data-card dl {
+  display: grid;
+  gap: 2px;
+}
+
+.data-card dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.data-card dt {
+  color: var(--text-muted);
+}
+
+.data-card dd {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.data-card > strong {
+  display: block;
+  margin-bottom: 3px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border);
+}
+
 /* Table */
 
 .table {

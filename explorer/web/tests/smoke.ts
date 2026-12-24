@@ -137,6 +137,14 @@ async function flows(page: Page, origin: string) {
   await page.goBack()
   await panel.getByRole('heading', { name: 'Pattern 9011' }).waitFor()
 
+  const { pings } = await page.evaluate(async (run) => (await fetch(`/api/run/${run}`)).json(), RUN)
+  await page.goto(`${origin}/run/${RUN}?rt=F1&ping=${pings[30].tmstmp}`)
+  const fields = page.locator('.data-card dl > div')
+  await fields.first().waitFor()
+  assert.deepEqual((await fields.allInnerTexts()).slice(1).map((text) => text.replace(/\s+/g, ' ').trim()), [
+    'Status Backward', 'Current Position 9,000 ft', 'Last Position 11,600 ft', 'Dist Traveled -2,600 ft', 'mph -59 mph',
+  ])
+
   await page.goto(`${origin}/kit`)
   const slider = page.getByRole('slider', { name: 'Time' })
   await slider.focus()

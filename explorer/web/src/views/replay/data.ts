@@ -1,5 +1,8 @@
 import { type Table, groups, numbers } from '@/lib/arrow'
 import { arrow, json } from '@/lib/api'
+import { type PingFacts, type Reading, pingFacts } from '@/lib/ping'
+import { fromServiceSeconds } from '@/lib/time'
+import type { Verdict } from '@/lib/tokens'
 import type { RunId } from '@/lib/types'
 import type { Bounds } from '@/map/MapView'
 import { FT_PER_DEGREE, LON_SCALE, type Lines, type Track, trackOf } from './motion.ts'
@@ -60,9 +63,24 @@ export type Chunk = {
   vid: Text
   rt: Text
   verdict: Text
+  pid: Float64Array
   stst: Float64Array
   delay: Float64Array
   speed: Float64Array
+}
+
+/** What the card of a run's ping `i` shows. `run` holds that run alone. */
+export function factsOf({ track, pid, verdict, speed }: Chunk, i: number, day: string): PingFacts {
+  const reading = (j: number): Reading => ({
+    at: fromServiceSeconds(day, track.s[j]!),
+    pid: pid[j]!,
+    pdist: track.pdist[j]!,
+    verdict: verdict.values[verdict.code[j]!] as Verdict,
+    speed_mph: speed[j]!,
+  })
+  let last = i - 1
+  while (last >= 0 && verdict.values[verdict.code[last]!] !== 'kept') last--
+  return pingFacts(reading(i), last < 0 ? undefined : reading(last))
 }
 
 export type Stop = { stpid: string; stpnm: string; lon: number; lat: number }
@@ -152,6 +170,7 @@ export function readPings(table: Table, lines: Lines): Chunk {
     vid,
     rt: codes(table, 'rt'),
     verdict: codes(table, 'verdict'),
+    pid: numbers(table, 'pid'),
     stst: numbers(table, 'stst'),
     delay: numbers(table, 'delay_s'),
     speed: numbers(table, 'speed_mph'),

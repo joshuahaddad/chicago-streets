@@ -5,13 +5,14 @@ import type { PlotView } from '@/chart/Plot'
 import { formatDelay, formatDistance, formatDuration, formatNumber } from '@/lib/format'
 import { formatRunId, viewHref } from '@/lib/links'
 import { select, useSelection } from '@/lib/selection'
-import { formatClock, formatDay, formatServiceTime } from '@/lib/time'
-import { VERDICTS, type Verdict, bracketSteps, ink, verdictStyle } from '@/lib/tokens'
+import { formatDay, formatServiceTime } from '@/lib/time'
+import { VERDICTS, type Verdict, bracketSteps, ink } from '@/lib/tokens'
 import type { RunId } from '@/lib/types'
 import { useApi } from '@/lib/useApi'
 import { useUrlState } from '@/lib/useUrlState'
 import { Async } from '@/ui/Async'
-import { Legend, Mark, VerdictLegend } from '@/ui/Legend'
+import { LabelCard, PingCard } from '@/ui/DataCard'
+import { Legend, VerdictLegend } from '@/ui/Legend'
 import { Link } from '@/ui/Link'
 import { View } from '@/ui/View'
 import { Segmented } from '@/ui/controls'
@@ -21,7 +22,7 @@ import { type Forecast, placeForecasts } from './forecast'
 import { type Pointed, RunChart } from './RunChart'
 import { RunMap } from './RunMap'
 import { StopTable } from './StopTable'
-import { FAR_OFF_FT, LONG_S, type Model, type NearRun, type Ping, type RunAnswer, type Stop, isLabelled, modelOf, pingNear, stopKey } from './model'
+import { FAR_OFF_FT, LONG_S, type Model, type NearRun, type Ping, type RunAnswer, type Stop, factsOf, isLabelled, modelOf, pingNear, stopKey } from './model'
 import { FIRST_CTA_DAY, runApi, runHref, runParams } from './params'
 import styles from './run.module.css'
 
@@ -132,30 +133,12 @@ function Facts({ model, onGo, onDropped }: { model: Model; onGo: (pin: Pin, from
   )
 }
 
-const at = (epochMs: number) => formatClock(epochMs, { withSeconds: true })
-
-/** What is pinned, in words, with its flag. */
-function Pinned({ run, ping, stop, onClear }: { run: RunId; ping: Ping | undefined; stop: Stop | undefined; onClear: () => void }) {
-  if (!ping && !stop) return <p className={styles.pinned}>Point at a ping or a stop to read it. Click to pin it here and flag it.</p>
+/** The pinned ping's or label's card, with its flag. Its height is kept while nothing is pinned, so the chart stays put. */
+function Pinned({ run, model, ping, stop, onClear }: { run: RunId; model: Model; ping: Ping | undefined; stop: Stop | undefined; onClear: () => void }) {
+  if (!ping && !stop) return <div className={styles.pinned}>Nothing pinned</div>
   return (
     <div className={styles.pinned} data-on>
-      {ping ? (
-        <p>
-          <Mark {...verdictStyle[ping.verdict]} /> <strong className="num">{at(ping.tmstmp)}</strong> <strong>{verdictStyle[ping.verdict].label}.</strong>{' '}
-          {ping.why}
-        </p>
-      ) : (
-        <p>
-          <strong>{stop!.stpnm}</strong>{' '}
-          {stop!.departed_at === null
-            ? 'No label: the run has no kept ping on both sides of it.'
-            : stop!.withdrawn
-              ? `Its departure at ${at(stop!.departed_at)}, from a bracket of ${formatDuration(stop!.bracket_s)}, was withdrawn at ${at(stop!.known_at!)}.`
-              : `Departed ${at(stop!.departed_at)}, somewhere in the ${formatDuration(stop!.bracket_s)} between two pings${
-                  stop!.scheduled_at === null ? '. Not in the schedule' : `. Scheduled ${at(stop!.scheduled_at)}, so ${formatDelay(stop!.delay_s)}`
-                }.`}
-        </p>
-      )}
+      {ping ? <PingCard ping={factsOf(model, ping)} /> : <LabelCard stop={stop!.stpnm} label={stop} />}
       {stop && (
         <button type="button" className="btn btn-quiet" onClick={() => select({ type: 'stop', stpid: stop.stpid })}>
           Stop details
@@ -245,7 +228,7 @@ function RunBody({ run, answer }: { run: RunId; answer: RunAnswer }) {
       <Facts model={model} onGo={goTo} onDropped={() => set({ list: 'dropped' })} />
       <div className={styles.columns}>
         <div className={styles.main}>
-          <Pinned run={run} ping={ping} stop={ping ? undefined : stop} onClear={() => pin({})} />
+          <Pinned run={run} model={model} ping={ping} stop={ping ? undefined : stop} onClear={() => pin({})} />
           {answered.error && (
             <p className={styles.forecasts} role="alert">
               {answered.error.message}

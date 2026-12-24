@@ -9,7 +9,7 @@ const clock = (ping: Ping) => formatClock(ping.tmstmp, { withSeconds: true })
 
 type Props = { pings: Ping[]; pinned: Ping | undefined; onPin: (ping: Ping) => void; onPoint: (ping: Ping | undefined) => void }
 
-/** The pings that weren't kept, with the reason in words. Ones in a row with the same verdict are one entry. */
+/** The pings that weren't kept. Ones in a row with the same verdict are one entry. */
 export const DroppedList = memo(function DroppedList({ pings, pinned, onPin, onPoint }: Props) {
   const groups = useMemo(() => droppedGroups(pings), [pings])
   if (groups.length === 0) return <p className={styles.none}>Every ping was kept.</p>
@@ -26,10 +26,6 @@ export const DroppedList = memo(function DroppedList({ pings, pinned, onPin, onP
                 <strong>{verdictStyle[verdict].label}</strong>
                 <span className="num">{group.length > 1 ? `${clock(first)} to ${clock(last)}` : clock(first)}</span>
                 {group.length > 1 && <span className="muted">{group.length} pings</span>}
-              </span>
-              <span>
-                {group.length > 1 && shown === first && 'The first: '}
-                {shown.why}
               </span>
             </button>
           </li>

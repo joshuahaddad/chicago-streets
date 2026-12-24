@@ -1,4 +1,5 @@
 import type { Bounds } from '@/map/MapView'
+import { MPH, type PingFacts, pingFacts } from '../../lib/ping.ts'
 import { toServiceSeconds } from '../../lib/time.ts'
 import type { Verdict } from '@/lib/tokens'
 import type { PatternPoint, RunRow } from '@/lib/types'
@@ -16,9 +17,12 @@ export type Ping = {
   place_error_ft: number | null
   stretch: number
   along: number
-  why: string
   against: number | null
+  leg?: Leg | undefined
 }
+
+/** How fast the bus went from the ping before, kept or not, straight between their GPS positions. */
+export type Leg = { seconds: number; mph: number }
 
 export type Stop = {
   stpid: string
@@ -78,8 +82,30 @@ export const stopKey = (stop: { stpid: string; visit: number }) => `${stop.stpid
 
 export const isLabelled = (stop: Stop) => stop.departed_at !== null && !stop.withdrawn
 
+const FEET_A_DEGREE = 364_567
+
+const feetBetween = (a: Ping, b: Ping) =>
+  Math.hypot(b.lat - a.lat, (b.lon - a.lon) * Math.cos((a.lat * Math.PI) / 180)) * FEET_A_DEGREE
+
+/** Every ping with its leg. `pdist` can freeze or lag, so this reads only the position. */
+export function withLegs(pings: Ping[]): Ping[] {
+  return pings.map((ping, i) => {
+    const before = pings[i - 1]
+    if (!before) return ping
+    const seconds = (ping.tmstmp - before.tmstmp) / 1000
+    return { ...ping, leg: { seconds, mph: (feetBetween(before, ping) / seconds) * MPH } }
+  })
+}
+
+/** What a ping's card shows. */
+export function factsOf({ kept }: Model, ping: Ping): PingFacts {
+  const last = kept.findLast((p) => p.tmstmp < ping.tmstmp)
+  return pingFacts({ ...ping, at: ping.tmstmp }, last && { ...last, at: last.tmstmp })
+}
+
 export function modelOf(answer: RunAnswer): Model {
-  const { day, pings, stops, stretches } = answer
+  const { day, stops, stretches } = answer
+  const pings = withLegs(answer.pings)
   const sec = (epochMs: number) => toServiceSeconds(day, epochMs)
   const times = [
     ...pings.map((p) => p.tmstmp),
@@ -92,6 +118,7 @@ export function modelOf(answer: RunAnswer): Model {
   const top = Math.max(...alongs)
   return {
     ...answer,
+    pings,
     sec,
     kept: pings.filter((p) => p.verdict === 'kept'),
     silences: pings.flatMap((p, i) =>

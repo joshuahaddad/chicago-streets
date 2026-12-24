@@ -4,6 +4,7 @@ import { Plot, type PlotMark, type PlotView } from '@/chart/Plot'
 import { TimeSlider } from '@/chart/TimeSlider'
 import { formatDelay, formatDistance, formatNumber, formatPercent, formatSpeed } from '@/lib/format'
 import { defineParams, p } from '@/lib/params'
+import { type Reading, pingFacts } from '@/lib/ping'
 import { ApiError } from '@/lib/query'
 import { formatServiceTime } from '@/lib/time'
 import { VERDICTS, bracketSteps, delayColor, delaySteps, heatColor, heatRamp, speedColor, speedSteps, verdictStyle } from '@/lib/tokens'
@@ -13,6 +14,7 @@ import { busLayers, markLayers, patternLayers } from '@/map/layers'
 import { Empty, ErrorState, Loading } from '@/ui/Async'
 import { ChartCard } from '@/ui/Card'
 import { Combobox } from '@/ui/Combobox'
+import { LabelCard, PingCard } from '@/ui/DataCard'
 import { Legend, Mark, VerdictLegend } from '@/ui/Legend'
 import { StatRow, StatTile } from '@/ui/StatTile'
 import { type Column, Table } from '@/ui/Table'
@@ -48,6 +50,7 @@ const params = defineParams({
 const runById = new Map(fakeRuns.map((run) => [run.id, run]))
 const fit = boundsOf(fakePattern.points)
 const lastPing = fakePings.at(-1)!
+const CARD_PING: Reading = { at: Date.parse('2026-01-07T14:00:00Z'), pid: 1, pdist: 1000, verdict: 'kept', speed_mph: null }
 
 const runColumns: Column<FakeRun>[] = [
   { key: 'id', header: 'Run', render: (r) => r.id, sort: (r) => r.id },
@@ -309,6 +312,14 @@ export default function Kit() {
           </div>
         </ChartCard>
       </div>
+      <ChartCard title="Cards" subtitle="A ping and a label, the same fields every time">
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 40, fontSize: 12 }}>
+          <PingCard ping={pingFacts({ ...CARD_PING, at: CARD_PING.at + 30_000, pdist: 2600, verdict: 'too_fast' }, CARD_PING)} />
+          <PingCard ping={pingFacts(CARD_PING, undefined)} />
+          <LabelCard stop="Made-up stop 1" label={{ scheduled_at: CARD_PING.at, departed_at: CARD_PING.at + 300_000, delay_s: 300, bracket_s: 30, withdrawn: false }} />
+          <LabelCard stop="Made-up stop 2" label={undefined} />
+        </div>
+      </ChartCard>
       <div className="grid-2">
         <ChartCard title="Colours" subtitle="From src/lib/tokens.ts">
           <div style={{ display: 'grid', gap: 10 }}>

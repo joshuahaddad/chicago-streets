@@ -67,6 +67,10 @@
   min-height: 0;
 }
 
+.main {
+  container-type: inline-size;
+}
+
 .side {
   border-left: 1px solid var(--border);
 }
@@ -144,10 +148,11 @@ button.fact:hover {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 42px;
+  height: 48px;
   margin: 6px 12px 0;
   padding: 0 8px;
   color: var(--text-muted);
+  font-size: 12px;
 }
 
 .pinned[data-on] {
@@ -156,12 +161,61 @@ button.fact:hover {
   color: var(--text);
 }
 
-.pinned > p {
+.pinned :global(.data-card) {
   flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
 }
 
-.pinned svg {
-  vertical-align: -1px;
+.pinned :global(.data-card > strong) {
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pinned :global(.data-card dl) {
+  display: flex;
+  flex: none;
+  gap: 18px;
+}
+
+.pinned :global(.data-card dl > div) {
+  display: block;
+}
+
+@container (max-width: 720px) {
+  .pinned {
+    height: 80px;
+  }
+
+  .pinned :global(.data-card) {
+    display: block;
+  }
+
+  .pinned :global(.data-card dl) {
+    display: grid;
+    grid-template-columns: auto auto;
+    justify-content: start;
+    gap: 1px 12px;
+  }
+
+  .pinned :global(.data-card dl > div) {
+    display: flex;
+    gap: 6px;
+  }
+
+  .pinned :global(.data-card dd) {
+    white-space: normal;
+  }
+
+  .pinned :global(.btn) {
+    padding: 0 6px;
+  }
 }
 
 .forecasts {
@@ -212,10 +266,6 @@ button.fact:hover {
 .speed {
   flex: none;
   height: 112px;
-}
-
-.why {
-  margin-top: 4px;
 }
 
 .none {

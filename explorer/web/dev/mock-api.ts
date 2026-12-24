@@ -199,7 +199,6 @@ function laidOut(day: string, vid: string, stst: number): RunAnswer | undefined 
       place_error_ft: 20,
       stretch: 0,
       along: feetAt(i),
-      why: i === 30 ? 'It went back 2,600 ft from the last kept ping.' : 'It is 400 ft on from the last kept ping, 30 s before.',
       against: i === 0 ? null : start + (i - 1) * 30_000,
     }
   })

@@ -19,17 +19,7 @@ import psycopg
 from fastapi import APIRouter, HTTPException, Request, Response
 from psycopg.rows import dict_row
 
-from chicago_streets.labels.labeller import (
-    MAX_SPEED,
-    STALE_PDIST,
-    START_RADIUS,
-    PatternKey,
-    Ping,
-    Stop,
-    clean,
-    feet_apart,
-    find_join,
-)
+from chicago_streets.labels.labeller import PatternKey, Ping, Stop, clean
 from chicago_streets_explorer.database import read_only_url
 from chicago_streets_explorer.responses import arrow_response, json_rows
 from chicago_streets_explorer.settings import Settings
@@ -39,7 +29,6 @@ from chicago_streets_explorer.verdicts import (
     BACKWARD,
     BEFORE_START,
     KEPT,
-    MPH,
     NO_PATTERN,
     OFF_START,
     STALE,
@@ -49,9 +38,6 @@ from chicago_streets_explorer.verdicts import (
 
 router = APIRouter(prefix="/api/run")
 
-CHICAGO = ZoneInfo("America/Chicago")
-# A kept ping farther than this from where its pdist lies gets a warning: 99.9% of them are within 270 ft.
-FAR_OFF_FT = 500
 # The feet left between two stretches that don't join.
 APART_FT = 2000
 
@@ -176,96 +162,18 @@ def as_ping(p: Json) -> Ping:
     return Ping(tmstmp=p["tmstmp"], pid=p["pid"], version=p["version"], pdist=p["pdist"], lat=p["lat"], lon=p["lon"])
 
 
-def feet(n: float) -> str:
-    """Feet, and miles too once they are easier to picture."""
-    return f"{n:,.0f} ft" if n < 5280 else f"{n:,.0f} ft ({n / 5280:.1f} mi)"
-
-
-def span(seconds: float) -> str:
-    """A length of time in words."""
-    if seconds < 120:
-        return f"{seconds:.0f} s"
-    return f"{seconds / 60:.0f} min" if seconds < 5400 else f"{seconds / 3600:.1f} h"
-
-
-def clock(at: datetime) -> str:
-    """A naive UTC time on a Chicago clock."""
-    return f"{at.replace(tzinfo=ZoneInfo('UTC')).astimezone(CHICAGO):%H:%M:%S}"
-
-
-def explain(pings: Sequence[Json], patterns: dict[PatternKey, tuple[Stop, ...]]) -> None:
-    """Give each ping a `why`, its verdict in words with its own numbers, and `against`, the ping it was judged by.
-
-    The pings need `first`, their stretch's first stop. Nothing is decided here: a sentence says what a verdict means.
-    """
-    start = next((p["tmstmp"] for p in pings if p["verdict"] == KEPT), None)
+def judged_by(pings: Sequence[Json]) -> None:
+    """Give each ping `against`, the time of the earlier ping it was judged by, None when there is none."""
     placed: Json | None = None  # The last ping that was where its pdist says.
     kept: Json | None = None
     for p in pings:
         verdict = p["verdict"]
         judge = placed if verdict == STALE else kept if verdict in (KEPT, BACKWARD, TOO_FAST) else None
         p["against"] = None if judge is None else judge["tmstmp"]
-        p["why"] = reason(p, judge, start, patterns)
         if verdict == KEPT:
             kept = p
         if verdict not in (NO_PATTERN, OFF_START, STALE):
             placed = p
-
-
-def reason(p: Json, judge: Json | None, start: datetime | None, patterns: dict[PatternKey, tuple[Stop, ...]]) -> str:
-    """One ping's verdict in words. `judge` is the earlier ping it was judged by, `start` when the trip starts."""
-    verdict = p["verdict"]
-    since = None if judge is None else (p["tmstmp"] - judge["tmstmp"]).total_seconds()
-    if verdict == NO_PATTERN:
-        return f"No stored version of pattern {p['pid']} covers {clock(p['tmstmp'])}, so there are no stops to time."
-    if verdict == OFF_START:
-        first = patterns[p["pid"], p["version"]][0]
-        away = feet_apart(as_ping(p), first.lat, first.lon)
-        return (
-            f"It says {feet(p['pdist'])} along, at or before the first stop, but the bus was {feet(away)} from that "
-            f"stop. The most allowed is {START_RADIUS:,} ft."
-        )
-    if verdict == BEFORE_START and start is not None:
-        early = (start - p["tmstmp"]).total_seconds()
-        return f"Sent {span(early)} before the trip starts at {clock(start)}, when it said {feet(p['pdist'])} along."
-    if verdict == STALE and judge is not None and since is not None:
-        moved = feet_apart(as_ping(p), judge["lat"], judge["lon"])
-        change = abs(p["pdist"] - judge["pdist"])
-        still = "the same distance" if change == 0 else f"a distance only {feet(change)} different"
-        return (
-            f"It repeats {still} {span(since)} after the ping at {clock(judge['tmstmp'])}, but the bus had moved "
-            f"{feet(moved)}. Within {STALE_PDIST} ft counts as frozen."
-        )
-    if judge is None or since is None:
-        return "It is the first ping of the trip."
-    on = feet_on(judge, p, patterns)
-    if on is None:
-        joins = "which shares no stop ahead with the one before"
-        return (
-            f"It starts again on pattern {p['pid']}, {joins}."
-            if verdict == KEPT
-            else f"It is on pattern {p['pid']}, where it can't follow the ping kept at {clock(judge['tmstmp'])}."
-        )
-    if verdict == BACKWARD:
-        return f"It went back {feet(-on)} from the last kept ping, at {clock(judge['tmstmp'])}."
-    if verdict == TOO_FAST:
-        return (
-            f"It is {feet(on)} on from the last kept ping, {span(since)} before. That is {on / since * MPH:,.0f} mph, "
-            f"and the most allowed is {MAX_SPEED * MPH:.0f}."
-        )
-    said = f"It is {feet(on)} on from the last kept ping, {span(since)} before."
-    off = p["place_error_ft"]
-    return said if off is None or off < FAR_OFF_FT else f"{said} But the bus was {feet(off)} from where that is."
-
-
-def feet_on(judge: Json, p: Json, patterns: dict[PatternKey, tuple[Stop, ...]]) -> float | None:
-    """The feet from one ping to a later one along the run, across a change of pattern as the labeller counts them.
-    None when the two patterns share no stop between them."""
-    if (p["pid"], p["version"]) == (judge["pid"], judge["version"]):
-        return p["pdist"] - judge["pdist"]
-    old, new = patterns[judge["pid"], judge["version"]], patterns[p["pid"], p["version"]]
-    join = find_join(old, new, from_index=judge["first"], after=judge["pdist"], before=p["pdist"])
-    return None if join is None else old[join[0]].pdist - judge["pdist"] + p["pdist"] - new[join[1]].pdist
 
 
 def brackets(labels: Sequence[Json], pings: Sequence[Json]) -> None:
@@ -366,7 +274,7 @@ def find(day: date, store: StoreDep, rt: str | None = None, pid: int | None = No
 
 @router.get("/{day}/{vid}/{stst}")
 def run(day: date, vid: str, stst: int, store: StoreDep) -> Json:
-    """The run laid out: its stretches with their pattern lines, every ping in words, and every stop's label."""
+    """The run laid out: its stretches with their pattern lines, every ping, and every stop's label."""
     row = run_row(store, day, vid, stst)
     this = (pl.col("rt").is_in(row["rts"]), pl.col("vid") == vid, pl.col("stst") == stst)
     pings = store.scan(day, "pings").filter(*this).sort("tmstmp").drop("vid", "stst").collect().to_dicts()
@@ -406,9 +314,8 @@ def run(day: date, vid: str, stst: int, store: StoreDep) -> Json:
     layout = lay_out(pings, patterns, {key: v["ln"] for key, v in versions.items()})
     for p in pings:
         p["stretch"] = layout.of(p["pid"], p["version"], p["tmstmp"])
-        stretch = layout.stretches[p["stretch"]]
-        p["along"], p["first"] = stretch.offset + p["pdist"], stretch.first
-    explain(pings, patterns)
+        p["along"] = layout.stretches[p["stretch"]].offset + p["pdist"]
+    judged_by(pings)
     brackets(labels, pings)
     return {
         "day": str(day),

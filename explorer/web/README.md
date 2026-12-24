@@ -94,6 +94,10 @@ const marks = useMemo<PlotMark[]>(() => runs.map((r) => ({ type: 'line', id: r.i
 
 `Plot` is our own canvas chart, not a library: a time-space view is hundreds of lines with their own times, coloured by segment, which uPlot's shared x column doesn't fit, and SVG is too slow for. Marks are `line`, `points`, `rule`, `band`, and `draw` for anything else. `gutter` fixes the width of the y labels so stacked charts line up, and `onHover` reports the pointer in data units. There are also `Heatmap`, `TimeSlider`, `Table`, `StatTile`, and `ChartCard`, whose `table` gives a chart its table view.
 
+## Cards
+
+`<PingCard ping={pingFacts(ping, lastKept)} />` and `<LabelCard stop={name} label={label} />`, from `@/ui/DataCard`, are how every view describes a ping or a label. Don't add fields or sentences to one.
+
 ## Time and colour
 
 Chart in seconds of the service day, which pass 86,400 after midnight: `toServiceSeconds(day, epochMs)`, `fromServiceSeconds`, `formatServiceTime(95_640)` is `02:34 +1`. `formatClock` and `formatDateTime` take epoch ms. All of it is Chicago time.

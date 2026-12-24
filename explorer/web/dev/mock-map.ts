@@ -46,6 +46,7 @@ function pings(world: World, day: string, query: URLSearchParams) {
         rt: run.rt,
         verdict: s < run.stst ? 'before_start' : 'kept',
         line: run.pids[0]!,
+        pid: run.pids[0]!,
         delay_s: run.median_delay_s ?? 0,
         stst: run.stst,
         s,
@@ -59,7 +60,7 @@ function pings(world: World, day: string, query: URLSearchParams) {
       }
     }).filter((ping) => ping.s >= from - 900 && ping.s <= to + 120)
   })
-  const names = ['vid', 'rt', 'verdict', 'line', 'delay_s', 'stst', 's', 'lat_e6', 'lon_e6', 'hdg', 'pdist', 'speed_mph', 'place_error_ft', 'shown_s'] as const
+  const names = ['vid', 'rt', 'verdict', 'line', 'pid', 'delay_s', 'stst', 's', 'lat_e6', 'lon_e6', 'hdg', 'pdist', 'speed_mph', 'place_error_ft', 'shown_s'] as const
   return tableFromArrays(Object.fromEntries(names.map((name) => [name, rows.map((row) => row[name])])))
 }
 

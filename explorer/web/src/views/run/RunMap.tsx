@@ -5,9 +5,10 @@ import { ink, rgba, verdictStyle } from '@/lib/tokens'
 import type { PatternPoint } from '@/lib/types'
 import { type Camera, MapView } from '@/map/MapView'
 import { markLayers, patternLayers } from '@/map/layers'
+import { LabelCard, PingCard } from '@/ui/DataCard'
 import { Legend } from '@/ui/Legend'
-import { PingTip, type Pointed, StopTip } from './RunChart'
-import { FAR_OFF_FT, type Model, type Ping, type Stop, boundsOfRun, busAt, placeOn } from './model'
+import type { Pointed } from './RunChart'
+import { FAR_OFF_FT, type Model, type Ping, type Stop, boundsOfRun, busAt, factsOf, placeOn } from './model'
 
 type Props = {
   model: Model
@@ -123,12 +124,11 @@ export const RunMap = memo(function RunMap({ model, camera, onCamera, pings, sto
       onCamera={onCamera}
       tooltip={({ layer, object }) => {
         if (!object) return null
-        if (layer?.id === 'pings') return <PingTip ping={object as Ping} />
+        if (layer?.id === 'pings') return <PingCard ping={factsOf(model, object as Ping)} />
         const [, i] = layer?.id.match(/^stretch-(\d+)-stops$/) ?? []
         if (i === undefined) return null
         const point = object as PatternPoint
-        const stop = model.stops.find((s) => s.stretch === Number(i) && s.seq === point.seq)
-        return stop ? <StopTip stop={stop} /> : `${point.stpnm}, not on this run`
+        return <LabelCard stop={point.stpnm!} label={model.stops.find((s) => s.stretch === Number(i) && s.seq === point.seq)} />
       }}
     >
       <Legend

@@ -4,12 +4,14 @@ import type { Table } from '@/lib/arrow'
 import { formatDelay, formatDistance, formatDuration, formatNumber, formatSpeed } from '@/lib/format'
 import { parseRunId } from '@/lib/links'
 import { defineParams, p } from '@/lib/params'
+import { pingFacts } from '@/lib/ping'
 import { type Domain, extent } from '@/lib/scale'
 import { select, useSelection } from '@/lib/selection'
-import { formatServiceTime, toServiceSeconds } from '@/lib/time'
+import { formatServiceTime, fromServiceSeconds, toServiceSeconds } from '@/lib/time'
 import { VERDICTS, type Verdict, delayColor, delaySteps, ink, speedColor, speedSteps, verdictOf, verdictStyle } from '@/lib/tokens'
 import { useUrlState } from '@/lib/useUrlState'
 import { Combobox } from '@/ui/Combobox'
+import { PingCard } from '@/ui/DataCard'
 import { Legend } from '@/ui/Legend'
 import { TooltipRows } from '@/ui/Tooltip'
 import { View } from '@/ui/View'
@@ -258,6 +260,14 @@ export function Strings({ day, info, pings: pingTable, departures: departureTabl
     [speeds],
   )
 
+  /** The card of a run's ping. The last kept one before it is on the run's line. */
+  const cardOf = (run: string, { t, ...ping }: { t: number; pdist: number; verdict: Verdict; speed_mph: number | null }) => {
+    const line = lines.find(({ id }) => id === run)
+    const last = line?.t.findLastIndex((before) => before < t) ?? -1
+    const kept = last < 0 ? undefined : { at: fromServiceSeconds(day, line!.t[last]!), pid, pdist: line!.feet[last]! }
+    return <PingCard title={nameOf(run)} ping={pingFacts({ ...ping, pid, at: fromServiceSeconds(day, t) }, kept)} />
+  }
+
   const tooltip = ({ id, index, x: at, y: feet }: PlotHit) => {
     if (id === 'missing') {
       const due = missing[index]![0]!
@@ -275,18 +285,11 @@ export function Strings({ day, info, pings: pingTable, departures: departureTabl
       )
     }
     if (id === 'dropped') {
-      const ping = dropped[index]!
-      return (
-        <TooltipRows
-          title={nameOf(ping.id)}
-          rows={[
-            { label: 'not kept', value: verdictOf(ping.verdict).label },
-            { label: 'clock', value: formatServiceTime(at, { withSeconds: true }) },
-            { label: 'along the pattern', value: formatDistance(feet) },
-          ]}
-        />
-      )
+      const { id: run, t, feet: pdist, verdict } = dropped[index]!
+      return cardOf(run, { t, pdist, verdict, speed_mph: null })
     }
+    const own = lines.find((line) => line.id === id)
+    if (own) return cardOf(id, { t: at, pdist: feet, verdict: 'kept', speed_mph: own.speed[index]! })
     const line = byId.get(id)
     if (!line) return null
     return (

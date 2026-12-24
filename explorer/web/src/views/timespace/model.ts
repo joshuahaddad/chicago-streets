@@ -1,6 +1,7 @@
 /** The time-space view's arithmetic: runs as lines, the waits between buses at a stop, and speed along the road. */
 import { type Table, groups, numbers, strings } from '../../lib/arrow.ts'
 import { toServiceSeconds } from '../../lib/time.ts'
+import type { Verdict } from '../../lib/tokens.ts'
 
 export type Stop = { stpid: string; stpnm: string; pdist: number }
 
@@ -34,7 +35,7 @@ export type Line = {
   silences: [number, number, number, number][]
 }
 
-export type Dropped = { id: string; t: number; feet: number; verdict: string }
+export type Dropped = { id: string; t: number; feet: number; verdict: Verdict }
 export type Pings = { lines: Line[]; dropped: Dropped[]; jumps: [number, number, number, number][] }
 
 export const runKey = (vid: string | null, stst: number) => `${vid}/${stst}`
@@ -73,7 +74,7 @@ export function readPings(table: Table, day: string): Pings {
       const t = start + at[i]! / 1000
       const isKept = verdict[i] === 'kept'
       if (isKept) push(line, t, pdist[i]!, speed[i]!, delay[i]!, t - line.t.at(-1)! > SILENCE_S)
-      else out.dropped.push({ id: line.id, t, feet: pdist[i]!, verdict: verdict[i]! })
+      else out.dropped.push({ id: line.id, t, feet: pdist[i]!, verdict: verdict[i] as Verdict })
       const before = i > from ? start + at[i - 1]! / 1000 : Number.NaN
       if (t - before <= SILENCE_S && !(isKept && verdict[i - 1] === 'kept')) out.jumps.push([before, pdist[i - 1]!, t, pdist[i]!])
     }

@@ -143,11 +143,12 @@ def test_pings_are_filtered_by_routes_pattern_or_run(client):
     assert rows(client, f"pings/{DAY}?rt=none") == []
 
 
-def test_a_ping_names_its_line_and_places_are_in_millionths_of_a_degree(client):
+def test_a_ping_names_its_pattern_and_line_and_places_are_in_millionths_of_a_degree(client):
     ping = rows(client, f"pings/{DAY}?rt=9")[0]
     line = rows(client, f"lines/{DAY}?rt=9")
 
     assert (ping["lat_e6"], ping["lon_e6"], ping["place_error_ft"]) == (41_880_000, -87_630_000, 12)
+    assert ping["pid"] == 1
     assert [(p["line"], p["pdist"], p["stpid"]) for p in line] == [(ping["line"], 0, "A"), (ping["line"], 9000, None)]
     assert rows(client, f"lines/{DAY}?rt=20") == []
     assert client.get("/api/replay/timeline/2026-12-18").status_code == 404

@@ -56,7 +56,16 @@ Clicking a bus, stop or pattern anywhere opens the same details panel on the rig
 
 ### Run's endpoints
 
-`/api/run/find?day=&rt=&pid=` lists runs with what makes each one suspicious. `/api/run/{day}/{vid}/{stst}` is a run laid out for drawing, with each ping's verdict in words. `/near` after it gives the bus's other runs that day and the same trip on other days, and `/cta` CTA's forecasts.
+`/api/run/find?day=&rt=&pid=` lists runs with what makes each one suspicious. `/api/run/{day}/{vid}/{stst}` is a run laid out for drawing, with each ping's verdict and, as `against`, the ping it was judged by. `/near` after it gives the bus's other runs that day and the same trip on other days, and `/cta` CTA's forecasts.
+
+### Data cards
+
+A ping or a label is described by one card everywhere, with the same fields every time, no sentences, and `–` where there is nothing to say. They are in `explorer/web/src/ui/DataCard.tsx`.
+
+- **Ping**: Ping Time, Status (the verdict), Current Position, Last Position, Dist Traveled, mph. Every number is `pdist`'s, against the last kept ping before it, since that is what the labeller judges by. So mph is the same as the file's `speed_mph` for a kept ping. After a change of pattern the two positions can't be compared, and only a speed the labeller has is shown.
+- **Label**: headed by the stop's name, then Scheduled, Departed, Delay, Bracket. A stop without a label says `No label` for Departed, and a withdrawn departure is struck through and says so.
+
+Under the Run chart, the speed strip's bars are that same `pdist` speed. Its black line is the speed by GPS position between every two pings in a row, kept or not. Where the two disagree, `pdist` froze or jumped.
 
 ### CTA's predictions
 

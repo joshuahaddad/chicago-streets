@@ -1,4 +1,4 @@
-"""The Run view's endpoints on small made-up runs: the layout, the reasons in words, and each stop's label."""
+"""The Run view's endpoints on small made-up runs: the layout, the verdicts, and each stop's label."""
 
 import json
 import shutil
@@ -105,21 +105,10 @@ def get(client):
     return get
 
 
-def test_every_verdict_is_said_with_the_pings_own_numbers(get):
-    pings = get("7/1")["pings"]
-    said = {(p["tmstmp"] - ms(0)) // 1000: (p["verdict"], p["why"]) for p in pings}
-
-    assert [verdict for verdict, _ in said.values()] == [
+def test_a_run_has_every_ping_with_its_verdict(get):
+    assert [p["verdict"] for p in get("7/1")["pings"]] == [
         "off_start", "before_start", "kept", "kept", "backward", "too_fast", "kept", "stale", "kept", "no_pattern",
     ]  # fmt: skip
-    assert "the bus was 7,280 ft (1.4 mi) from that stop" in said[-300][1]
-    assert said[-200][1] == "Sent 3 min before the trip starts at 09:00:00, when it said 0 ft along."
-    assert said[0][1] == "It is the first ping of the trip."
-    assert said[30][1] == "It is 1,100 ft on from the last kept ping, 30 s before."
-    assert said[60][1] == "It went back 100 ft from the last kept ping, at 09:00:30."
-    assert "3,900 ft on from the last kept ping, 32 s before. That is 83 mph, and the most allowed is 70" in said[62][1]
-    assert "No stored version of pattern 99 covers 09:07:40" in said[460][1]
-    assert "a distance only 10 ft different 5 min after the ping at 09:01:30" in said[400][1]
 
 
 def test_a_ping_names_the_one_it_was_judged_by(get):
@@ -136,7 +125,6 @@ def test_patterns_that_share_a_stop_make_one_path(get):
     # S2 is at 1,000 ft on pattern 1 and at 500 on pattern 2, so pattern 2's zero is at 500 ft.
     assert [(s["pid"], s["offset"], s["track"]) for s in run["stretches"]] == [(1, 0, 0), (2, 500, 0)]
     assert [p["along"] for p in run["pings"]] == [0, 800, 1100, 2100]
-    assert run["pings"][2]["why"] == "It is 300 ft on from the last kept ping, 30 s before."
     assert [(s["stpid"], s["pid"], s["along"]) for s in run["stops"]] == [
         ("S1", 1, 0),
         ("S2", 2, 1000),
@@ -151,7 +139,6 @@ def test_patterns_that_share_none_are_stacked_and_not_joined(get):
     first, second = run["stretches"]
     assert (first["track"], second["track"]) == (0, 1)
     assert second["offset"] > first["offset"] + first["ln"]
-    assert "starts again on pattern 4" in run["pings"][2]["why"]
 
 
 def test_a_stop_passed_twice_has_a_row_and_a_label_for_each_visit(get):

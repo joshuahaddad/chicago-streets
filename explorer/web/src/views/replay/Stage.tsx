@@ -2,14 +2,14 @@ import type { PickingInfo } from '@deck.gl/core'
 import { type ReactNode, useEffect, useMemo, useRef } from 'react'
 import { formatDelay, formatDistance, formatDuration, formatSpeed } from '@/lib/format'
 import { select } from '@/lib/selection'
-import { formatServiceTime } from '@/lib/time'
 import { verdictOf } from '@/lib/tokens'
 import type { RunId } from '@/lib/types'
 import { type Bounds, type Camera, MapView } from '@/map/MapView'
+import { PingCard } from '@/ui/DataCard'
 import { TooltipRows } from '@/ui/Tooltip'
 import { BusCard } from './BusCard.tsx'
 import { useClock } from './clock.ts'
-import type { Chunk, LineSet } from './data.ts'
+import { type Chunk, type LineSet, factsOf } from './data.ts'
 import { type Bus, type ColorBy, busAt, busOf, colorsOf, draw, frameFor } from './frame.ts'
 import { frameLayers, lineLayers, recentPings, ringLayer, runLayers, runLineLayer } from './layers.ts'
 import { OFF_LINE_FT } from './motion.ts'
@@ -129,21 +129,7 @@ export function Stage(props: Props) {
       return over && <TooltipRows title={`Bus ${over.vid}, route ${over.rt}`} rows={busRows(over)} />
     }
     if (layer?.id === 'stops') return `${object.stpnm} (${object.stpid})`
-    if (layer?.id === 'run-pings' && run) {
-      const { track, verdict, speed } = run.chunk
-      const i = object as number
-      return (
-        <TooltipRows
-          title={`Ping at ${formatServiceTime(track.s[i]!, { withSeconds: true })}`}
-          rows={[
-            { label: 'verdict', value: verdictOf(verdict.values[verdict.code[i]!]).label },
-            { label: 'along its pattern', value: formatDistance(track.pdist[i]) },
-            { label: 'from its line', value: formatDistance(track.placeError[i]) },
-            { label: 'speed to here', value: formatSpeed(speed[i]) },
-          ]}
-        />
-      )
-    }
+    if (layer?.id === 'run-pings' && id && run) return <PingCard ping={factsOf(run.chunk, object as number, id.day)} />
     return null
   }
 
