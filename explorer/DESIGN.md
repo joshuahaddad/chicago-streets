@@ -6,8 +6,8 @@ A local web app for looking at the positions, patterns and labels as what they a
 
 | part | where | job |
 |---|---|---|
-| Exporter | `explorer/server/export/` | Copies one finished service day from Postgres, read-only, into Parquet files, and adds each ping's verdict and derived columns |
-| API | `explorer/server/` | FastAPI. Reads the Parquet files for finished days, and Postgres only for Live |
+| Exporter | `src/chicago_streets_explorer/export/` | Copies one finished service day from Postgres, read-only, into Parquet files, and adds each ping's verdict and derived columns |
+| API | `src/chicago_streets_explorer/` | FastAPI. Reads the Parquet files for finished days, and Postgres only for Live |
 | Web app | `explorer/web/` | Vite, React, TypeScript, MapLibre and deck.gl. The API serves its build, so the app is one process on one port |
 
 Settings come from the environment, with nothing about any one host in the code. [README.md](README.md) lists the variables.
@@ -30,7 +30,7 @@ Times are UTC. Parquet holds `Datetime("ms")`. The API sends epoch milliseconds,
 - `labels.parquet`: `rt, vid, stst, stpid, visit, seq, pid, version, arrived_at, departed_at, bracket_s, pattern_gap_s, pattern_backfilled, known_at, withdrawn, scheduled_at, delay_s` (departure less schedule). One row a visit, its newest. A `withdrawn` one keeps the values of its last departure, and its `known_at` is when it was withdrawn.
 - `runs.parquet`, one row a run: `rt, vid, stst, rts, pids, des, tablockid, trip_id, feed_id, first_ping, last_ping, pings`, one count for each verdict other than `kept`, `stops_expected, stops_labelled, withdrawn, max_bracket_s, max_gap_s, max_place_error_ft, median_delay_s`. `rts` and `pids` are lists, in the order the run reported them. About one run in 30,000 reports two routes under one `stst`: `rt` is then the one with most pings, and its pings and labels are filed under their own route, so filter those on `rts`. `trip_id` is the trip of the pid it reported most that has one. A label's schedule is from its own pid's trip, or that one if its pid has none on the same route. `stops_expected` counts the stops on the stretches of pattern the run was cleaned onto, null with no stored pattern. `max_place_error_ft` is over the kept pings.
 - `missing_trips.parquet`: bus trips scheduled that service day, in the newest feed, that no run was matched to: `rt, trip_id, feed_id, service_date, pid, block_id, stst, starts_at, ends_at, stops, maybe_run, route_pings`. The service day is Bus Tracker's, so a trip CTA files at 00:30 on the 18th is in the 17th's file, with `service_date` the 18th and `stst` 88200. Missing isn't the same as cancelled: `maybe_run` is true when a run without a trip starts where this one would, and `route_pings` counts the route's pings during the trip, 0 when nothing was heard.
-- `manifest.json`: row counts, pings by verdict, the checks' results and when the day was exported (`explorer/server/manifest.py`). It is written last, so a day without one isn't finished.
+- `manifest.json`: row counts, pings by verdict, the checks' results and when the day was exported (`src/chicago_streets_explorer/manifest.py`). It is written last, so a day without one isn't finished.
 
 Once, not per day: `pattern_versions.parquet` and `pattern_points.parquet`, with `pdist` filled in for the waypoints by distance between the stops on either side. A version is its `first_seen`, in the `version` column, as in the other files. Every export writes them again.
 
@@ -80,7 +80,7 @@ Health reads a small summary of each day from `EXPLORER_DATA_DIR/health/`, keyed
 
 ## Who owns what
 
-Each view owns `explorer/server/views/<view>.py` and `explorer/web/src/views/<view>/`, and edits nothing else. The shell registers all of them from the start, so no view has to touch a shared file.
+Each view owns `src/chicago_streets_explorer/views/<view>.py` and `explorer/web/src/views/<view>/`, and edits nothing else. The shell registers all of them from the start, so no view has to touch a shared file.
 
 Flags are one JSON object a line in `EXPLORER_DATA_DIR/flags.jsonl`: `id, created_at, kind, note, url, target`. Nothing is ever written to Postgres.
 

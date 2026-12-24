@@ -6,6 +6,8 @@
 !README.md
 !LICENSE
 !src/
+# The data explorer is a local tool: no service runs it.
+src/chicago_streets_explorer/
 !migrations/
 !deploy/
 **/__pycache__

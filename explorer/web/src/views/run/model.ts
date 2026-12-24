@@ -3,7 +3,7 @@ import { toServiceSeconds } from '../../lib/time.ts'
 import type { Verdict } from '@/lib/tokens'
 import type { PatternPoint, RunRow } from '@/lib/types'
 
-/** `GET /api/run/{day}/{vid}/{stst}`: explorer/server/views/run.py. `along` is feet along the whole run. */
+/** `GET /api/run/{day}/{vid}/{stst}`: src/chicago_streets_explorer/views/run.py. `along` is feet along the whole run. */
 export type Ping = {
   tmstmp: number
   pid: number

@@ -4,7 +4,7 @@
  * heard, because where it went isn't known.
  */
 
-/** As in explorer/server/views/replay.py. */
+/** As in src/chicago_streets_explorer/views/replay.py. */
 export const QUIET_AFTER_S = 120
 export const GONE_AFTER_S = 900
 /** Farther than this from the place its pdist says, a bus isn't on its line. */

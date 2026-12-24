@@ -10,9 +10,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json",
-    "lint": "cd ../.. && oxlint --deny-warnings -c explorer/web/.oxlintrc.json explorer/web explorer_tests/web",
-    "test": "node --test '../../explorer_tests/web/*.test.ts'",
-    "smoke": "node ../../explorer_tests/web/smoke.ts",
+    "lint": "oxlint --deny-warnings",
+    "test": "node --test 'tests/*.test.ts'",
+    "smoke": "node tests/smoke.ts",
     "check": "npm run typecheck && npm run lint && npm test && npm run build"
   },
   "dependencies": {

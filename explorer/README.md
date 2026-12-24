@@ -18,8 +18,8 @@ Both commands run from the repo's root. Every setting comes from the environment
 Only `EXPLORER_DATA_DIR` must be set. `uv run --env-file <file>` reads them from a file, such as the ignored `.env`.
 
 ```bash
-uv run --group explorer python -m explorer.server.export 2026-12-17 2026-12-18   # or --all
-uv run --group explorer python -m explorer.server
+uv run python -m chicago_streets_explorer.export 2026-12-17 2026-12-18   # or --all
+uv run python -m chicago_streets_explorer
 ```
 
 A day must have its `departure_seen` and `run_trip` rows first. An export takes one to two minutes and about 3 GB of
@@ -33,5 +33,5 @@ cd explorer/web && npm ci && npm run build
 ```
 
 ```bash
-uv run --group explorer pytest explorer_tests   # made-up data, no database
+uv run pytest tests/explorer_tests   # made-up data, no database
 ```

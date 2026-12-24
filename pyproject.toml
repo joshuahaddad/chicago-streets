@@ -40,7 +40,7 @@ orchestration = [
     "dagster-webserver>=1.12",
 ]
 
-# The data explorer (explorer/README.md). Run with `uv run --group explorer`.
+# What chicago_streets_explorer needs besides (explorer/README.md): never in an image.
 explorer = [
     "fastapi>=0.120",
     "numpy>=2.3",
@@ -56,7 +56,7 @@ package-dir = {"" = "src"}
 
 [tool.uv]
 package = true
-default-groups = ["dev", "orchestration"]
+default-groups = ["dev", "orchestration", "explorer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

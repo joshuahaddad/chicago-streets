@@ -10,7 +10,7 @@ npm run check                                           # types, lint, unit test
 npm run smoke -- --shots <folder>                       # after a build: every view, two screen sizes
 ```
 
-The unit tests and the smoke test are in `explorer_tests/web/` at the repo root. Its `node_modules` is a link to this folder's, so run `npm ci` here first.
+The unit tests and the smoke test are in `tests/`.
 
 ## A view
 
