@@ -15,7 +15,9 @@ from polars.testing import assert_frame_equal
 from chicago_streets import datasets, features
 from chicago_streets.contracts import Contract, contract, contract_of, contracted
 from chicago_streets.datasets.pings import pings
+from chicago_streets.datasets.route_speed import route_speed_table
 from chicago_streets.features.recent_speed import recent_speed
+from chicago_streets.features.route_speed import route_speed, route_speed_day
 from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.join import as_of, with_features
 
@@ -69,12 +71,19 @@ PINGS = pl.LazyFrame(
     schema=contract_of(pings).columns,
 )
 # What each input is here, by its name. A feature that needs one that isn't here fails the test below.
-INPUTS = {"pings": PINGS}
+INPUTS = {
+    "pings": PINGS,
+    "stsd": DAY,
+    "route_speed_table": pl.LazyFrame(
+        {"stsd": [DAY - timedelta(days=1), DAY], "rt": "22", "route_fps": [9.0, 11.0], "known_at": [at(0), at(5)]},
+        schema=contract_of(route_speed_table).columns,
+    ),
+}
 FEATURES = contracted(features)
 
 
 def test_the_features_are_found_one_a_module():
-    assert recent_speed in FEATURES
+    assert {recent_speed, route_speed_day, route_speed} <= set(FEATURES)
     modules = [info.name for info in pkgutil.walk_packages(features.__path__, f"{features.__name__}.")]
     # A module can also have a step that isn't a feature: it has no `max_age`.
     assert sorted(step.__module__ for step in FEATURES if contract_of(step).max_age) == sorted(modules)
@@ -162,6 +171,27 @@ def test_a_bus_standing_still_or_going_backward_has_speed_0():
 def test_a_ping_committed_after_a_newer_one_or_over_10_minutes_late_gives_no_row():
     assert speeds(ping(0, 1000), ping(2, 2200), ping(1, 9000, lag_s=120)) == [None, 10.0]
     assert speeds(ping(0, 1000, lag_s=601)) == []
+
+
+# route_speed
+
+
+def test_a_routes_speed_is_all_its_runs_feet_over_all_their_seconds_past_the_terminal():
+    day = pl.LazyFrame(
+        [
+            ping(0, 0),  # At the terminal.
+            ping(20, 1000),
+            ping(21, 1600),
+            ping(20, 1000, vid="2"),
+            ping(23, 1000, vid="2"),
+            ping(20, 1000, vid="3", rt="9"),
+            ping(21, 4000, vid="3", rt="9"),
+            ping(20, 9000, vid="4", stsd=DAY - timedelta(days=1)),
+        ]
+    )
+    known_at = datetime(2026, 11, 21, 13, 30)  # 07:30 in Chicago.
+    rows = route_speed_day(day, DAY).sort("rt").collect().rows()
+    assert rows == [(DAY, "22", 2.5, known_at), (DAY, "9", 50.0, known_at)]
 
 
 # with_features

@@ -2,11 +2,12 @@
 schedules and the Postgres resource. The assets run against a real Postgres, and `gtfs_feed` against a made-up CTA."""
 
 import zipfile
-from datetime import datetime
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import dagster as dg
 import httpx
+import polars as pl
 import psycopg
 import pytest
 from conftest import gtfs_zip
@@ -15,14 +16,17 @@ from test_gtfs_schedule import load_tied
 from test_labeller import DAY, PID, fetch, run_positions
 from test_run_trip import ping
 
+from chicago_streets.features import route_speed as speeds
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
 from chicago_streets.ingest.gtfs.load import feed_id
+from chicago_streets.join import with_features
 from chicago_streets.orchestration.definitions import (
     GtfsArchive,
     Postgres,
     defs,
     departure_seen,
     gtfs_feed,
+    route_speed,
     run_trip,
     service_days,
 )
@@ -76,7 +80,28 @@ def test_materializing_run_trip_twice_leaves_one_copy_of_the_day_and_reports_its
     assert days == [(DAY, 2)] and (metadata["runs"].value, metadata["rows"].value) == (1, 2)
 
 
-@pytest.mark.parametrize("name", ["departure_seen_daily_schedule", "run_trip_daily_schedule"])
+def test_materializing_route_speed_twice_leaves_one_copy_of_the_day_and_with_features_reads_it(database):
+    run_positions(database, vid="8002", stst=32400, start="09:00:00")
+    with psycopg.connect(database) as conn:
+        conn.execute("UPDATE positions SET inserted_at = tmstmp")
+    materialize(database, asset=route_speed)
+
+    result = materialize(database, asset=route_speed)
+
+    assert result.success
+    assert result.asset_materializations_for_node("route_speed")[0].metadata["rows"].value == 1
+    with psycopg.connect(database) as conn:
+        [(day, rt, fps, known_at)] = conn.execute("SELECT stsd, rt, route_fps, known_at FROM route_speed").fetchall()
+    # 07:30 in Chicago the next morning, when the schedule builds it.
+    built = datetime.combine(DAY + timedelta(days=1), time(7, 30), tzinfo=CHICAGO).astimezone(UTC).replace(tzinfo=None)
+    assert (day, known_at) == (DAY, built) and fps > 0
+    asks = pl.DataFrame({"rt": rt, "made_at": [built - timedelta(seconds=1), built]})
+    assert with_features(database, asks, [speeds.route_speed])["route_fps"].to_list() == [None, fps]
+
+
+@pytest.mark.parametrize(
+    "name", ["departure_seen_daily_schedule", "run_trip_daily_schedule", "route_speed_daily_schedule"]
+)
 def test_each_schedule_builds_the_service_day_that_ended_at_the_last_midnight_once_its_positions_are_in(name):
     tick = datetime(2026, 12, 20, 7, 30, tzinfo=CHICAGO)
     context = dg.build_schedule_context(scheduled_execution_time=tick)

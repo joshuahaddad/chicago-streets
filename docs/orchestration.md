@@ -7,6 +7,7 @@ Dagster builds what is derived from the ingested tables, and fetches the GTFS sc
 | `gtfs_feed` | none | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `fetch_and_load`: one conditional GET for CTA's schedule, and a load when CTA has published a newer feed ([note 0003](design/0003-gtfs-schedule.md)). | 04:00 Chicago time, every day |
 | `departure_seen` | service day (`stsd`), from 2026-12-04 | [`labels/departure_seen.py`](../src/chicago_streets/labels/departure_seen.py) `rebuild_day`: the day's rows in `departure_seen`, replaced in one transaction. About 19 minutes for a weekday. | 07:30 Chicago time, for the day that ended at the last midnight |
 | `run_trip` | the same | [`labels/run_trip.py`](../src/chicago_streets/labels/run_trip.py) `rebuild_day`: the day's rows in `run_trip`, replaced in one transaction. | the same |
+| `route_speed` | the same | [`features/route_speed.py`](../src/chicago_streets/features/route_speed.py) `route_speed_day`: each route's speed that day, a batch feature. [`datasets/route_speed.py`](../src/chicago_streets/datasets/route_speed.py) replaces the day in one transaction. | the same |
 
 A departure's label is its newest row in `departure_seen`, unless that row withdraws it ([note 0008](design/0008-known-facts.md)). [`datasets/labels.py`](../src/chicago_streets/datasets/labels.py) reads it there, so building a day of the table builds its labels.
 
