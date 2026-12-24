@@ -1,17 +1,18 @@
 """Tests for chicago_streets.features and the join to them: each feature's rows, and that none knows the future."""
 
+import sys
 import uuid
 from datetime import date, datetime, timedelta
 
 import polars as pl
 import psycopg
 import pytest
-from conftest import contracted, modules_in, polled, vehicle
+from conftest import polled, vehicle
 from hamilton import ad_hoc_utils, driver
 from polars.testing import assert_frame_equal
 
 from chicago_streets import features
-from chicago_streets.contracts import Contract, contract, contract_of
+from chicago_streets.contracts import Contract, contract, contract_of, contracted
 from chicago_streets.datasets.pings import pings
 from chicago_streets.features.recent_speed import recent_speed
 from chicago_streets.ingest.bus_tracker import writer
@@ -66,8 +67,8 @@ PINGS = pl.LazyFrame(
 )
 # What each input is here, by its name. A feature that needs one that isn't here fails the test below.
 INPUTS = {"pings": PINGS}
-MODULES = modules_in(features)
-FEATURES = contracted(MODULES)
+FEATURES = contracted(features)
+MODULES = {sys.modules[feature.__module__] for feature in FEATURES}
 
 
 def test_the_features_are_found():

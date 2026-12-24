@@ -28,7 +28,9 @@ ISSUE = re.compile(r"#\d+")
 HOME_PATH = re.compile(r"(?:^|[\s\"'`(=:])(?:/home/\w|/Users/\w|~/)")
 EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b")
 # What reads or writes data: modules (and those inside them), and names such as `pl.read_csv` or `Path.write_text`.
+# A constant of a source's module, such as `datasets.pings.MAX_LAG`, reads nothing.
 DATA_MODULES = re.compile(
+    r"(?!chicago_streets\.datasets\.\w+\.[A-Z][A-Z0-9_]*$)"
     r"(psycopg\w*|adbc_\w+|sqlalchemy|redis|httpx|chicago_streets\.(database|datasets|join))(\.|$)"
 )
 DATA_NAMES = re.compile(r"open|(read|scan|write|sink)_\w+")
@@ -281,7 +283,7 @@ from sqlalchemy import text
 from redis.asyncio import Redis
 import httpx as http
 from chicago_streets import contracts, database, datasets
-from chicago_streets.datasets.pings import pings
+from chicago_streets.datasets.pings import MAX_LAG, pings
 from ..datasets import pings
 from polars import read_csv as load
 def feature(pings, path):

@@ -6,13 +6,13 @@ from collections.abc import Callable, Sequence
 import polars as pl
 from hamilton import driver
 
-from chicago_streets.contracts import Contract, contract_of
-from chicago_streets.datasets import pings
+from chicago_streets import datasets
+from chicago_streets.contracts import Contract, contract_of, contracted
 
 type Feature = Callable[..., pl.LazyFrame]
 
-# The modules whose sources a feature can ask for, by its parameters' names.
-SOURCES = (pings,)
+# The modules whose sources a feature can ask for, by its parameters' names: each in `datasets` with a contract.
+SOURCES = {sys.modules[source.__module__] for source in contracted(datasets)}
 
 
 def as_of(asks: pl.DataFrame, rows: pl.LazyFrame, contract: Contract) -> pl.DataFrame:

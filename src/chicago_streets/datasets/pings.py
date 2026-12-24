@@ -1,14 +1,16 @@
 """The pings features are computed from: `positions` on a run, with when each was committed."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import polars as pl
 
 from chicago_streets.contracts import contract
-from chicago_streets.pings import MAX_LAG
 
-# `tmstmp` is in the primary key and `inserted_at` isn't. A ping is committed after it is made, so the bounds on
-# `tmstmp` only drop pings that landed more than `MAX_LAG` late.
+# A ping that landed later than this says where the bus was, not where it is.
+MAX_LAG = timedelta(minutes=10)
+# The first feet of a pattern, where a bus waits at its terminal. Time there isn't slow driving.
+TERMINAL_FT = 500
+
 QUERY = """
     SELECT vid, rt, stsd, stst, pid, pdist, tmstmp, inserted_at AS known_at FROM positions
     WHERE tmstmp >= $1 AND tmstmp <= $3 AND inserted_at >= $2 AND inserted_at <= $3 AND stst IS NOT NULL

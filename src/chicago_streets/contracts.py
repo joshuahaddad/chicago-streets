@@ -4,9 +4,12 @@ A step is a plain function whose parameter names say what it needs, as Hamilton 
 place its output is described, so steps meet on contracts and never import each other.
 """
 
+import importlib
+import pkgutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+from types import ModuleType
 
 import polars as pl
 
@@ -48,3 +51,16 @@ def contract[F: Callable[..., object]](
 def contract_of(function: Callable[..., object]) -> Contract | None:
     """The function's contract, or None when it has none."""
     return getattr(function, ATTRIBUTE, None)
+
+
+def contracted(package: ModuleType) -> list[Callable[..., object]]:
+    """Every function with a contract defined in the package's modules, so having one is all it takes to be found."""
+    modules = [
+        importlib.import_module(info.name) for info in pkgutil.walk_packages(package.__path__, f"{package.__name__}.")
+    ]
+    return [
+        value
+        for module in modules
+        for value in vars(module).values()
+        if callable(value) and contract_of(value) and value.__module__ == module.__name__
+    ]

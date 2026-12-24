@@ -1,8 +1,6 @@
 """Shared test setup: paths, the Bus Tracker records and bodies and the GTFS feeds tests build, Postgres and Redis."""
 
-import importlib
 import json
-import pkgutil
 import uuid
 import zipfile
 from datetime import datetime, timedelta
@@ -15,7 +13,6 @@ from redis.exceptions import OutOfMemoryError
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.community.redis import RedisContainer
 
-from chicago_streets.contracts import contract_of
 from chicago_streets.ingest.bus_tracker import cta_predictions
 from chicago_streets.ingest.bus_tracker.records import RequestArgs, RequestRecord
 from chicago_streets.ingest.bus_tracker.vehicles import parse_vehicles
@@ -203,23 +200,6 @@ def gtfs_zip(path, files=GTFS_FILES, **replace):
         for name, text in contents.items():
             archive.writestr(name, text)
     return path
-
-
-def modules_in(package):
-    """Every module in `package`, imported."""
-    return [
-        importlib.import_module(info.name) for info in pkgutil.walk_packages(package.__path__, f"{package.__name__}.")
-    ]
-
-
-def contracted(modules):
-    """Every function with a contract defined in `modules`: found and not listed, so a new one is tested unasked."""
-    return [
-        function
-        for module in modules
-        for function in vars(module).values()
-        if callable(function) and contract_of(function) and function.__module__ == module.__name__
-    ]
 
 
 @pytest.fixture(scope="session")

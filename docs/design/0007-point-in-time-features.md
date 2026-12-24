@@ -63,7 +63,7 @@ Measured on 2026-12-18:
 
 Feast's batch path doesn't do rolling features, and its join compares a single timestamp. One function also means no second code path in SQL.
 
-**Features read no data.** Each source is one function with a contract in `datasets/`, one module a source, and that definition is its entry in the catalog. A feature names a source as a parameter and never imports it. A test fails on any read or write in `features/`.
+**Features read no data.** Each source is one function with a contract in `datasets/`, one module a source, and that definition is its entry in the catalog. Sources are found by their contracts, not listed. A feature names a source as a parameter and never imports it, though it may import a constant from the source's module that says what holds for its rows, such as how late a ping can land. Tests fail on any read or write in `features/`, and on a module with two sources.
 
 **Batch features go in Feast**, computed nightly from the labels, with Postgres offline and Redis online.
 
