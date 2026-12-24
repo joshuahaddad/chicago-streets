@@ -120,17 +120,17 @@ def read_points(url: str) -> tuple[pl.DataFrame, pl.DataFrame]:
     return versions, fill_points(points.join(versions.select("pid", "version", "ln"), on=["pid", "version"])).drop("ln")
 
 
-def finished_days(database_url: str) -> list[date]:
+def finished_days(database_url: str, *, timeout_s: int) -> list[date]:
     """The service days that have labels and trips."""
-    with connect(read_only_url(database_url)) as conn:
+    with connect(read_only_url(database_url, timeout_s=timeout_s)) as conn:
         return [row[0] for row in conn.execute(DAYS).fetchall()]
 
 
-def export_day(database_url: str, day: date, *, data_dir: Path, workers: int) -> Manifest:
+def export_day(database_url: str, day: date, *, data_dir: Path, workers: int, timeout_s: int) -> Manifest:
     """Export `day` to `data_dir`, replacing an earlier export of it, and return its manifest."""
     began = time.monotonic()
     data_dir.mkdir(parents=True, exist_ok=True)
-    url = read_only_url(database_url)
+    url = read_only_url(database_url, timeout_s=timeout_s)
     folder = Path(tempfile.mkdtemp(prefix=f".day={day}-", dir=data_dir))
     try:
         with connect(url) as conn:

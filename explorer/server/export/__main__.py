@@ -21,9 +21,10 @@ def main() -> int:
     settings = Settings.from_environment()
     if settings.database_url is None:
         raise SystemExit(f"{DATABASE_URL_VARIABLE} isn't set.")
+    url, data_dir, timeout_s = settings.database_url, settings.data_dir, settings.export_timeout_s
     ok = True
-    for day in args.days or finished_days(settings.database_url):
-        manifest = export_day(settings.database_url, day, data_dir=settings.data_dir, workers=args.workers)
+    for day in args.days or finished_days(url, timeout_s=timeout_s):
+        manifest = export_day(url, day, data_dir=data_dir, workers=args.workers, timeout_s=timeout_s)
         ok &= manifest["checks_ok"] is True
         failed = [f"{c['name']} {c['counts']} {c['examples']}" for c in manifest["checks"] if not c["ok"]]
         print(day, manifest["rows"], f"{manifest['seconds']} s, {manifest['peak_memory_mb']} MB", failed or "checks ok")

@@ -3,7 +3,7 @@
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 
-def read_only_url(database_url: str, *, timeout_s: int = 120) -> str:
+def read_only_url(database_url: str, *, timeout_s: int) -> str:
     """`database_url` with every session on it read-only and each statement cancelled after `timeout_s`.
 
     The limits are in the URL, so psycopg and ADBC both get them. They come last, so they win over the URL's own.

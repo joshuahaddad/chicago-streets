@@ -13,6 +13,7 @@ from fastapi import APIRouter, Request
 from psycopg.rows import dict_row
 
 from explorer.server.database import read_only_url
+from explorer.server.settings import Settings
 
 router = APIRouter(prefix="/api/live")
 
@@ -20,7 +21,6 @@ type Json = dict[str, Any]
 
 # Every open tab shares one answer for this long.
 REUSE_S = 5
-TIMEOUT_S = 5
 
 # `positions` is only indexed on (vid, tmstmp), so this skips from one vehicle to the next instead of filtering on
 # time. The trails count back from the newest ping stored and not from now: when the poller stops, the last picture is
@@ -72,18 +72,21 @@ def picture_of(rows: list[Json]) -> Json:
     }
 
 
-def read_positions(database_url: str) -> list[Json]:
+def read_positions(database_url: str, timeout_s: int) -> list[Json]:
     """The newest pings of every bus heard from within 15 minutes of the newest ping there is."""
-    url = read_only_url(database_url, timeout_s=TIMEOUT_S)
-    with psycopg.connect(url, connect_timeout=TIMEOUT_S) as connection:
+    url = read_only_url(database_url, timeout_s=timeout_s)
+    with psycopg.connect(url, connect_timeout=timeout_s) as connection:
         return connection.cursor(row_factory=dict_row).execute(NEWEST).fetchall()
 
 
 class Feed:
     """The last picture, read again when it is older than REUSE_S. A failed read keeps it and says why."""
 
-    def __init__(self, read: Callable[[], list[Json]], clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self, read: Callable[[], list[Json]], *, timeout_s: int, clock: Callable[[], float] = time.time
+    ) -> None:
         self._read = read
+        self._timeout_s = timeout_s
         self._clock = clock
         self._lock = threading.Lock()
         self._tried_at = float("-inf")
@@ -105,7 +108,7 @@ class Feed:
             self._read_at = round(self._clock() * 1000)
             self._error = None
         except psycopg.errors.QueryCanceled:
-            self._error = f"The database took over {TIMEOUT_S} s to answer"
+            self._error = f"The database took over {self._timeout_s} s to answer"
         except psycopg.Error:
             # Its own message can name the host and the user.
             self._error = "The database can’t be reached"
@@ -113,16 +116,16 @@ class Feed:
 
 
 @lru_cache(maxsize=1)
-def feed_of(database_url: str) -> Feed:
+def feed_of(database_url: str, timeout_s: int) -> Feed:
     """The one feed every tab shares."""
-    return Feed(lambda: read_positions(database_url))
+    return Feed(lambda: read_positions(database_url, timeout_s), timeout_s=timeout_s)
 
 
 @router.get("/buses")
 def buses(request: Request) -> Json:
     """The newest ping and 10-minute trail of every bus."""
-    url = request.app.state.settings.database_url
-    if url is None:
+    settings: Settings = request.app.state.settings
+    if settings.database_url is None:
         now = round(time.time() * 1000)
         return {"now": now, "read_at": None, "error": "This explorer has no database set", "picture": None}
-    return feed_of(url).look()
+    return feed_of(settings.database_url, settings.query_timeout_s).look()

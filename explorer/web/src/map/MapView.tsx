@@ -8,7 +8,7 @@ import { Tooltip } from '@/ui/Tooltip'
 
 setWorkerUrl(workerUrl)
 
-const BASEMAP = 'https://tiles.openfreemap.org/styles/positron'
+const BASEMAP: string = import.meta.env.VITE_EXPLORER_BASEMAP_URL || 'https://tiles.openfreemap.org/styles/positron'
 const PLAIN: StyleSpecification = {
   version: 8,
   sources: {},

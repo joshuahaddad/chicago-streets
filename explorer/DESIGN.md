@@ -1,6 +1,6 @@
 # Explorer: design
 
-A local web app for looking at the positions, patterns and labels as what they are: buses moving along routes in time. It exists to check the L0 and L1 data and to find patterns and flaws before features and models are built. It is a proof of concept on the `data-viz` branch. `src/chicago_streets` isn't changed by it.
+A local web app for looking at the positions, patterns and labels as what they are: buses moving along routes in time. It exists to check the L0 and L1 data and to find patterns and flaws before features and models are built. It is a proof of concept. `src/chicago_streets` isn't changed by it.
 
 ## Parts
 
@@ -10,7 +10,7 @@ A local web app for looking at the positions, patterns and labels as what they a
 | API | `explorer/server/` | FastAPI. Reads the Parquet files for finished days, and Postgres only for Live |
 | Web app | `explorer/web/` | Vite, React, TypeScript, MapLibre and deck.gl. The API serves its build, so the app is one process on one port |
 
-Settings come from the environment, with nothing about any one host in the code: `EXPLORER_DATA_DIR`, `DATABASE_URL`, `EXPLORER_HOST` (default 127.0.0.1), `EXPLORER_PORT` (default 8000).
+Settings come from the environment, with nothing about any one host in the code. [README.md](README.md) lists the variables.
 
 ## Words
 

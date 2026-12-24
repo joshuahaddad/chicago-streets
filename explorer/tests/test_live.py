@@ -42,7 +42,7 @@ def test_a_bus_is_its_newest_ping_with_its_trail_oldest_first():
 def test_tabs_that_ask_together_share_one_read():
     reads = []
     clock = Clock()
-    feed = Feed(lambda: reads.append(1) or [row("7", 0)], clock)
+    feed = Feed(lambda: reads.append(1) or [row("7", 0)], timeout_s=5, clock=clock)
 
     feed.look()
     clock.now += live.REUSE_S - 1
@@ -57,7 +57,7 @@ def test_tabs_that_ask_together_share_one_read():
     ("error", "says"),
     [
         (psycopg.OperationalError("connection to 10.1.2.3 as someone failed"), "The database can’t be reached"),
-        (psycopg.errors.QueryCanceled("canceling statement"), "The database took over 5 s to answer"),
+        (psycopg.errors.QueryCanceled("canceling statement"), "The database took over 7 s to answer"),
     ],
 )
 def test_a_failed_read_keeps_the_last_picture_and_never_repeats_the_databases_words(error, says):
@@ -70,7 +70,7 @@ def test_a_failed_read_keeps_the_last_picture_and_never_repeats_the_databases_wo
             raise answer
         return answer
 
-    feed = Feed(read, clock)
+    feed = Feed(read, timeout_s=7, clock=clock)
     first = feed.look()
     clock.now += 60
     second = feed.look()

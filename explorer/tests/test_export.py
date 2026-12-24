@@ -128,4 +128,4 @@ def test_a_read_only_url_keeps_its_own_options_and_ends_with_ours():
         "options": ["-c jit=off -c default_transaction_read_only=on -c statement_timeout=9000"],
     }
     with pytest.raises(ValueError, match="postgresql://"):
-        read_only_url("host=db password=secret")
+        read_only_url("host=db password=secret", timeout_s=9)

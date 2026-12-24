@@ -32,6 +32,7 @@ from chicago_streets.labels.labeller import (
 )
 from explorer.server.database import read_only_url
 from explorer.server.responses import arrow_response, json_rows
+from explorer.server.settings import Settings
 from explorer.server.shared import Json, one
 from explorer.server.store import Store, StoreDep
 from explorer.server.verdicts import (
@@ -60,7 +61,6 @@ type MaybeKey = tuple[int, datetime | None]  # A PatternKey, or a pid with no st
 FIRST_CTA_DAY = date(2026, 12, 19)
 # CTA names a stop at most 30 minutes ahead, so a run's first stops are predicted before its first ping.
 CTA_BEFORE = timedelta(minutes=45)
-CTA_TIMEOUT_S = 5
 # MATERIALIZED, so that only the few dozen requests that asked for this bus have their bodies read, by primary key.
 CTA_ASKS = """
     WITH asked AS MATERIALIZED (
@@ -449,8 +449,8 @@ def cta(day: date, vid: str, stst: int, store: StoreDep, request: Request) -> di
     if day < FIRST_CTA_DAY:
         raise HTTPException(404, f"CTA's predictions are stored from {FIRST_CTA_DAY}")
     row = run_row(store, day, vid, stst)
-    url = request.app.state.settings.database_url
-    if url is None:
+    settings: Settings = request.app.state.settings
+    if settings.database_url is None:
         raise HTTPException(503, "CTA's predictions are read from Postgres, and DATABASE_URL isn't set")
     values = {
         "start": row["first_ping"] - CTA_BEFORE,
@@ -461,12 +461,12 @@ def cta(day: date, vid: str, stst: int, store: StoreDep, request: Request) -> di
     }
     try:
         with (
-            psycopg.connect(read_only_url(url, timeout_s=CTA_TIMEOUT_S)) as conn,
+            psycopg.connect(read_only_url(settings.database_url, timeout_s=settings.query_timeout_s)) as conn,
             conn.cursor(row_factory=dict_row) as rows,
         ):
             found = rows.execute(CTA_ASKS, values).fetchall()
     except psycopg.errors.QueryCanceled:
-        raise HTTPException(504, f"Postgres took over {CTA_TIMEOUT_S} s to find the predictions") from None
+        raise HTTPException(504, f"Postgres took over {settings.query_timeout_s} s to find the predictions") from None
     except psycopg.OperationalError:
         # Its message can hold the URL, so it goes no further.
         raise HTTPException(503, "Postgres can't be reached") from None
