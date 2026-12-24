@@ -15,8 +15,8 @@ from explorer.server.export.judge import judge
 from explorer.server.lines import fill_points, lines, place_errors
 from explorer.server.settings import Settings
 from explorer.server.views.run import asks
-from explorer.tests.made_up import HOME, PATTERNS, T0, V1, VERSIONS, ping, stops
-from explorer.tests.test_export import frame
+from explorer_tests.server.made_up import HOME, PATTERNS, T0, V1, VERSIONS, ping, stops
+from explorer_tests.server.test_export import frame
 
 DAY = date(2026, 12, 17)
 AWAY = (HOME[0] + 0.02, HOME[1])  # About 7,300 ft north of the first stop.

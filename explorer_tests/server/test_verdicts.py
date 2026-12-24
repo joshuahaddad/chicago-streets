@@ -6,7 +6,7 @@ import pytest
 
 from chicago_streets.labels.replay import Version
 from explorer.server.verdicts import judge_run
-from explorer.tests.made_up import PATTERNS, V1, VERSIONS, east, ping
+from explorer_tests.server.made_up import PATTERNS, V1, VERSIONS, east, ping
 
 
 def verdicts(*pings, versions=VERSIONS):

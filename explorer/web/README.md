@@ -10,6 +10,8 @@ npm run check                                           # types, lint, unit test
 npm run smoke -- --shots <folder>                       # after a build: every view, two screen sizes
 ```
 
+The unit tests and the smoke test are in `explorer_tests/web/` at the repo root. Its `node_modules` is a link to this folder's, so run `npm ci` here first.
+
 ## A view
 
 `meta.ts` holds its label, icon, and `scope`: the pickers the context bar shows. `index.tsx` exports the component, which returns a `<View>`. Put the view's own CSS in a `*.module.css` beside it.

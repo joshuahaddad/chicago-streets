@@ -48,7 +48,7 @@ const ROUTES = {
 
 async function serve(): Promise<{ origin: string; stop: () => Promise<void> }> {
   if (process.env.EXPLORER_URL) return { origin: process.env.EXPLORER_URL, stop: async () => undefined }
-  const { startMock } = await import('../dev/mock-api.ts')
+  const { startMock } = await import('../../explorer/web/dev/mock-api.ts')
   const mock = await startMock()
   process.env.EXPLORER_API_URL = mock.url
   const { preview } = await import('vite')

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { type Departure, type Due, type Line, type Stop, averageWait, isBunched, isLongGap, sharedLines, speedAlong, waitsByStop } from './model.ts'
+import { type Departure, type Due, type Line, type Stop, averageWait, isBunched, isLongGap, sharedLines, speedAlong, waitsByStop } from '../../explorer/web/src/views/timespace/model.ts'
 
 const left = (id: string, place: number, t: number, more: Partial<Departure> = {}): Departure => ({
   id,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { type Lines, type Pings, type Place, feetApart, moved, pdistAt, pingAt, placeAt, sameFor, trackOf } from './motion.ts'
+import { type Lines, type Pings, type Place, feetApart, moved, pdistAt, pingAt, placeAt, sameFor, trackOf } from '../../explorer/web/src/views/replay/motion.ts'
 
 // An L: 3,640 ft north, then 3,640 ft east.
 const NORTH = 0.01

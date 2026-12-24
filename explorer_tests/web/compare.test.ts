@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { lanesOf } from './bus.ts'
-import { quantile, summarise, waitsByHour, weightOf } from './stats.ts'
-import { type TripRun, farthestOff, groupByTimetable, usualPath } from './trip.ts'
+import { lanesOf } from '../../explorer/web/src/views/compare/bus.ts'
+import { quantile, summarise, waitsByHour, weightOf } from '../../explorer/web/src/views/compare/stats.ts'
+import { type TripRun, farthestOff, groupByTimetable, usualPath } from '../../explorer/web/src/views/compare/trip.ts'
 
 const never = () => false
 

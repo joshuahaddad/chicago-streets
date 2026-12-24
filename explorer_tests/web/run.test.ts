@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { medianMiss, placeForecasts } from './forecast.ts'
-import { type Ping, type RunAnswer, busAt, droppedGroups, modelOf, pingNear, placeOn } from './model.ts'
+import { medianMiss, placeForecasts } from '../../explorer/web/src/views/run/forecast.ts'
+import { type Ping, type RunAnswer, busAt, droppedGroups, modelOf, pingNear, placeOn } from '../../explorer/web/src/views/run/model.ts'
 
 const DAY = '2026-12-17'
 const START = Date.parse('2026-12-17T15:00:00Z') // 32,400 s into the service day

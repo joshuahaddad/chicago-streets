@@ -33,5 +33,5 @@ cd explorer/web && npm ci && npm run build
 ```
 
 ```bash
-uv run --group explorer pytest explorer/tests   # made-up data, no database
+uv run --group explorer pytest explorer_tests   # made-up data, no database
 ```

@@ -10,7 +10,7 @@ from explorer.server.database import read_only_url
 from explorer.server.export.checks import departures_match, equal_counts, one_verdict_a_ping
 from explorer.server.export.day import newest_labels
 from explorer.server.export.judge import judge, judge_day
-from explorer.tests.made_up import PATTERNS, T0, V1, VERSIONS, ping
+from explorer_tests.server.made_up import PATTERNS, T0, V1, VERSIONS, ping
 
 SEEN = {
     "vid": pl.String, "stst": pl.Int32, "stpid": pl.String, "visit": pl.Int16, "seq": pl.Int32, "pid": pl.Int32,

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { Table, tableFromArrays, tableToIPC, vectorFromArray, Float64, TimestampMillisecond, Utf8, Dictionary, Int32 } from 'apache-arrow'
-import { groups, numbers, readArrow, strings } from './arrow.ts'
-import { formatDelay, formatDuration, formatPercent } from './format.ts'
-import { formatSelection, parseRunPath, parseSelection, readScope, viewHref } from './links.ts'
-import { defineParams, p, readParams, writeParams } from './params.ts'
-import { acquire, fetchQuery, invalidate } from './query.ts'
-import { linear, numberTicks } from './scale.ts'
-import { formatClock, formatServiceTime, fromServiceSeconds, serviceDayStart, timeTicks, toServiceSeconds } from './time.ts'
+import { groups, numbers, readArrow, strings } from '../../explorer/web/src/lib/arrow.ts'
+import { formatDelay, formatDuration, formatPercent } from '../../explorer/web/src/lib/format.ts'
+import { formatSelection, parseRunPath, parseSelection, readScope, viewHref } from '../../explorer/web/src/lib/links.ts'
+import { defineParams, p, readParams, writeParams } from '../../explorer/web/src/lib/params.ts'
+import { acquire, fetchQuery, invalidate } from '../../explorer/web/src/lib/query.ts'
+import { linear, numberTicks } from '../../explorer/web/src/lib/scale.ts'
+import { formatClock, formatServiceTime, fromServiceSeconds, serviceDayStart, timeTicks, toServiceSeconds } from '../../explorer/web/src/lib/time.ts'
 
 const realFetch = globalThis.fetch
 afterEach(() => {

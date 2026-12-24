@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 
 from explorer.server.lines import fill_pdist, fill_points, lines, place_errors
-from explorer.tests.made_up import HOME, T0, V1, east
+from explorer_tests.server.made_up import HOME, T0, V1, east
 
 NAN = math.nan
 

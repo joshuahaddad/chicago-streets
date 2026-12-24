@@ -15,8 +15,8 @@ from explorer.server.export.judge import judge
 from explorer.server.lines import fill_points, lines, place_errors
 from explorer.server.responses import arrow_response, json_rows
 from explorer.server.settings import Settings
-from explorer.tests.made_up import PATTERNS, T0, V1, VERSIONS
-from explorer.tests.test_export import RUNS, frame
+from explorer_tests.server.made_up import PATTERNS, T0, V1, VERSIONS
+from explorer_tests.server.test_export import RUNS, frame
 
 DAY = date(2026, 12, 17)
 V2 = datetime(2026, 12, 20)
