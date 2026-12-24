@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.features: the as-of join, each feature's rows, and that none knows the future."""
+"""Tests for chicago_streets.features and the join to them: each feature's rows, and that none knows the future."""
 
 import uuid
 from datetime import date, datetime, timedelta
@@ -6,13 +6,16 @@ from datetime import date, datetime, timedelta
 import polars as pl
 import psycopg
 import pytest
-from conftest import polled, vehicle
+from conftest import contracted, modules_in, polled, vehicle
+from hamilton import ad_hoc_utils, driver
 from polars.testing import assert_frame_equal
 
-from chicago_streets.features import join, recent_speed
-from chicago_streets.features.feature import Feature, as_of
-from chicago_streets.features.join import FEATURES, with_features
+from chicago_streets import features
+from chicago_streets.contracts import Contract, contract, contract_of
+from chicago_streets.datasets.pings import pings
+from chicago_streets.features.recent_speed import recent_speed
 from chicago_streets.ingest.bus_tracker import writer
+from chicago_streets.join import as_of, with_features
 
 DAY = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 14)  # 08:00 in Chicago.
@@ -33,14 +36,14 @@ def ping(minutes, pdist, *, lag_s=14, vid="1", rt="22", stst=28800, pid=5432, st
 
 
 def speeds(*pings):
-    return recent_speed.rows(pl.DataFrame(pings)).sort("known_at")["recent_fps"].to_list()
+    return recent_speed(pl.LazyFrame(pings)).sort("known_at").collect()["recent_fps"].to_list()
 
 
 # No feature knows the future
 
 # Late pings in the middle and at the start of a window, two pings committed together, a second run, and a ping of
 # the service day before.
-PINGS = pl.DataFrame(
+PINGS = pl.LazyFrame(
     [
         ping(0, 600),
         ping(2, 2000),
@@ -58,38 +61,48 @@ PINGS = pl.DataFrame(
         ping(1, 600, vid="4", lag_s=200),
         ping(3, 3000, vid="4"),
         ping(5, 4000, vid="3", stsd=DAY - timedelta(days=1)),
-    ]
+    ],
+    schema=contract_of(pings).columns,
 )
-# Each feature's `rows`, by name. A feature that isn't here fails the first test below.
-ROWS = {"recent_speed": recent_speed.rows}
+# What each input is here, by its name. A feature that needs one that isn't here fails the test below.
+INPUTS = {"pings": PINGS}
+MODULES = modules_in(features)
+FEATURES = contracted(MODULES)
 
 
-def test_every_feature_is_checked_for_knowing_the_future():
-    assert set(ROWS) == {feature.name for feature in FEATURES}
+def test_the_features_are_found():
+    assert recent_speed in FEATURES
 
 
-@pytest.mark.parametrize("name", ROWS)
-def test_the_rows_known_at_a_time_are_the_same_without_the_pings_committed_after_it(name):
-    rows = ROWS[name]
-    everything = rows(PINGS)
+@pytest.mark.parametrize("feature", FEATURES, ids=lambda feature: feature.__name__)
+def test_the_rows_known_at_a_time_are_the_same_without_the_inputs_known_after_it(feature):
+    graph = driver.Builder().with_modules(*MODULES).build()
+
+    def rows(known):
+        inputs = {
+            name: value.filter(known) if isinstance(value, pl.LazyFrame) else value for name, value in INPUTS.items()
+        }
+        return graph.execute([feature], inputs=inputs)[feature.__name__].collect()
+
+    everything = rows(pl.lit(True))
     assert everything.height > 0
-    for t in sorted({*PINGS["known_at"], *everything["known_at"]}):
+    assert everything.schema == contract_of(feature).columns
+    # The first time is before any input is known, so an empty table keeps its types too.
+    for t in [at(-60 * 24), *sorted({*PINGS.collect()["known_at"], *everything["known_at"]})]:
         known = pl.col("known_at") <= t
-        then = rows(PINGS.filter(known)).filter(known)
-        assert_frame_equal(then, everything.filter(known), check_row_order=False)
+        assert_frame_equal(rows(known).filter(known), everything.filter(known), check_row_order=False)
 
 
 # as_of
 
 
 def test_an_ask_gets_the_newest_row_known_by_then_and_null_when_there_is_none_or_it_is_too_old():
-    feature = Feature(
-        name="x", key=("vid",), values=("x",), max_age=timedelta(minutes=10), load=lambda *_: pl.DataFrame()
-    )
-    rows = pl.DataFrame({"vid": ["1", "1", "2"], "x": [2, 1, 9], "known_at": [at(5), at(1), at(1)]})
+    columns = {"vid": pl.String, "x": pl.Int64, "known_at": pl.Datetime("us")}
+    promised = Contract(key=("vid",), columns=pl.Schema(columns), max_age=timedelta(minutes=10))
+    rows = pl.LazyFrame({"vid": ["1", "1", "2"], "x": [2, 1, 9], "known_at": [at(5), at(1), at(1)]})
     asks = pl.DataFrame({"vid": ["1"] * 5, "made_at": [at(16), at(5), at(4), at(0), at(15)], "n": range(5)})
 
-    joined = as_of(asks, rows, feature)
+    joined = as_of(asks, rows, promised)
 
     assert joined.columns == ["vid", "made_at", "n", "x"]
     assert joined["n"].to_list() == [0, 1, 2, 3, 4]
@@ -146,36 +159,43 @@ def test_a_training_set_and_a_live_request_get_the_same_values(database, conn):
     moments = [at(1), at(1, 30), at(2, 30), at(20)]
     asks = pl.DataFrame({"vid": "8123", "rt": "22", "made_at": moments})
 
-    features = [recent_speed.FEATURE]
-    together = with_features(database, asks, features)
-    alone = pl.concat(with_features(database, asks[n], features) for n in range(asks.height))
+    together = with_features(database, asks, [recent_speed])
+    alone = pl.concat(with_features(database, asks[n], [recent_speed]) for n in range(asks.height))
 
     assert together["recent_fps"].to_list() == [None, 10.0, 15.0, None]
     assert together.equals(alone)
 
 
-def test_only_the_features_asked_for_are_loaded_and_joined_in_the_order_given(monkeypatch):
-    loaded = []
+def test_only_the_features_asked_for_are_worked_out_and_joined_in_the_order_given():
+    started = {}
 
-    def constant(name, key):
-        def load(*_):
-            loaded.append(name)
-            return pl.DataFrame({key: ["a"], name: [1], "known_at": [at(0)]})
+    def constant(key, value, **limits):
+        columns = {key: pl.String, value: pl.Int64, "known_at": pl.Datetime("us")}
 
-        return Feature(name=name, key=(key,), values=(name,), max_age=timedelta(minutes=10), load=load)
+        def feature(start: datetime) -> pl.LazyFrame:
+            started[value] = start
+            return pl.LazyFrame({key: ["a"], value: [1], "known_at": [at(0)]})
 
-    x, y, unasked = constant("x", "line"), constant("y", "station"), constant("z", "vid")
-    monkeypatch.setattr(join, "FEATURES", (x, y, unasked))
+        feature.__name__ = value
+        return contract(key=(key,), columns=columns, **limits)(feature)
+
+    x = constant("line", "x", max_age=timedelta(days=2))
+    y = constant("station", "y", max_age=timedelta(minutes=10), reach=timedelta(minutes=5))
+    unasked = constant("vid", "z", max_age=timedelta(minutes=10))
+    module = ad_hoc_utils.create_temporary_module(x, y, unasked)
     # No `vid`: an ask has only the keys of the features asked for.
     asks = pl.DataFrame({"line": ["a"], "station": ["a"], "made_at": [at(1)]})
 
-    joined = with_features("postgresql://unused", asks, [y, x])
+    joined = with_features("postgresql://unused", asks, [module.y, module.x])
 
-    assert loaded == ["y", "x"]
+    # Each feature's inputs reach back as far as it needs, and no further.
+    assert started == {"y": at(1 - 15), "x": at(1) - timedelta(days=2)}
     assert joined.columns == ["line", "station", "made_at", "y", "x"]
     assert joined.select("y", "x").rows() == [(1, 1)]
 
 
-def test_no_asks_is_an_error():
+def test_no_asks_and_a_function_that_is_not_a_feature_are_errors():
     with pytest.raises(ValueError, match="no asks"):
-        with_features("postgresql://unused", pl.DataFrame(schema={"made_at": pl.Datetime("us")}), FEATURES)
+        with_features("postgresql://unused", pl.DataFrame(schema={"made_at": pl.Datetime("us")}), [recent_speed])
+    with pytest.raises(ValueError, match="pings is not a feature"):
+        with_features("postgresql://unused", pl.DataFrame({"made_at": [at(0)]}), [pings])

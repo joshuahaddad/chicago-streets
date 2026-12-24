@@ -33,8 +33,10 @@ dev = [
     "pyarrow==26.0.1"
 ]
 
-# The orchestrator and what its assets need: installed in the Dagster image only, never the ingest image.
+# Dagster runs what is built, and Hamilton wires sources to features (it brings pandas and numpy). Installed in the
+# Dagster image only, never the ingest image, so nothing in ingest/ imports them.
 orchestration = [
+    "apache-hamilton>=1.90.0",
     "dagster>=1.12",
     "dagster-postgres>=0.28",
     "dagster-webserver>=1.12",

@@ -52,7 +52,7 @@ Measured on 2026-12-18:
 - **Patterns skip the `position_version` view**, which also requires `last_seen` ≥ t, something serving couldn't know. The backdated first versions (Dec 5–15) are flagged with note 0005's `pattern_backfilled`, not excluded.
 - **Features never read `arrivals`.** It has no available time, and serving has none (it's rebuilt daily). Features about other buses' departures run `label_run` on their pings known at t, in training and serving alike. The labeller only looks back (except the start rule, which waits for the second stop). `arrivals` is the target only.
 
-**Per-bus features are one hand-written Python function, shared by training and serving.** It takes a run's pings known at t, the bus ahead's pings, the pattern version and the trip match, and returns the features plus the available time of every input it read. First set:
+**Each per-bus feature is one hand-written Python function, shared by training and serving.** Its parameters name the tables it needs, such as `pings`, and it returns rows of its key, its values and `known_at`. A contract on the function says so once: the key, the columns and their types, and the oldest age a value is used at. Hamilton matches parameter names to the functions that give them, and runs only what the features a model names need. First set:
 
 - distance left (`pdist` difference on the same pattern version)
 - recent speed, from `pdist` over the last few pings
@@ -62,6 +62,8 @@ Measured on 2026-12-18:
 - time of day and day of week (Chicago time), route
 
 Feast's batch path doesn't do rolling features, and its join compares a single timestamp. One function also means no second code path in SQL.
+
+**Features read no data.** Each source is one function with a contract in `datasets/`, one module a source, and that definition is its entry in the catalog. A feature names a source as a parameter and never imports it. A test fails on any read or write in `features/`.
 
 **Batch features go in Feast**, computed nightly from the labels, with Postgres offline and Redis online.
 
@@ -115,7 +117,7 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 
 ## How the features are checked
 
-- **No future inputs.** For every row of a built day, the latest available time among the inputs read is ≤ t.
+- **No future inputs.** For every feature, the rows known at t are the same when the inputs known after t are taken away. The test finds the features by their contracts, so a new one is covered without being listed.
 - **No later GTFS feed.** A test with a feed fetched after t covering the same date.
 - **Feast's join** is checked against a hand-written as-of query before Feast holds anything. The Postgres offline store is a contrib store; if they disagree, the batch features use the hand-written join.
 - **Sizing and time**, measured on a weekday: rows, Parquet bytes, and compute time, targeting under 10 minutes a day. If needed, label each run's pings once in order and read off what was known at each t.

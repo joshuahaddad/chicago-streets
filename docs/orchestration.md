@@ -16,7 +16,7 @@ A service day's positions are read for 30 hours from its start, so the last are 
 
 ## Services
 
-They run in Docker Compose ([`compose.yaml`](../compose.yaml)) from the ingest [`Dockerfile`](../Dockerfile) built with the `orchestration` dependency group, as the image `chicago-streets-dagster`. The ingest image has no Dagster in it.
+They run in Docker Compose ([`compose.yaml`](../compose.yaml)) from the ingest [`Dockerfile`](../Dockerfile) built with the `orchestration` dependency group, as the image `chicago-streets-dagster`. The ingest image has no Dagster or Hamilton in it.
 
 | Service | Runs | Restart |
 |---|---|---|
