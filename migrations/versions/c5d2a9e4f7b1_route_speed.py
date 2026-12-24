@@ -5,7 +5,8 @@ Revises: b3e8f5a1c2d7
 Create Date: 2026-12-24
 
 A row is a feature row as note 0008 shapes them: its key (`rt`), its value and `known_at`, when it could first be
-used. `route_fps` is feet a second. `stsd` is the service day it was computed from, which a rebuild replaces.
+used. `route_fps` is feet a second. `stsd` is the service day it was computed from. Rows are only added: a day built
+again gets new rows with a later `known_at`.
 """
 
 from alembic import op
@@ -23,7 +24,7 @@ def upgrade() -> None:
             rt        text             NOT NULL,
             route_fps double precision NOT NULL,
             known_at  timestamp        NOT NULL,
-            PRIMARY KEY (stsd, rt)
+            PRIMARY KEY (stsd, rt, known_at)
         )
     """)
 

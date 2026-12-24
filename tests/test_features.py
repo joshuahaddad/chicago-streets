@@ -3,6 +3,7 @@
 import pkgutil
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 import polars as pl
@@ -15,7 +16,7 @@ from polars.testing import assert_frame_equal
 from chicago_streets import datasets, features
 from chicago_streets.contracts import Contract, contract, contract_of, contracted
 from chicago_streets.datasets.pings import pings
-from chicago_streets.datasets.route_speed import route_speed_table
+from chicago_streets.datasets.route_speed import add_route_speed, route_speed_table
 from chicago_streets.features.recent_speed import recent_speed
 from chicago_streets.features.route_speed import route_speed, route_speed_day
 from chicago_streets.ingest.bus_tracker import writer
@@ -75,8 +76,16 @@ INPUTS = {
     "pings": PINGS,
     "stsd": DAY,
     "route_speed_table": pl.LazyFrame(
-        {"stsd": [DAY - timedelta(days=1), DAY], "rt": "22", "route_fps": [9.0, 11.0], "known_at": [at(0), at(5)]},
+        # Two days, each built again: the older once while it is the newest, and once after.
+        [
+            (DAY - timedelta(days=1), "22", 9.0, at(0)),
+            (DAY - timedelta(days=1), "22", 10.0, at(3)),
+            (DAY, "22", 11.0, at(5)),
+            (DAY - timedelta(days=1), "22", 8.0, at(7)),
+            (DAY, "22", 12.0, at(9)),
+        ],
         schema=contract_of(route_speed_table).columns,
+        orient="row",
     ),
 }
 FEATURES = contracted(features)
@@ -194,6 +203,12 @@ def test_a_routes_speed_is_all_its_runs_feet_over_all_their_seconds_past_the_ter
     assert rows == [(DAY, "22", 2.5, known_at), (DAY, "9", 50.0, known_at)]
 
 
+def test_a_routes_speed_is_its_newest_day_known_in_that_days_newest_build():
+    rows = route_speed(INPUTS["route_speed_table"]).sort("known_at").collect()
+
+    assert rows["route_fps"].to_list() == [9.0, 10.0, 11.0, 12.0]
+
+
 # with_features
 
 
@@ -228,6 +243,63 @@ def test_a_training_set_and_a_live_request_get_the_same_values(database, conn):
     assert together.equals(alone)
     # A server makes a graph a request, so none may be left behind.
     assert not [name for name in sys.modules.keys() - modules if name.startswith("temporary_module")]
+
+
+def build(conn, stsd, fps, *, built_at=None):
+    """A build of `stsd` stored for route 22, as its asset stores it."""
+    rows = pl.DataFrame({"stsd": [stsd], "rt": ["22"], "route_fps": [fps], "known_at": [known(stsd)]})
+    add_route_speed(conn, stsd, rows, built_at=built_at or known(stsd))
+
+
+def known(stsd):
+    """07:30 in Chicago the morning after `stsd`, in UTC."""
+    return datetime(stsd.year, stsd.month, stsd.day, 13, 30) + timedelta(days=1)
+
+
+def route_fps(database, *moments):
+    """The feature at each of `moments`, the same asked together, as for training, or one at a time, as when live."""
+    asks = pl.DataFrame({"rt": "22", "made_at": moments})
+    together = with_features(database, asks, [route_speed])
+    assert together.equals(pl.concat(with_features(database, asks[n], [route_speed]) for n in range(asks.height)))
+    return together["route_fps"].to_list()
+
+
+def test_rebuilding_a_day_changes_only_the_asks_after_it(database, conn):
+    hour = timedelta(hours=1)
+    build(conn, DAY, 9.0, built_at=known(DAY) + hour)  # Late, but the day's first build.
+    build(conn, DAY, 10.0, built_at=known(DAY) + 3 * hour)
+
+    asks = [known(DAY) - hour, known(DAY), known(DAY) + 2 * hour, known(DAY) + 3 * hour]
+    assert route_fps(database, *asks) == [None, 9.0, 9.0, 10.0]
+
+
+def test_rebuilding_an_older_day_changes_no_ask_made_after_a_newer_day_was_known(database, conn):
+    hour, newer = timedelta(hours=1), DAY + timedelta(days=1)
+    build(conn, DAY, 9.0)
+    build(conn, newer, 11.0)
+    asks = [known(newer) + n * hour for n in (0, 2, 30, 47, 49, 60, 101)]
+    before = route_fps(database, *asks)
+
+    # The last two are after the newer day is too old to use, and the last when no pull for an ask reaches it.
+    for hours in (1, 25, 46, 48, 100):
+        build(conn, DAY, 1.0, built_at=known(newer) + hours * hour)
+
+    assert before == [11.0, 11.0, 11.0, 11.0, None, None, None]
+    assert route_fps(database, *asks) == before
+
+
+def test_two_builds_of_a_day_at_once_are_a_first_and_a_later_one(database, conn):
+    later = known(DAY) + timedelta(hours=1)
+    with ThreadPoolExecutor() as pool, psycopg.connect(database, autocommit=True) as other:
+        with conn.transaction():
+            build(conn, DAY, 9.0)
+            second = pool.submit(build, other, DAY, 10.0, built_at=later)
+            with pytest.raises(TimeoutError):  # It waits for the first to commit.
+                second.result(timeout=0.5)
+        second.result(timeout=30)
+
+    stored = conn.execute("SELECT route_fps, known_at FROM route_speed ORDER BY known_at").fetchall()
+    assert stored == [(9.0, known(DAY)), (10.0, later)]
 
 
 def test_only_the_features_asked_for_are_worked_out_and_joined_in_the_order_given():

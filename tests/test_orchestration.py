@@ -20,6 +20,7 @@ from chicago_streets.features import route_speed as speeds
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
 from chicago_streets.ingest.gtfs.load import feed_id
 from chicago_streets.join import with_features
+from chicago_streets.orchestration import definitions
 from chicago_streets.orchestration.definitions import (
     GtfsArchive,
     Postgres,
@@ -80,10 +81,14 @@ def test_materializing_run_trip_twice_leaves_one_copy_of_the_day_and_reports_its
     assert days == [(DAY, 2)] and (metadata["runs"].value, metadata["rows"].value) == (1, 2)
 
 
-def test_materializing_route_speed_twice_leaves_one_copy_of_the_day_and_with_features_reads_it(database):
+def test_materializing_route_speed_twice_adds_rows_known_from_then_and_with_features_reads_both(database, monkeypatch):
     run_positions(database, vid="8002", stst=32400, start="09:00:00")
     with psycopg.connect(database) as conn:
         conn.execute("UPDATE positions SET inserted_at = tmstmp")
+    # 07:30 in Chicago the next morning, when the schedule builds it.
+    first = datetime.combine(DAY + timedelta(days=1), time(7, 30), tzinfo=CHICAGO).astimezone(UTC).replace(tzinfo=None)
+    again = first + timedelta(hours=3)
+    monkeypatch.setattr(definitions, "utc_now", lambda: again)
     materialize(database, asset=route_speed)
 
     result = materialize(database, asset=route_speed)
@@ -91,12 +96,12 @@ def test_materializing_route_speed_twice_leaves_one_copy_of_the_day_and_with_fea
     assert result.success
     assert result.asset_materializations_for_node("route_speed")[0].metadata["rows"].value == 1
     with psycopg.connect(database) as conn:
-        [(day, rt, fps, known_at)] = conn.execute("SELECT stsd, rt, route_fps, known_at FROM route_speed").fetchall()
-    # 07:30 in Chicago the next morning, when the schedule builds it.
-    built = datetime.combine(DAY + timedelta(days=1), time(7, 30), tzinfo=CHICAGO).astimezone(UTC).replace(tzinfo=None)
-    assert (day, known_at) == (DAY, built) and fps > 0
-    asks = pl.DataFrame({"rt": rt, "made_at": [built - timedelta(seconds=1), built]})
-    assert with_features(database, asks, [speeds.route_speed])["route_fps"].to_list() == [None, fps]
+        rows = conn.execute("SELECT stsd, rt, route_fps, known_at FROM route_speed ORDER BY known_at").fetchall()
+    [(_, rt, fps, _), _] = rows
+    # The same pings, so the same speed: only when it is known differs.
+    assert rows == [(DAY, rt, fps, first), (DAY, rt, fps, again)] and fps > 0
+    asks = pl.DataFrame({"rt": rt, "made_at": [first - timedelta(seconds=1), first, again]})
+    assert with_features(database, asks, [speeds.route_speed])["route_fps"].to_list() == [None, fps, fps]
 
 
 @pytest.mark.parametrize(

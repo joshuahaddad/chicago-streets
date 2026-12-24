@@ -13,8 +13,10 @@ from chicago_streets.datasets.pings import TERMINAL_FT
 from chicago_streets.ingest.gtfs.schedule import stop_time_utc
 
 # When a day's rows can first be used, from the day's start: 07:30 Chicago time the next morning, when its asset
-# runs. A day built again later keeps it, as if the rule had always been in place (note 0008).
+# runs. That holds for a day's first build. One built again is known when it was built (`datasets.route_speed`).
 KNOWN_AFTER = timedelta(hours=31, minutes=30)
+# Two days, so one failed morning is tolerated (note 0007).
+MAX_AGE = timedelta(days=2)
 RUN = ("vid", "stst", "pid", "rt")
 
 
@@ -59,8 +61,16 @@ def route_speed_day(pings: pl.LazyFrame, stsd: date) -> pl.LazyFrame:
 @contract(
     key=("rt",),
     columns={"rt": pl.String, "route_fps": pl.Float64, "known_at": pl.Datetime("us")},
-    max_age=timedelta(days=2),  # Two days, so one failed morning is tolerated (note 0007).
+    max_age=MAX_AGE,
+    reach=MAX_AGE,  # Far enough to see the newer day that a rebuilt one is behind.
 )
 def route_speed(route_speed_table: pl.LazyFrame) -> pl.LazyFrame:
-    """One row a route and service day: the route's speed that day."""
-    return route_speed_table.select("rt", "route_fps", "known_at")
+    """One row a route and build: the route's speed on the newest service day known by then.
+
+    A build of a day behind the newest gives no row, so rebuilding an old day changes no later ask. Nor does a build
+    of a day already about `MAX_AGE` past its first `known_at`: it would make a value too old to use look new.
+    """
+    since_day = pl.col("known_at") - pl.col("stsd").cast(pl.Datetime("us"))
+    in_order = route_speed_table.filter(since_day <= KNOWN_AFTER + MAX_AGE).sort("known_at", "stsd")
+    newest = in_order.filter(pl.col("stsd") == pl.col("stsd").cum_max().over("rt"))
+    return newest.select("rt", "route_fps", "known_at")

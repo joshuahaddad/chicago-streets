@@ -5,8 +5,9 @@
 retry or a second run is safe. Each has its own job and schedule, which builds a day once its positions are all
 in. Labels are read from `departure_seen` (`datasets.labels`), so they are built with it.
 
-`route_speed` is a batch feature's table, built the same way: `features` makes the day's rows, and `datasets` reads
-their input and replaces the day. Every batch feature is one more asset in `TABLES`. A streaming feature has none.
+`route_speed` is a batch feature's table, with the same partitions, job and schedule: `features` makes the day's rows,
+and `datasets` reads their input and adds them. Building a day again adds rows and changes none (note 0007). Every batch
+feature is one more asset in `TABLES`. A streaming feature has none.
 
 `gtfs_feed` is note 0003's daily fetch of CTA's schedule, as an asset with no partitions. Materializing it is
 `fetch.fetch_and_load`: one conditional GET, and a load when CTA has published a newer feed. Its job and
@@ -24,7 +25,7 @@ import psycopg
 
 from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.datasets.pings import pings
-from chicago_streets.datasets.route_speed import replace_route_speed
+from chicago_streets.datasets.route_speed import add_route_speed
 from chicago_streets.features.route_speed import route_speed_day, route_speed_span
 from chicago_streets.ingest.gtfs import fetch
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, GtfsFetchError
@@ -113,11 +114,14 @@ def run_trip(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.Materi
 
 @dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="features", kinds={"postgres", "polars"})
 def route_speed(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
-    """Each route's speed on a service day, a batch feature (`features.route_speed`): one service day a partition."""
+    """Each route's speed on a service day, a batch feature (`features.route_speed`): one service day a partition.
+
+    Building a day again adds rows, known from then, and leaves the earlier ones as they were.
+    """
     stsd = date.fromisoformat(context.partition_key)
     with postgres.connect() as conn:
         day = route_speed_day(pings(postgres.url, *route_speed_span(stsd)), stsd)
-        rows = replace_route_speed(conn, stsd, day.collect())
+        rows = add_route_speed(conn, stsd, day.collect(), built_at=utc_now())
     return dg.MaterializeResult(metadata={"rows": rows})
 
 
