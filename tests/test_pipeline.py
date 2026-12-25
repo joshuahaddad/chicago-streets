@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 from hamilton.function_modifiers import check_output, config, parameterize, pipe_output, step, tag, value
 
-from chicago_streets.contracts import ContractError, contract, contract_of
+from chicago_streets.contracts import Contract, ContractError, Feature, Need, contract, contract_of
 from chicago_streets.pipeline import block
 
 T0 = datetime(2026, 11, 20, 14)
@@ -37,10 +37,16 @@ def speed(bus_pings: pl.LazyFrame, n: int = 1) -> pl.LazyFrame:
     return bus_pings.select("vid", (moved / (60 * n)).alias(f"speed_{n}"), "known_at")
 
 
-@contract(key=("vid",), columns={"vid": pl.String, "eta_s": pl.Float64, **KNOWN_AT})
+@contract(
+    key=("vid",),
+    columns={"vid": pl.String, "eta_s": pl.Float64, **KNOWN_AT},
+    needs=lambda column: {"speed": Need(key=("vid",), columns={column: pl.Float64})},
+    trusted=True,
+)
 def eta(speed: pl.LazyFrame, column: str = "speed_1", feet: float = 1200.0) -> pl.LazyFrame:
     """A toy model: seconds to go `feet`, at each bus's newest speed. Eager, as a call to a real one is."""
     newest = speed.sort("known_at").collect().group_by("vid", maintain_order=True).last()
+    assert newest.height > 0, "a model can't score an empty table"
     return newest.lazy().select("vid", eta_s=feet / pl.col(column), known_at="known_at")
 
 
@@ -141,6 +147,27 @@ def test_a_contract_follows_the_arguments_that_it_names():
 # What compiling finds
 
 
+@contract(key=("vid",), columns={"vid": pl.String, "x": pl.Float64})
+def reads(speed: pl.LazyFrame, column: str = "speed_1", output: str = "x") -> pl.LazyFrame:
+    return speed.select("vid", (pl.col(column) * 2).alias(output))
+
+
+@contract(key=("vid",), columns={"vid": pl.String})
+def reads_text_as_a_number(speed: pl.LazyFrame) -> pl.LazyFrame:
+    return speed.filter(pl.col("vid") > 2).select("vid")
+
+
+SPEEDS = contract_of(speed).columns
+
+
+def needing(**need):
+    @contract(key=("vid",), columns={"vid": pl.String}, needs={"speed": Need(**need)}, trusted=True)
+    def needy(speed: pl.LazyFrame) -> pl.LazyFrame:
+        raise AssertionError("a trusted step was run")
+
+    return block(needy)
+
+
 @contract(key=("vid",), columns={"vid": pl.String})
 def takes_a_number(speed: int) -> pl.LazyFrame:
     return pl.LazyFrame({"vid": [speed]})
@@ -171,6 +198,42 @@ MISTAKES = {
         lambda: SOURCE.wire(bus_pings="pings") + SPEED.wire(speed="bus_ping") + ETA.wire(speed="bus_ping"),
         "bus_ping (speed) needs 'bus_pings', which no step makes and isn't given; there are ['eta', 'pings', 'url']",
     ),
+    "a missing column, from the body": (
+        lambda: SOURCE + SPEED + block(reads, column="sped_1"),
+        "reads can't read speed: no column 'sped_1'; did you mean 'speed_1'?",
+    ),
+    "a missing column, declared": (
+        lambda: SOURCE + SPEED + block(eta, column="speed_2").wire(eta="eta_2"),
+        "eta_2 (eta) can't read speed: no column 'speed_2'; did you mean 'speed_1'?",
+    ),
+    "a column of the wrong type, from the body": (
+        lambda: SOURCE + SPEED + block(reads_text_as_a_number),
+        "reads_text_as_a_number can't read speed: ComputeError: cannot compare string with numeric type (i32)",
+    ),
+    "a column of the wrong type, declared": (
+        lambda: SOURCE + SPEED + needing(columns={"speed_1": pl.Int64}),
+        "needy can't read speed: 'speed_1' is Float64, not Int64",
+    ),
+    "a wrong key": (
+        lambda: SOURCE + SPEED + needing(key=("rt",)),
+        "needy needs one ('rt',) a row from speed, which has one ('vid',) a row",
+    ),
+    "a need of no input": (
+        lambda: SOURCE + SPEED + block(eta, speed=1),
+        "eta has a need of 'speed', which isn't a table that is made or given",
+    ),
+    "a body that breaks its contract": (
+        lambda: SOURCE + SPEED + block(reads, output="y"),
+        "reads breaks its contract: no column 'x'; there are ['vid', 'y']",
+    ),
+    "a contract other than the one a step was made for": (
+        lambda: SOURCE + SPEED + needing(contract=Feature(key=("vid",), columns=SPEEDS, max_age=timedelta(1))),
+        "needy was made for another speed: its max_age is None, not 1 day, 0:00:00",
+    ),
+    "a contract with a column that the step doesn't make": (
+        lambda: SOURCE + SPEED + needing(contract=Contract(key=("vid",), columns=pl.Schema({**SPEEDS, "x": pl.Int8}))),
+        "needy was made for another speed: no column 'x'; there are ['known_at', 'speed_1', 'vid']",
+    ),
     "steps in a circle": (
         lambda: SOURCE + SPEED.wire(speed="fast", bus_pings="fast"),
         "steps need each other in a circle: fast -> fast",
@@ -188,6 +251,12 @@ def test_a_mistake_is_found_without_reading_data(pipeline, message):
         pipeline().compile(GIVEN)
     assert str(error.value) == message
     assert PULLS == []
+
+
+@pytest.mark.parametrize("need", [{"key": ("vid",)}, {"contract": contract_of(speed)}], ids=str)
+def test_a_key_needed_of_a_table_that_is_given_is_an_error_and_not_ignored(need):
+    with pytest.raises(ContractError, match="needy needs a key of speed, which is given"):
+        needing(**need).compile({"speed": pl.DataFrame(schema=SPEEDS)})
 
 
 def test_an_input_of_another_python_type_is_found_too():

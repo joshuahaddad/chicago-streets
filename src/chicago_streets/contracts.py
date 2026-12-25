@@ -8,7 +8,7 @@ import importlib
 import inspect
 import pkgutil
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from types import FunctionType, ModuleType
 from typing import cast
@@ -60,14 +60,26 @@ class Feature(Contract):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Need:
+    """What a step needs of one input table: a key, some columns, or that it has exactly this contract."""
+
+    key: tuple[str, ...] | None = None
+    columns: Columns = field(default_factory=dict[str, pl.DataType | type[pl.DataType]])
+    contract: Contract | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class Declaration:
     """What `contract` says of a function: the table it returns, and what it needs to make it right.
 
-    `reach` is how long before a row its inputs must start.
+    `reach` is how long before a row its inputs must start. `needs` is by parameter. `trusted` is for a step that
+    can't run on empty tables, or that reads data as well as other steps: its contract is checked only when it runs.
     """
 
     contract: Contract
-    reach: timedelta
+    reach: timedelta = timedelta(0)
+    needs: Mapping[str, Need] = field(default_factory=dict[str, Need])
+    trusted: bool = False
 
 
 def contract[F: Function](
@@ -76,6 +88,8 @@ def contract[F: Function](
     columns: Part[Columns],
     max_age: Part[timedelta | None] = None,
     reach: Part[timedelta] = timedelta(0),
+    needs: Part[Mapping[str, Need]] | None = None,
+    trusted: bool = False,
 ) -> Callable[[F], F]:
     """Attach a `Declaration` to a function, and return the function unchanged. With a `max_age` it is a feature.
 
@@ -86,7 +100,12 @@ def contract[F: Function](
         names, schema = settle(key, arguments), pl.Schema(settle(columns, arguments))
         age = settle(max_age, arguments)
         table = Contract(key=names, columns=schema) if age is None else Feature(key=names, columns=schema, max_age=age)
-        return Declaration(contract=table, reach=settle(reach, arguments))
+        return Declaration(
+            contract=table,
+            reach=settle(reach, arguments),
+            needs=settle(needs or {}, arguments),
+            trusted=trusted,
+        )
 
     def attach(function: F) -> F:
         setattr(function, ATTRIBUTE, resolve)
@@ -139,6 +158,18 @@ def mismatch(columns: pl.Schema, wanted: Columns) -> str | None:
         if columns[name] != dtype:
             return f"{name!r} is {columns[name]}, not {dtype}"
     return None
+
+
+def difference(found: Contract, wanted: Contract) -> str | None:
+    """How the contract that was found isn't the one wanted."""
+    if found == wanted:
+        return None
+    if wrong := mismatch(found.columns, wanted.columns):
+        return wrong
+    names = [
+        name for name in {**vars(found), **vars(wanted)} if getattr(found, name, None) != getattr(wanted, name, None)
+    ]
+    return ", ".join(f"its {name} is {getattr(found, name, None)}, not {getattr(wanted, name, None)}" for name in names)
 
 
 def contracted(package: ModuleType) -> list[Function]:
