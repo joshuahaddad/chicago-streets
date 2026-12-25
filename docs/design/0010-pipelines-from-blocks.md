@@ -11,6 +11,16 @@ Data, features and models should be blocks: `DATA + FEATURE + MODEL` is a pipeli
 **A block is a group of functions with contracts, and knows only its own inputs and outputs.** `block(recent_speed)` takes function objects, so a typo in one is a type error. `+` puts two blocks in one, in any order, and the result is a block too.
 
 ```python
+# A toy model: seconds to go `feet` at the bus's speed, or its route's.
+@contract(
+    key=("vid", "stpid", "made_at"),
+    columns={"vid": pl.String, "stpid": pl.String, "made_at": TIME, "eta_s": pl.Float64},
+)
+def eta(joined: pl.LazyFrame, feet: float = 1200.0) -> pl.LazyFrame:
+    speed = pl.coalesce("recent_fps", "route_fps")
+    return joined.select("vid", "stpid", "made_at", eta_s=pl.lit(feet) / speed)
+
+
 DATA = block(pings, database_url=url)
 FEATURE = block(recent_speed) + block(route_speed, database_url=url)
 MODELS = block(eta) + block(eta, feet=2400.0).wire(eta="eta_far")
@@ -20,9 +30,33 @@ ASK = Contract(
     columns=pl.Schema({"vid": pl.String, "rt": pl.String, "stpid": pl.String, "made_at": TIME}),
 )
 
+# One row a prediction asked for: this bus, at this stop, as known at this moment (naive UTC).
+asks = pl.DataFrame(
+    {
+        "vid": ["1234", "5678"],
+        "rt": ["22", "9"],
+        "stpid": ["1001", "1002"],
+        "made_at": [datetime(2026, 12, 21, 14, 5), datetime(2026, 12, 21, 14, 8)],
+    },
+    schema=ASK.columns,
+)
+
 pipeline = DATA + FEATURE + join_features(FEATURE, ASK) + MODELS
 run_asks(pipeline, asks, ["eta", "eta_far"])
 ```
+
+A parameter is wired to the step whose output has its name, and an output has its function's name unless `.wire` renames it. So the example wires up as:
+
+| Output | Function | Wired by name | Already set |
+|---|---|---|---|
+| `pings` | `pings` | `start`, `end` | `database_url` |
+| `route_speed` | `route_speed` | `start`, `end` | `database_url` |
+| `recent_speed` | `recent_speed` | `pings` | |
+| `joined` | made by `join_features` | `asks`, `recent_speed`, `route_speed` | the asks' columns, the features' contracts |
+| `eta` | `eta` | `joined` | `feet`, 1200 by default |
+| `eta_far` | `eta` | `joined` | `feet`, 2400 |
+
+No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 - **`+` merges steps that are alike**, so `DATA + DATA` is `DATA`, and two pipelines that share blocks add up to one that reads the data once. Alike is the same function, settings, contract and names. Two different steps with one output's name are an error.
 - **An input is wired by name**, to the step or given value of that name. `.wire(old="new")` renames a block's inputs and outputs, so two variants of it fit in one pipeline.
