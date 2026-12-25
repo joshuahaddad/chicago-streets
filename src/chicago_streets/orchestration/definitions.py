@@ -13,7 +13,6 @@ The code server is started with `-m chicago_streets.orchestration.definitions`.
 """
 
 from datetime import date
-from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +29,7 @@ from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, G
 from chicago_streets.ingest.utils import utc_now
 from chicago_streets.labels import departure_seen as departures
 from chicago_streets.labels import run_trip as trips
+from chicago_streets.pipeline import block
 
 # The first service day with positions.
 FIRST_SERVICE_DAY = "2026-12-04"
@@ -116,13 +116,13 @@ def feature_asset(feature: Function, build: Function) -> dg.AssetsDefinition:
     )
     def table(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
         stsd = date.fromisoformat(context.partition_key)
-        found = {source.__name__: source for source in datasets.sources()}
+        start, end = span(stsd)
+        sources = block(*datasets.sources(), database_url=postgres.url, start=start, end=end)
+        plan = (sources + block(build, stsd=stsd)).only(build.__name__).compile()
         with postgres.connect() as conn:
-            inputs = {
-                name: found[name](postgres.url, *span(stsd)) for name in signature(build).parameters if name != "stsd"
-            }
-            rows = add_day(conn, feature.__name__, stsd, build(**inputs, stsd=stsd).collect(), built_at=utc_now())
-        return dg.MaterializeResult(metadata={"rows": rows})
+            rows = plan.run([build.__name__])[build.__name__]
+            added = add_day(conn, feature.__name__, stsd, rows, built_at=utc_now())
+        return dg.MaterializeResult(metadata={"rows": added})
 
     return table
 

@@ -10,7 +10,7 @@ import polars as pl
 import psycopg
 import pytest
 from conftest import polled, vehicle
-from hamilton import ad_hoc_utils, driver
+from hamilton import ad_hoc_utils
 from polars.testing import assert_frame_equal
 
 from chicago_streets import datasets, features
@@ -32,6 +32,7 @@ from chicago_streets.features.streaming.recent_speed import recent_speed
 from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.join import as_of, with_features
 from chicago_streets.labels import labeller
+from chicago_streets.pipeline import block
 
 DAY = date(2026, 11, 20)
 T0 = datetime(2026, 11, 20, 14)  # 08:00 in Chicago.
@@ -125,13 +126,13 @@ def test_a_row_is_right_when_its_inputs_start_its_reach_before_it(feature):
 
 def rows_of(feature):
     """A function that gives the feature's rows from the inputs that pass a filter."""
-    graph = driver.Builder().with_modules(ad_hoc_utils.create_temporary_module(*WORKED_OUT)).build()
+    plan = block(*WORKED_OUT).compile(INPUTS)
 
     def rows(known):
         inputs = {
             name: value.filter(known) if isinstance(value, pl.LazyFrame) else value for name, value in INPUTS.items()
         }
-        return graph.execute([feature.__name__], inputs=inputs)[feature.__name__].collect()
+        return plan.run([feature.__name__], inputs)[feature.__name__]
 
     return rows
 
