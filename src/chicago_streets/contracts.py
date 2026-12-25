@@ -1,14 +1,17 @@
 """What a step promises about the table it returns (`Contract`), attached to its function by `contract`.
 
-A step is a plain function whose parameter names say what it needs, as Hamilton reads them.
+A step is a plain function whose parameter names say what it needs. `pipeline` puts steps together.
 """
 
+import difflib
 import importlib
+import inspect
 import pkgutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from types import FunctionType, ModuleType
+from typing import cast
 
 import polars as pl
 
@@ -20,10 +23,12 @@ TIME = pl.Datetime("us")
 
 type Function = Callable[..., pl.LazyFrame]
 type Columns = Mapping[str, pl.DataType | type[pl.DataType]]
+# A part of a contract: its value, or a function of the step's arguments, by name, that gives it.
+type Part[T] = T | Callable[..., T]
 
 
 class ContractError(ChicagoStreetsError):
-    """A contract that can't hold, or that was broken."""
+    """A pipeline that can't work, or a step that broke its contract. The message names the step."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,29 +71,64 @@ class Declaration:
 
 
 def contract[F: Function](
-    *, key: tuple[str, ...], columns: Columns, max_age: timedelta | None = None, reach: timedelta = timedelta(0)
+    *,
+    key: Part[tuple[str, ...]],
+    columns: Part[Columns],
+    max_age: Part[timedelta | None] = None,
+    reach: Part[timedelta] = timedelta(0),
 ) -> Callable[[F], F]:
-    """Attach a `Declaration` to a function, and return the function unchanged. With a `max_age` it is a feature."""
-    schema = pl.Schema(columns)
-    table = Contract(key=key, columns=schema) if max_age is None else Feature(key=key, columns=schema, max_age=max_age)
-    declaration = Declaration(contract=table, reach=reach)
+    """Attach a `Declaration` to a function, and return the function unchanged. With a `max_age` it is a feature.
+
+    A part can follow the function's arguments: `columns=lambda n: {f"speed_{n}": pl.Float64, ...}`.
+    """
+
+    def resolve(arguments: Mapping[str, object]) -> Declaration:
+        names, schema = settle(key, arguments), pl.Schema(settle(columns, arguments))
+        age = settle(max_age, arguments)
+        table = Contract(key=names, columns=schema) if age is None else Feature(key=names, columns=schema, max_age=age)
+        return Declaration(contract=table, reach=settle(reach, arguments))
 
     def attach(function: F) -> F:
-        setattr(function, ATTRIBUTE, declaration)
+        setattr(function, ATTRIBUTE, resolve)
         return function
 
     return attach
 
 
-def declaration_of(function: Callable[..., object]) -> Declaration | None:
-    """What was declared of the function, or None when nothing was."""
-    return getattr(function, ATTRIBUTE, None)
+def settle[T](part: Part[T], arguments: Mapping[str, object]) -> T:
+    if not callable(part):
+        return part
+    names = inspect.signature(part).parameters
+    if unset := [name for name in names if name not in arguments]:
+        raise ContractError(f"its contract depends on {unset[0]!r}, which isn't set")
+    return cast(Callable[..., T], part)(**{name: arguments[name] for name in names})
 
 
-def contract_of(function: Callable[..., object]) -> Contract | None:
+def declaration_of(
+    function: Callable[..., object], arguments: Mapping[str, object] | None = None
+) -> Declaration | None:
+    """What was declared of the function, with these arguments and its defaults for the rest. None when nothing was."""
+    resolve = getattr(function, ATTRIBUTE, None)
+    if resolve is None:
+        return None
+    parameters = inspect.signature(function).parameters.items()
+    defaults = {name: p.default for name, p in parameters if p.default is not p.empty}
+    try:
+        return resolve(defaults | dict(arguments or {}))
+    except ContractError as error:
+        raise ContractError(f"{function.__name__}: {error}") from None
+
+
+def contract_of(function: Callable[..., object], arguments: Mapping[str, object] | None = None) -> Contract | None:
     """The contract of the table the function returns, or None when it has none."""
-    declaration = declaration_of(function)
+    declaration = declaration_of(function, arguments)
     return declaration.contract if declaration else None
+
+
+def closest(name: str, names: Iterable[str]) -> str:
+    """The end of an error about `name`."""
+    near = difflib.get_close_matches(name, names, 1, cutoff=0.8)
+    return f"; did you mean {near[0]!r}?" if near else f"; there are {sorted(names)}"
 
 
 def contracted(package: ModuleType) -> list[Function]:
