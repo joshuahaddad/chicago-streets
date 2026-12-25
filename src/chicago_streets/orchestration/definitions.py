@@ -5,10 +5,6 @@
 retry or a second run is safe. Each has its own job and schedule, which builds a day once its positions are all
 in. Labels are read from `departure_seen` (`datasets.labels`), so they are built with it.
 
-`route_speed` is a batch feature's table, with the same partitions, job and schedule: `features` makes the day's rows,
-and `datasets` reads their input and adds them. Building a day again adds rows and changes none (note 0007). Every batch
-feature is one more asset in `TABLES`. A streaming feature has none.
-
 `gtfs_feed` is note 0003's daily fetch of CTA's schedule, as an asset with no partitions. Materializing it is
 `fetch.fetch_and_load`: one conditional GET, and a load when CTA has published a newer feed. Its job and
 schedule run it each morning before the tables are built, so `run_trip` matches against the newest feed.
@@ -16,30 +12,29 @@ schedule run it each morning before the tables are built, so `run_trip` matches 
 The code server is started with `-m chicago_streets.orchestration.definitions`.
 """
 
+from collections.abc import Callable
 from datetime import date
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
 import dagster as dg
+import polars as pl
 import psycopg
 
+from chicago_streets import datasets
+from chicago_streets.contracts import contract_of, contracted
 from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
-from chicago_streets.datasets.pings import pings
-from chicago_streets.datasets.route_speed import add_route_speed
-from chicago_streets.features.route_speed import route_speed_day, route_speed_span
+from chicago_streets.features import batch
+from chicago_streets.features.batch.table import BUILT_AT, CHICAGO, add_day, span
 from chicago_streets.ingest.gtfs import fetch
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, GtfsFetchError
 from chicago_streets.ingest.utils import utc_now
 from chicago_streets.labels import departure_seen as departures
 from chicago_streets.labels import run_trip as trips
 
-CHICAGO = "America/Chicago"
 # The first service day with positions.
 FIRST_SERVICE_DAY = "2026-12-04"
-# When a service day is built, Chicago time on the day after. Its positions are read for 30 hours from its
-# start (`labels.labeller.WINDOW`), so the last are in by 06:00, or 07:00 the day the clocks go back.
-BUILD_HOUR = 7
-BUILD_MINUTE = 30
 # When the schedule is fetched, Chicago time: early enough that a new feed is loaded, retries included, before
 # the day's tables are built, and an hour no clock change skips or repeats.
 FETCH_CRON = "0 4 * * *"
@@ -112,20 +107,35 @@ def run_trip(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.Materi
     return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
 
 
-@dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="features", kinds={"postgres", "polars"})
-def route_speed(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
-    """Each route's speed on a service day, a batch feature (`features.route_speed`): one service day a partition.
+def feature_asset(feature: Callable[..., object], build: Callable[..., pl.LazyFrame]) -> dg.AssetsDefinition:
+    @dg.asset(
+        name=feature.__name__,
+        description=feature.__doc__,
+        partitions_def=service_days,
+        retry_policy=RETRIES,
+        group_name="features",
+        kinds={"postgres", "polars"},
+    )
+    def table(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
+        stsd = date.fromisoformat(context.partition_key)
+        found = {source.__name__: source for source in datasets.sources()}
+        with postgres.connect() as conn:
+            inputs = {
+                name: found[name](postgres.url, *span(stsd)) for name in signature(build).parameters if name != "stsd"
+            }
+            rows = add_day(conn, feature.__name__, stsd, build(**inputs, stsd=stsd).collect(), built_at=utc_now())
+        return dg.MaterializeResult(metadata={"rows": rows})
 
-    Building a day again adds rows, known from then, and leaves the earlier ones as they were.
-    """
-    stsd = date.fromisoformat(context.partition_key)
-    with postgres.connect() as conn:
-        day = route_speed_day(pings(postgres.url, *route_speed_span(stsd)), stsd)
-        rows = add_route_speed(conn, stsd, day.collect(), built_at=utc_now())
-    return dg.MaterializeResult(metadata={"rows": rows})
+    return table
 
 
-TABLES = [departure_seen, run_trip, route_speed]
+FEATURES = [
+    feature_asset(feature, promised.build)
+    for feature in contracted(batch)
+    if (promised := contract_of(feature)) and promised.build
+]
+ASSETS = [asset for asset in dg.load_assets_from_current_module() if isinstance(asset, dg.AssetsDefinition)]
+TABLES = [asset for asset in ASSETS if asset.partitions_def == service_days]
 # One job a table, named `<asset>_daily`, so a day of one table is built without the other.
 TABLE_JOBS = [dg.define_asset_job(f"{asset.key.to_user_string()}_daily", selection=[asset]) for asset in TABLES]
 FETCH_JOB = dg.define_asset_job("gtfs_feed_daily", selection=[gtfs_feed])
@@ -139,14 +149,17 @@ SCHEDULES = [
     ),
     *(
         dg.build_schedule_from_partitioned_job(
-            job, hour_of_day=BUILD_HOUR, minute_of_hour=BUILD_MINUTE, default_status=dg.DefaultScheduleStatus.RUNNING
+            job,
+            hour_of_day=BUILT_AT.hour,
+            minute_of_hour=BUILT_AT.minute,
+            default_status=dg.DefaultScheduleStatus.RUNNING,
         )
         for job in TABLE_JOBS
     ),
 ]
 
 defs = dg.Definitions(
-    assets=[gtfs_feed, *TABLES],
+    assets=ASSETS,
     jobs=[FETCH_JOB, *TABLE_JOBS],
     schedules=SCHEDULES,
     resources={
