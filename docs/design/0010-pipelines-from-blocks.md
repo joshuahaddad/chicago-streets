@@ -89,7 +89,8 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 - **The caller says what an ask is**, with a contract. Its key is the key of `joined`, and a feature's key only has to be among its columns. So a feature with a new key adds a column to the asks, and changes no key that a model declares.
 - **The asks' other columns are left out**, so a training set that carries labels and a live request fit one pipeline.
-- **Its values and their types are worked out from the features' contracts.** It reads the features from the block they are in, with their settings and names, so they are listed once. It needs the contracts it was made from, so joining one variant of a feature in a pipeline that has another is an error.
+- **Its values and their types are worked out from the features' contracts.** It reads the features from the block they are in, with their settings and names, so they are listed once. It needs the features it was made from, with the same functions and settings, so joining one variant of a feature in a pipeline that has another is an error, even when both have one contract.
+- **A step in the block that isn't a feature, and that no other step there reads, is an error.** It is most likely a feature that forgot its `max_age`, whose column would be missing from a training set.
 - **Two features that give the same column are an error**, before anything is run.
 
 **`run_asks`, in `asks.py`, is the one way to run a pipeline for asks**, a training set's or a live request's. It checks that the asks have the columns the join needs, works out how far back each source must be read, compiles and runs.

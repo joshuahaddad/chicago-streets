@@ -43,6 +43,8 @@ class Step:
     # Each other parameter, and the name it is wired to.
     inputs: Mapping[str, str]
     output: str
+    # The step an input must be, by parameter: the same function and settings, under any name.
+    made_from: Mapping[str, "Step"] = field(default_factory=dict[str, "Step"], repr=False)
 
     @property
     def contract(self) -> Contract:
@@ -211,6 +213,8 @@ def alike(one: Step, other: Step) -> bool:
         == (other.function, other.declared, other.inputs, other.output)
         and one.settings.keys() == other.settings.keys()
         and all(same(value, other.settings[name]) for name, value in one.settings.items())
+        and one.made_from.keys() == other.made_from.keys()
+        and all(alike(step, other.made_from[name]) for name, step in one.made_from.items())
     )
 
 
@@ -278,6 +282,8 @@ def check_needs(step: Step, steps: Mapping[str, Step], given: Mapping[str, objec
         if name in steps:
             columns = steps[name].contract.columns
             check_contract(step, need, steps[name])
+            if parameter in step.made_from:
+                check_maker(step, step.made_from[parameter], steps[name])
         elif not isinstance(table, pl.DataFrame):
             raise ContractError(f"{step} has a need of {parameter!r}, which isn't a table that is made or given")
         elif need.key is not None or need.contract is not None:
@@ -294,6 +300,24 @@ def check_contract(step: Step, need: Need, maker: Step) -> None:
         raise ContractError(f"{step} needs one {need.key} a row from {maker}, which has one {key} a row")
     if need.contract is not None and (wrong := difference(maker.contract, need.contract)):
         raise ContractError(f"{step} was made for another {maker}: {wrong}")
+
+
+def check_maker(step: Step, wanted: Step, maker: Step) -> None:
+    """Two variants of a step can have one contract, so it can't tell them apart."""
+    if maker.function != wanted.function:
+        found, other = (f"{f.__module__}.{f.__name__}" for f in (maker.function, wanted.function))
+        raise ContractError(f"{step} was made for another {maker}: it is made by {found}, not {other}")
+    # What only the maker has set was an input when the other was made, such as a source's `start`.
+    found = arguments(maker)
+    for name, value in arguments(wanted).items():
+        if name not in found or not same(found[name], value):
+            raise ContractError(f"{step} was made for another {maker}: its {name!r} has another value")
+
+
+def arguments(step: Step) -> dict[str, object]:
+    """The step's settings, and its function's defaults for the rest."""
+    parameters = inspect.signature(step.function).parameters.items()
+    return {name: p.default for name, p in parameters if p.default is not p.empty} | dict(step.settings)
 
 
 def check_body(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:

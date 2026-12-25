@@ -178,6 +178,38 @@ def aged(pings: pl.LazyFrame, minutes: int) -> pl.LazyFrame:
     return recent_speed(pings)
 
 
+@contract(
+    key=("vid",),
+    columns={"vid": pl.String, "times": pl.UInt32, "known_at": TIME},
+    max_age=timedelta(minutes=30),
+)
+def counted(pings: pl.LazyFrame, times: int = 1) -> pl.LazyFrame:
+    """A feature whose setting isn't in its contract."""
+    return pings.group_by("vid", "known_at").agg(times=pl.len() * times)
+
+
+@contract(key=("vid", "tmstmp"), columns=contract_of(pings).columns)
+def moving(pings: pl.LazyFrame) -> pl.LazyFrame:
+    """Not a feature: it has no max_age."""
+    return pings
+
+
+def test_a_step_that_a_feature_reads_can_be_in_the_block_of_features():
+    features = block(moving) + block(counted).wire(pings="moving")
+    assert joined(features, ASKS, DATA)["times"].null_count() < 3
+
+
+def test_a_join_goes_with_its_features_however_they_are_written():
+    join = join_features(block(counted), ASK)
+    renamed = (block(counted) + join).wire(counted="renamed", pings="positions")
+
+    default = run_asks(DATA + block(counted, times=1) + join, ASKS, ["joined"])["joined"]
+    wired = run_asks(DATA.wire(pings="positions") + renamed, ASKS, ["joined"])["joined"]
+
+    assert default["times"].null_count() < 3
+    assert_frame_equal(default, wired)
+
+
 def asks_with(columns):
     return Contract(key=("vid",), columns=pl.Schema(columns))
 
@@ -224,6 +256,10 @@ MISTAKES = {
         lambda: join_features(DATA, ASK),
         "no feature to join, a step with a max_age, in ['pings']",
     ),
+    "a feature that forgot its max_age": (
+        lambda: join_features(FEATURE + block(moving), ASK),
+        "moving can't be joined: it isn't a feature, as its contract has no max_age, and no step in the block reads it",
+    ),
     "a feature whose key the asks don't have": (
         lambda: join_features(FEATURE, asks_with({"vid": pl.String, "made_at": TIME})),
         "route_speed can't be joined to the asks: no column 'rt'; there are ['made_at', 'vid']",
@@ -237,6 +273,28 @@ MISTAKES = {
             DATA + block(aged, minutes=30) + join_features(block(aged, minutes=10), ASK), ASKS, ["joined"]
         ),
         "joined was made for another aged: its max_age is 0:30:00, not 0:10:00",
+    ),
+    "a join made from a variant with the same contract": (
+        lambda: run_asks(DATA + block(counted, times=3) + join_features(block(counted), ASK), ASKS, ["joined"]),
+        "joined was made for another counted: its 'times' has another value",
+    ),
+    "a join made from another function with the same contract": (
+        lambda: run_asks(
+            DATA + block(aged, minutes=10).wire(aged="recent_speed") + join_features(block(recent_speed), ASK),
+            ASKS,
+            ["joined"],
+        ),
+        "joined was made for another recent_speed (aged): it is made by test_asks.aged, "
+        "not chicago_streets.features.streaming.recent_speed.recent_speed",
+    ),
+    "two joins made from variants with the same contract": (
+        lambda: run_asks(
+            DATA + block(counted) + join_features(block(counted), ASK) + join_features(block(counted, times=3), ASK),
+            ASKS,
+            ["joined"],
+        ),
+        "two steps make 'joined', chicago_streets.join.joined and chicago_streets.join.joined; "
+        "rename one with .wire(joined=...)",
     ),
     "steps in a circle": (
         lambda: run_asks(FEATURE.wire(recent_speed="pings"), ASKS, ["pings"]),

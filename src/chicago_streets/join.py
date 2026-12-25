@@ -50,6 +50,13 @@ def join_features(features: Block, asks: Contract) -> Block:
     contracts = {step.output: step.contract for step in features.steps if isinstance(step.contract, Feature)}
     if not contracts:
         raise ContractError(f"no feature to join, a step with a max_age, in {[step.output for step in features.steps]}")
+    read = {name for step in features.steps for name in step.inputs.values()}
+    for step in features.steps:
+        if step.output not in contracts and step.output not in read:
+            raise ContractError(
+                f"{step} can't be joined: it isn't a feature, as its contract has no max_age, "
+                "and no step in the block reads it"
+            )
     columns, origin = dict(asks.columns), dict.fromkeys(asks.columns, ASKS)
     for feature, contract in contracts.items():
         if wrong := mismatch(asks.columns, {name: contract.columns[name] for name in contract.key}):
@@ -70,6 +77,7 @@ def join_features(features: Block, asks: Contract) -> Block:
         settings={"columns": tuple(asks.columns), "features": contracts},
         inputs={name: name for name in (ASKS, *contracts)},
         output=joined.__name__,
+        made_from={step.output: step for step in features.steps if step.output in contracts},
     )
     return Block(steps=(step,))
 
