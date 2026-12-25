@@ -10,6 +10,7 @@ from chicago_streets.contracts import contract
 MAX_LAG = timedelta(minutes=10)
 # The first feet of a pattern, where a bus waits at its terminal. Time there isn't slow driving.
 TERMINAL_FT = 500
+RUN = ("vid", "stsd", "stst", "pid")
 
 QUERY = """
     SELECT vid, rt, stsd, stst, pid, pdist, tmstmp, inserted_at AS known_at FROM positions

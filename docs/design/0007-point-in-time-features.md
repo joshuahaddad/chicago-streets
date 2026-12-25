@@ -47,7 +47,7 @@ Measured on 2026-12-18:
 | GTFS | `fetched_at` | the newest `run_trip` row with `known_at` ≤ t |
 | patterns | `first_seen` | the `pid`'s newest version with `first_seen` ≤ t |
 | other buses' departures | when their pings were written | `label_run` over their pings with `inserted_at` ≤ t |
-| batch features | when the nightly job ran | Feast's join on that time |
+| batch features | `known_at`: 07:30 Chicago time, the morning after the service day | the key's newest row with `known_at` ≤ t |
 
 - **Patterns skip the `position_version` view**, which also requires `last_seen` ≥ t, something serving couldn't know. The backdated first versions (Dec 5–15) are flagged with note 0005's `pattern_backfilled`, not excluded.
 - **Features never read `arrivals`.** It has no available time, and serving has none (it's rebuilt daily). Features about other buses' departures run `label_run` on their pings known at t, in training and serving alike. The labeller only looks back (except the start rule, which waits for the second stop). `arrivals` is the target only.
@@ -63,16 +63,17 @@ Measured on 2026-12-18:
 
 Feast's batch path doesn't do rolling features, and its join compares a single timestamp. One function also means no second code path in SQL.
 
-**Features read no data.** Each source is one function with a contract in `datasets/`, one module a source, and that definition is its entry in the catalog. Sources are found by their contracts, not listed. A feature names a source as a parameter and never imports it, though it may import a constant from the source's module that says what holds for its rows, such as how late a ping can land. Tests fail on any read or write in `features/`, on a feature that imports another step, and on a module with two sources or two features.
+**Features read no data.** Each source is one function with a contract in `datasets/`, one module a source, and that definition is its entry in the catalog. Sources are found by their contracts, not listed. A feature names a source as a parameter and never imports it, though it may import a constant from the source's module that says what holds for its rows, such as how late a ping can land. Tests fail on any read or write in `features/` outside `features/batch/table.py`, on a feature that imports another step, and on a module with two sources or two features.
 
-**Batch features go in Feast**, computed nightly from the labels, with Postgres offline and Redis online.
+**Batch features are Postgres tables, one a feature, each built every morning by a Dagster asset and read with `as_of`.** `as_of` is the one join every feature goes through. A streaming feature is a module in `features/streaming/`, and a batch feature one in `features/batch/`: a function that makes a service day's rows, and `stored`, which gives the feature that reads them back. Its table's columns, its queries and its asset all come from that function's contract, so a new batch feature is a module and a migration.
 
-- First set: usual travel time per stop-to-stop stretch by hour of week, and the same hour and weekday over the last N weeks. "This time last year" waits for a year of history.
-- Each value is stamped with when the nightly job computed it, so Feast's single-timestamp join is correct.
-- **Append-only.** A recomputation appends a corrected row with a new timestamp, so training on past dates sees what was served.
-- **History before launch is simulated:** day D's value comes from the labels with `stsd` < D, stamped at D's 04:00 Chicago run. History can be recomputed freely until launch.
-- **Nightly, not hourly.** These figures move slowly, and bus-ahead features catch sudden disruptions. A route's delay so far today is the next step if #54 does badly on disrupted days.
-- **One Dagster job computes and materializes**, so the stores can't drift apart silently.
+- Planned: usual travel time per stop-to-stop stretch by hour of week, and the same hour and weekday over the last N weeks. "This time last year" waits for a year of history.
+- **A service day's rows are known at 07:30 Chicago time the next morning**, when the asset runs, and use only inputs known by then. 04:00 is too early: the day's pings still arrive until 06:00, or 07:00 the day the clocks go forward.
+- **A day built again adds rows, known from when it was built.** Its first rows stay, so training on past dates sees what was known then. The rebuild uses the same inputs, those known by 07:30.
+- **The feature is the newest service day known at t, in that day's newest build.** Rebuilding an older day changes no ask made after a newer day was known. A day built again more than 2 days after its 07:30 is left out, since its value is too old to use.
+- **History is simulated:** the rows known on day D come from service days before D, stamped at D's 07:30 run.
+- **Daily, not hourly.** These figures move slowly, and bus-ahead features catch sudden disruptions. A route's delay so far today is the next step if #54 does badly on disrupted days.
+- **Not Feast.** There is no online store to manage yet, and `as_of` does the join for a training set and a live request alike. Revisit when live requests need precomputed values from Redis, or when several models share features.
 
 **Missing when too old.**
 
@@ -81,9 +82,9 @@ Feast's batch path doesn't do rolling features, and its join compares a single t
 | pings | Kept with their age as a feature. Past 10 minutes, no features and no row. |
 | patterns | Rows inherit note 0005's cutoff: `pattern_gap_s` over 2 h is excluded in #54. |
 | GTFS | If no feed covers the date, schedule features are missing. |
-| batch features | Feast `ttl` of 2 days: one failed nightly run is tolerated. |
+| batch features | `max_age` of 2 days: one failed daily run is tolerated. |
 
-A stale ping is still a lower bound on the bus's position, and a tree model given its age can widen its estimate. Dropping at 90 s would remove 2% of run time, when riders most want an answer; 90 s becomes S4's alert threshold instead. Past 10 minutes (under 1% of run time) the service falls back to the schedule (S5). The service checks batch values' age itself, so training and serving apply the same rule.
+A stale ping is still a lower bound on the bus's position, and a tree model given its age can widen its estimate. Dropping at 90 s would remove 2% of run time, when riders most want an answer; 90 s becomes S4's alert threshold instead. Past 10 minutes (under 1% of run time) the service falls back to the schedule (S5). `as_of` applies the batch features' limit, so training and serving apply the same rule.
 
 **Training and serving read the same inputs.**
 
@@ -96,10 +97,10 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 **The (run, t) rows are Parquet, one file per service day, as Dagster asset partitions** in S3-compatible object storage, set through a Dagster storage setting.
 
 - A day is recomputed only when a feature or labelling rule changes, which Dagster's staleness shows.
-- A training set is a window of days, partitioned by end date with the window size in its identity, plus the Feast batch features.
+- A training set is a window of days, partitioned by end date with the window size in its identity, plus the batch features.
 - Every file is recomputable from Postgres.
 - DuckDB can query the Parquet in place, and ClickHouse or Trino can read it if that's outgrown: the start of note 0004's analytics store.
-- Postgres keeps what has to be live: positions, `departure_seen`, `run_trip`, patterns, GTFS and Feast's small offline tables.
+- Postgres keeps what has to be live: positions, `departure_seen`, `run_trip`, patterns, GTFS and the batch features' small tables.
 - **Access uses the standard AWS settings**, so boto3, DuckDB and PyArrow need no store-specific code. `.env` holds only `GARAGE_CREDENTIALS_FILE`, the host path of an AWS credentials file (unquoted values: quotes are sent as part of the key). Compose mounts it as a secret, like the Bus Tracker key, and sets:
 
   | variable | value |
@@ -119,13 +120,13 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 
 - **No future inputs.** For every feature, the rows known at t are the same when the inputs known after t are taken away. The test finds the features by their contracts, so a new one is covered without being listed.
 - **No later GTFS feed.** A test with a feed fetched after t covering the same date.
-- **Feast's join** is checked against a hand-written as-of query before Feast holds anything. The Postgres offline store is a contrib store; if they disagree, the batch features use the hand-written join.
+- **`as_of`** has its own test: an ask gets the newest row known by t, and null when there is none or it is too old.
 - **Sizing and time**, measured on a weekday: rows, Parquet bytes, and compute time, targeting under 10 minutes a day. If needed, label each run's pings once in order and read off what was known at each t.
 
 ## Alternatives
 
 - **Feast for everything.** Per-bus features need a push source and rolling windows outside Feast, and its join can't apply `inserted_at` ≤ t to an event-time source.
-- **Hand-written for everything.** Gives up Feast's online store and join where they fit.
+- **Feast for the batch features.** On 100,000 asks its join gave the same values as `as_of`, and its online store has no use yet.
 - **t at each ping.** Every row sees a ping of the same age.
 - **Joining positions on `tmstmp`.** A ping that landed hours late would look known on time.
 - **A `known_at` column on `arrivals`.** Serving has no `arrivals` until the nightly rebuild.
@@ -137,7 +138,8 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 
 - Every training load does the expansion, in exchange for about 25 times less storage.
 - Stale pings lean on the model to learn what an old ping is worth; #54 can check its errors on that 2%.
-- Simulated batch history assumes a 04:00 run every night; real late or failed runs after launch differ, and their timestamps record it.
+- A day's first batch rows say 07:30 even when their build ran late, so training can use a value that serving didn't have.
+- Rebuilding a day doesn't correct the values that training on past dates sees. A changed rule reaches those only if the table is emptied and backfilled.
 - About ten days of rows sit on backdated pattern versions, flagged, not excluded.
 - Running `label_run` over the bus ahead at each grid point costs compute, for one code path.
 
@@ -146,6 +148,6 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 1. **Grid spacing:** 2 minutes, or 3 to match CTA (11.4M against 7.6M expanded rows a weekday).
 2. **N weeks** for same hour and weekday, and when "this time last year" turns on.
 3. **CTA's prediction type** (`typ`): arrival and departure differ only at a run's first stop, so #54 keeps first stops apart.
-4. **Whether Feast's online store enforces `ttl`** on read, tested in #19's toy repo.
+4. **If Feast is added, whether its online store enforces `ttl`** on read, tested in #19's toy repo.
 5. **Stops with no label get no row:** the 5.8% unlabelled sit at a run's start and end.
 6. **A position-check feature** from #68, once it exists.

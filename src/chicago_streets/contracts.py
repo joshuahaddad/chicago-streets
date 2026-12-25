@@ -22,12 +22,14 @@ class Contract:
     `key` says what a row describes: of two rows with the same key, the one with the later `known_at` replaces the
     other. `columns` is every column, the key and `known_at` included. A feature also has `max_age`, how old a row
     can be and still be used, and `reach`, how long before a row its inputs must start for its value to be right.
+    `build` is the step that makes a service day's rows, for a feature that is stored.
     """
 
     key: tuple[str, ...]
     columns: pl.Schema
     max_age: timedelta | None = None
     reach: timedelta = timedelta(0)
+    build: Callable[..., pl.LazyFrame] | None = None
 
 
 def contract[F: Callable[..., object]](
@@ -36,9 +38,10 @@ def contract[F: Callable[..., object]](
     columns: Mapping[str, pl.DataType | type[pl.DataType]],
     max_age: timedelta | None = None,
     reach: timedelta = timedelta(0),
+    build: Callable[..., pl.LazyFrame] | None = None,
 ) -> Callable[[F], F]:
     """Attach a `Contract` to a function, and return the function unchanged."""
-    attached = Contract(key=key, columns=pl.Schema(columns), max_age=max_age, reach=reach)
+    attached = Contract(key=key, columns=pl.Schema(columns), max_age=max_age, reach=reach, build=build)
 
     def attach(function: F) -> F:
         setattr(function, ATTRIBUTE, attached)

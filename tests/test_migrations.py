@@ -48,6 +48,7 @@ def test_each_table_is_keyed_by_the_request_the_observation_the_feed_or_the_vers
     assert primary_keys(database) == {
         "alembic_version": ["version_num"],
         "departure_seen": ["stsd", "vid", "stst", "stpid", "visit", "known_at"],
+        "route_speed": ["stsd", "rt", "known_at"],
         "run_trip": ["stsd", "rt", "stst", "pid", "feed_id"],
         "gtfs_agency": ["feed_id", "agency_id"],
         "gtfs_calendar": ["feed_id", "service_id"],

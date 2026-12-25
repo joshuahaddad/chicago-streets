@@ -8,10 +8,9 @@ from datetime import timedelta
 import polars as pl
 
 from chicago_streets.contracts import contract
-from chicago_streets.datasets.pings import MAX_LAG, TERMINAL_FT
+from chicago_streets.datasets.pings import MAX_LAG, RUN, TERMINAL_FT
 
 WINDOW = timedelta(minutes=10)
-RUN = ("vid", "stsd", "stst", "pid")
 
 
 @contract(
