@@ -1,18 +1,16 @@
 """The features a model names, joined to the moments a prediction is asked for (`with_features`)."""
 
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import polars as pl
 from hamilton import ad_hoc_utils, driver
 
 from chicago_streets import datasets
-from chicago_streets.contracts import Contract, contract_of
-
-type Feature = Callable[..., pl.LazyFrame]
+from chicago_streets.contracts import Feature, Function, declaration_of
 
 
-def as_of(asks: pl.DataFrame, rows: pl.LazyFrame, contract: Contract) -> pl.DataFrame:
+def as_of(asks: pl.DataFrame, rows: pl.LazyFrame, feature: Feature) -> pl.DataFrame:
     """`asks` with a feature's values as known at each `made_at`: its key's newest row with `known_at` at or before.
 
     `asks` needs `made_at` and the feature's key; its rows, their order and its other columns stay. The values are
@@ -24,11 +22,11 @@ def as_of(asks: pl.DataFrame, rows: pl.LazyFrame, contract: Contract) -> pl.Data
         .with_row_index(order)
         .sort("made_at")
         .join_asof(
-            rows.select(contract.columns.names()).sort("known_at"),
+            rows.select(feature.columns.names()).sort("known_at"),
             left_on="made_at",
             right_on="known_at",
-            by=contract.key,
-            tolerance=contract.max_age,
+            by=feature.key,
+            tolerance=feature.max_age,
             check_sortedness=False,
         )
         .sort(order)
@@ -37,7 +35,7 @@ def as_of(asks: pl.DataFrame, rows: pl.LazyFrame, contract: Contract) -> pl.Data
     )
 
 
-def with_features(database_url: str, asks: pl.DataFrame, features: Sequence[Feature]) -> pl.DataFrame:
+def with_features(database_url: str, asks: pl.DataFrame, features: Sequence[Function]) -> pl.DataFrame:
     """`asks` with the values of `features` as known at `made_at`, one row an ask, in order.
 
     An ask has `made_at`, naive UTC, and the key of each of `features`. Only those are worked out, and their columns
@@ -52,11 +50,11 @@ def with_features(database_url: str, asks: pl.DataFrame, features: Sequence[Feat
     finally:
         del sys.modules[module.__name__]
     for feature in features:
-        contract = contract_of(feature)
-        if contract is None or contract.max_age is None:
+        declared = declaration_of(feature)
+        if declared is None or not isinstance(declared.contract, Feature):
             raise ValueError(f"{feature.__name__} is not a feature: it has no contract with a max_age")
         # One pull a feature: a day-old batch row doesn't make a feature of the last 10 minutes read a day of pings.
-        span = {"start": start - contract.max_age - contract.reach, "end": end}
+        span = {"start": start - declared.contract.max_age - declared.reach, "end": end}
         rows = graph.execute([feature.__name__], inputs={"database_url": database_url, **span})[feature.__name__]
-        asks = as_of(asks, rows, contract)
+        asks = as_of(asks, rows, declared.contract)
     return asks

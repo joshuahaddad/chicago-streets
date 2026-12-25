@@ -17,9 +17,9 @@ from test_labeller import DAY, PID, fetch, run_positions
 from test_run_trip import ping
 
 from chicago_streets import features
-from chicago_streets.contracts import contract_of, contracted
+from chicago_streets.contracts import contracted
 from chicago_streets.features.batch.route_speed import route_speed
-from chicago_streets.features.batch.table import BUILT_AT, span
+from chicago_streets.features.batch.table import BUILT_AT, build_of, span
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
 from chicago_streets.ingest.gtfs.load import feed_id
 from chicago_streets.join import with_features
@@ -106,7 +106,7 @@ def test_materializing_route_speed_twice_adds_rows_known_from_then_and_with_feat
 
 
 def test_the_tables_are_the_labels_and_every_stored_feature():
-    stored = {step.__name__ for step in contracted(features) if contract_of(step).build}
+    stored = {step.__name__ for step in contracted(features) if build_of(step)}
     assert route_speed.__name__ in stored
     assert TABLES.keys() == {"departure_seen", "run_trip", *stored}
 
