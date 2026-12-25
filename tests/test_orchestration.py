@@ -1,12 +1,13 @@
-"""Tests for chicago_streets.orchestration.definitions: the `gtfs_feed`, `departure_seen` and `run_trip` assets, their
-schedules and the Postgres resource. The assets run against a real Postgres, and `gtfs_feed` against a made-up CTA."""
+"""Tests for chicago_streets.orchestration.definitions: the assets, their schedules and
+the Postgres resource. The assets run against a real Postgres, and `gtfs_feed` against a made-up CTA."""
 
 import zipfile
-from datetime import datetime
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import dagster as dg
 import httpx
+import polars as pl
 import psycopg
 import pytest
 from conftest import gtfs_zip
@@ -15,8 +16,14 @@ from test_gtfs_schedule import load_tied
 from test_labeller import DAY, PID, fetch, run_positions
 from test_run_trip import ping
 
+from chicago_streets import features
+from chicago_streets.contracts import contract_of, contracted
+from chicago_streets.features.batch.route_speed import route_speed
+from chicago_streets.features.batch.table import BUILT_AT, span
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
 from chicago_streets.ingest.gtfs.load import feed_id
+from chicago_streets.join import with_features
+from chicago_streets.orchestration import definitions
 from chicago_streets.orchestration.definitions import (
     GtfsArchive,
     Postgres,
@@ -28,6 +35,7 @@ from chicago_streets.orchestration.definitions import (
 )
 
 CHICAGO = ZoneInfo("America/Chicago")
+TABLES = {asset.key.to_user_string(): asset for asset in definitions.TABLES}
 
 
 def materialize(database, day=DAY, asset=departure_seen):
@@ -76,16 +84,50 @@ def test_materializing_run_trip_twice_leaves_one_copy_of_the_day_and_reports_its
     assert days == [(DAY, 2)] and (metadata["runs"].value, metadata["rows"].value) == (1, 2)
 
 
-@pytest.mark.parametrize("name", ["departure_seen_daily_schedule", "run_trip_daily_schedule"])
+def test_materializing_route_speed_twice_adds_rows_known_from_then_and_with_features_reads_both(database, monkeypatch):
+    run_positions(database, vid="8002", stst=32400, start="09:00:00")
+    with psycopg.connect(database) as conn:
+        conn.execute("UPDATE positions SET inserted_at = tmstmp")
+    _, first = span(DAY)
+    again = first + timedelta(hours=3)
+    monkeypatch.setattr(definitions, "utc_now", lambda: again)
+    materialize(database, asset=TABLES["route_speed"])
+
+    result = materialize(database, asset=TABLES["route_speed"])
+
+    assert result.success
+    assert result.asset_materializations_for_node("route_speed")[0].metadata["rows"].value == 1
+    with psycopg.connect(database) as conn:
+        rows = conn.execute("SELECT stsd, rt, route_fps, known_at FROM route_speed ORDER BY known_at").fetchall()
+    [(_, rt, fps, _), _] = rows
+    assert rows == [(DAY, rt, fps, first), (DAY, rt, fps, again)] and fps > 0
+    asks = pl.DataFrame({"rt": rt, "made_at": [first - timedelta(seconds=1), first, again]})
+    assert with_features(database, asks, [route_speed])["route_fps"].to_list() == [None, fps, fps]
+
+
+def test_the_tables_are_the_labels_and_every_stored_feature():
+    stored = {step.__name__ for step in contracted(features) if contract_of(step).build}
+    assert route_speed.__name__ in stored
+    assert TABLES.keys() == {"departure_seen", "run_trip", *stored}
+
+
+@pytest.mark.parametrize("stsd", [DAY, date(2027, 3, 13), date(2027, 11, 6)], ids=str)
+@pytest.mark.parametrize("name", TABLES)
+def test_a_service_day_is_first_known_when_its_schedule_builds_it(name, stsd):
+    minute, hour = map(int, defs.resolve_schedule_def(f"{name}_daily_schedule").cron_schedule.split()[:2])
+    tick = datetime.combine(stsd + timedelta(days=1), time(hour, minute), tzinfo=CHICAGO)
+    assert tick.astimezone(UTC).replace(tzinfo=None) == span(stsd)[1]
+
+
+@pytest.mark.parametrize("name", [f"{table}_daily_schedule" for table in TABLES])
 def test_each_schedule_builds_the_service_day_that_ended_at_the_last_midnight_once_its_positions_are_in(name):
-    tick = datetime(2026, 12, 20, 7, 30, tzinfo=CHICAGO)
+    tick = datetime.combine(date(2026, 12, 20), BUILT_AT, tzinfo=CHICAGO)
     context = dg.build_schedule_context(scheduled_execution_time=tick)
     schedule = defs.resolve_schedule_def(name)
 
     requests = schedule.evaluate_tick(context).run_requests
 
     assert schedule.default_status == dg.DefaultScheduleStatus.RUNNING
-    assert schedule.cron_schedule == "30 7 * * *"
     assert schedule.execution_timezone == "America/Chicago"
     assert requests is not None and [request.partition_key for request in requests] == ["2026-12-19"]
 

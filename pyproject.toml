@@ -33,8 +33,8 @@ dev = [
     "pyarrow==26.0.1"
 ]
 
-# The orchestrator and what its assets need: installed in the Dagster image only, never the ingest image.
 orchestration = [
+    "apache-hamilton>=1.90.0",
     "dagster>=1.12",
     "dagster-postgres>=0.28",
     "dagster-webserver>=1.12",
@@ -105,6 +105,8 @@ indent-style = "space"
 [tool.ruff.lint.per-file-ignores]
 "!tests/**" = ["T20"]
 "!src/**" = ["ANN", "TID251", "S101", "S603", "S607", "PLC0415", "D100", "D104"]
+# importlib: `contracted` imports every module of a package to find its contracts. It looks up no name.
+"src/chicago_streets/contracts.py" = ["TID251"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10

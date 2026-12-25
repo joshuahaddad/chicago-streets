@@ -10,7 +10,9 @@ import inspect
 import pkgutil
 import re
 import subprocess
+import sys
 
+import pytest
 from conftest import REPO
 
 import chicago_streets
@@ -27,6 +29,21 @@ ISSUE = re.compile(r"#\d+")
 # A path into someone's home directory, but not a URL segment such as `.../sites/x/home/page.html`.
 HOME_PATH = re.compile(r"(?:^|[\s\"'`(=:])(?:/home/\w|/Users/\w|~/)")
 EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b")
+# What reads or writes data: modules (and those inside them), and names such as `pl.read_csv` or `Path.write_text`.
+# A constant of a source's module, such as `datasets.pings.MAX_LAG`, reads nothing.
+DATA_MODULES = re.compile(
+    r"(?!chicago_streets\.datasets\.\w+\.[A-Z][A-Z0-9_]*$)"
+    r"(psycopg\w*|adbc_\w+|sqlalchemy|redis|httpx|chicago_streets\.(database|datasets|join))(\.|$)"
+)
+# A source, a feature or a module of them, but not a module's constant or what a batch feature is declared with.
+STEPS = re.compile(
+    r"(?!chicago_streets(\.\w+){2,3}\.[A-Z][A-Z0-9_]*$)"
+    r"(?!chicago_streets\.features\.batch\.table\.(span|stored)$)"
+    r"chicago_streets\.(datasets|features)(\.|$)"
+)
+# The leak tests can't see what a query in a feature reads, so only this module of features has any.
+FEATURE_TABLE = PACKAGE / "features" / "batch" / "table.py"
+DATA_NAMES = re.compile(r"open|(read|scan|write|sink)_\w+")
 
 
 def package_sources():
@@ -143,6 +160,31 @@ def personal_details(text):
     return found
 
 
+def imports(source):
+    """(line, dotted name) for each module or name `source` imports: `from a import b` gives `a.b`."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found += [(node.lineno, alias.name) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            # A relative import is read as one from the top of the package.
+            parts = ["chicago_streets"] * bool(node.level) + [node.module] * bool(node.module)
+            found += [(node.lineno, ".".join([*parts, alias.name])) for alias in node.names]
+    return found
+
+
+def data_access(source):
+    """(line, name) for each import that reads or writes data, and each use of a name that does."""
+    names = [
+        (node.lineno, attribute_name(node))
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Attribute | ast.Name)
+    ]
+    bad = [(line, name) for line, name in imports(source) if DATA_MODULES.match(name)]
+    bad += [(line, name) for line, name in imports(source) if DATA_NAMES.fullmatch(name.rpartition(".")[2])]
+    return sorted({*bad, *((line, name) for line, name in names if DATA_NAMES.fullmatch(name))})
+
+
 def test_every_dataclass_is_frozen_and_keyword_only():
     # Frozen: a function it is passed to can't change it. Keyword-only: a call can't swap two same-typed fields.
     bad = [f"{path}: {name}" for path, source in package_sources().items() for name in unfrozen_dataclasses(source)]
@@ -231,6 +273,123 @@ if __name__ == "__main__":
         [(9, "basicConfig")],
         [5],
     )
+
+
+@pytest.mark.parametrize("package", ["features", "evaluation"])
+def test_only_datasets_reads_data_to_model_with(package):
+    # A feature gets its inputs as arguments, so a training set, a live request and a test can each give it theirs.
+    bad = [
+        f"{path.relative_to(REPO)}:{line} {name}"
+        for path in (PACKAGE / package).rglob("*.py")
+        if path != FEATURE_TABLE
+        for line, name in data_access(path.read_text())
+    ]
+    assert bad == []
+
+
+def test_the_data_access_check_finds_each_form():
+    source = """
+import psycopg, adbc_driver_postgresql.dbapi
+import polars as pl
+from sqlalchemy import text
+from redis.asyncio import Redis
+import httpx as http
+from chicago_streets import contracts, database, datasets
+from chicago_streets.datasets.pings import MAX_LAG, pings
+from ..datasets import pings
+from polars import read_csv as load
+def feature(pings, path):
+    pl.scan_parquet("x")
+    reader = pl.read_database_uri
+    pings.sink_parquet("x")
+    pings.collect().write_csv("x")
+    path.read_text()
+    path.write_bytes(b"")
+    path.open()
+    open("x")
+    return pings.select(pl.col("read_at"), open_at="x")
+"""
+    assert data_access(source) == [
+        (2, "adbc_driver_postgresql.dbapi"),
+        (2, "psycopg"),
+        (4, "sqlalchemy.text"),
+        (5, "redis.asyncio.Redis"),
+        (6, "httpx"),
+        (7, "chicago_streets.database"),
+        (7, "chicago_streets.datasets"),
+        (8, "chicago_streets.datasets.pings.pings"),
+        (9, "chicago_streets.datasets.pings"),
+        (10, "polars.read_csv"),
+        (12, "scan_parquet"),
+        (13, "read_database_uri"),
+        (14, "sink_parquet"),
+        (15, "write_csv"),
+        (16, "read_text"),
+        (17, "write_bytes"),
+        (18, "open"),
+        (19, "open"),
+    ]
+
+
+def imported_steps(source):
+    """(line, name) for each import from `features` or `datasets` that isn't a module's constant."""
+    return [(line, name) for line, name in imports(source) if STEPS.match(name)]
+
+
+def test_steps_import_no_other_step():
+    # Sources and features meet in `join`, on contracts, so either can be swapped without the other knowing.
+    bad = [
+        f"{path.relative_to(REPO)}:{line} {name}"
+        for package in ("datasets", "features")
+        for path in (PACKAGE / package).rglob("*.py")
+        for line, name in imported_steps(path.read_text())
+    ]
+    assert bad == []
+
+
+def test_the_step_check_finds_each_form():
+    source = """
+from chicago_streets import contracts, features
+from chicago_streets.datasets.pings import MAX_LAG, pings
+from chicago_streets.features.streaming.recent_speed import WINDOW, recent_speed
+from chicago_streets.features.batch.table import REACH, add_day, span, stored
+import chicago_streets.datasets.pings
+from ..features import recent_speed
+"""
+    assert imported_steps(source) == [
+        (2, "chicago_streets.features"),
+        (3, "chicago_streets.datasets.pings.pings"),
+        (4, "chicago_streets.features.streaming.recent_speed.recent_speed"),
+        (5, "chicago_streets.features.batch.table.add_day"),
+        (6, "chicago_streets.datasets.pings"),
+        (7, "chicago_streets.features.recent_speed"),
+    ]
+
+
+def loaded_after(code):
+    """The modules a new Python has loaded once it has run `code`."""
+    command = [sys.executable, "-c", f"{code}\nimport sys\nprint(*sys.modules)"]
+    return set(subprocess.run(command, capture_output=True, text=True, check=True).stdout.split())
+
+
+def test_importing_a_sources_constant_loads_no_other_source():
+    loaded = loaded_after("from chicago_streets.datasets.pings import MAX_LAG")
+    sources = {name for name in loaded if name.startswith("chicago_streets.datasets.")}
+    assert sources == {"chicago_streets.datasets.pings"}
+
+
+def test_the_ingest_image_needs_nothing_from_the_orchestration_group():
+    # The image is built without the group. It runs `ingest`, and `labels` by hand.
+    code = """
+import importlib, pkgutil
+from chicago_streets import ingest, labels
+for package in (ingest, labels):
+    for info in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+        importlib.import_module(info.name)
+"""
+    loaded = loaded_after(code)
+    assert "chicago_streets.ingest.bus_tracker.poller" in loaded
+    assert {name.partition(".")[0] for name in loaded} & {"dagster", "hamilton", "pandas"} == set()
 
 
 def test_every_exception_derives_from_the_package_base():

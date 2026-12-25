@@ -1,5 +1,5 @@
 # One image for every ingest process; Compose picks the process by `command` (note 0004). The Dagster
-# services use the same file built with GROUPS="--group orchestration", which adds Dagster and nothing else.
+# services use the same file built with GROUPS="--group orchestration".
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711 /uv /bin/uv
