@@ -10,16 +10,15 @@ import polars as pl
 import psycopg
 import pytest
 from conftest import polled, vehicle
-from hamilton import ad_hoc_utils
 from polars.testing import assert_frame_equal
 
 from chicago_streets import datasets, features
+from chicago_streets.asks import run_asks
 from chicago_streets.contracts import (
     TIME,
     Contract,
     ContractError,
     Feature,
-    contract,
     contract_of,
     contracted,
     declaration_of,
@@ -30,7 +29,7 @@ from chicago_streets.features.batch.route_speed import route_speed, route_speed_
 from chicago_streets.features.batch.table import REACH, add_day, build_of, newest_day, span
 from chicago_streets.features.streaming.recent_speed import recent_speed
 from chicago_streets.ingest.bus_tracker import writer
-from chicago_streets.join import as_of, with_features
+from chicago_streets.join import as_of, join_features
 from chicago_streets.labels import labeller
 from chicago_streets.pipeline import block
 
@@ -276,7 +275,13 @@ def test_reach_is_the_longest_from_a_days_start_to_when_it_is_known():
     assert max(end - start for start, end in spans) == REACH
 
 
-# with_features
+# Joined to asks
+
+
+def joined(features, asks, *sources):
+    """The features joined to asks told apart by all their columns."""
+    ask = Contract(key=tuple(asks.columns), columns=asks.schema)
+    return run_asks(sum(sources, features + join_features(features, ask)), asks, ["joined"])["joined"]
 
 
 @pytest.fixture
@@ -302,9 +307,11 @@ def test_a_training_set_and_a_live_request_get_the_same_values(database, conn):
     moments = [at(1), at(1, 30), at(2, 30), at(20)]
     asks = pl.DataFrame({"vid": "8123", "rt": "22", "made_at": moments})
 
+    source, feature = block(pings, database_url=database), block(recent_speed)
+
     modules = set(sys.modules)
-    together = with_features(database, asks, [recent_speed])
-    alone = pl.concat(with_features(database, asks[n], [recent_speed]) for n in range(asks.height))
+    together = joined(feature, asks, source)
+    alone = pl.concat(joined(feature, asks[n], source) for n in range(asks.height))
 
     assert together["recent_fps"].to_list() == [None, 10.0, 15.0, None]
     assert together.equals(alone)
@@ -324,8 +331,9 @@ def known(stsd):
 def route_fps(database, *moments):
     """The feature at each of `moments`, the same asked together, as for training, or one at a time, as when live."""
     asks = pl.DataFrame({"rt": "22", "made_at": moments})
-    together = with_features(database, asks, [route_speed])
-    assert together.equals(pl.concat(with_features(database, asks[n], [route_speed]) for n in range(asks.height)))
+    feature = block(route_speed, database_url=database)
+    together = joined(feature, asks)
+    assert together.equals(pl.concat(joined(feature, asks[n]) for n in range(asks.height)))
     return together["route_fps"].to_list()
 
 
@@ -365,38 +373,3 @@ def test_two_builds_of_a_day_at_once_are_a_first_and_a_later_one(database, conn)
 
     stored = conn.execute("SELECT route_fps, known_at FROM route_speed ORDER BY known_at").fetchall()
     assert stored == [(9.0, known(DAY)), (10.0, later)]
-
-
-def test_only_the_features_asked_for_are_worked_out_and_joined_in_the_order_given():
-    started = {}
-
-    def constant(key, value, **limits):
-        columns = {key: pl.String, value: pl.Int64, "known_at": pl.Datetime("us")}
-
-        def feature(start: datetime) -> pl.LazyFrame:
-            started[value] = start
-            return pl.LazyFrame({key: ["a"], value: [1], "known_at": [at(0)]})
-
-        feature.__name__ = value
-        return contract(key=(key,), columns=columns, **limits)(feature)
-
-    x = constant("line", "x", max_age=timedelta(days=2))
-    y = constant("station", "y", max_age=timedelta(minutes=10), reach=timedelta(minutes=5))
-    unasked = constant("vid", "z", max_age=timedelta(minutes=10))
-    module = ad_hoc_utils.create_temporary_module(x, y, unasked)
-    # No `vid`: an ask has only the keys of the features asked for.
-    asks = pl.DataFrame({"line": ["a"], "station": ["a"], "made_at": [at(1)]})
-
-    joined = with_features("postgresql://unused", asks, [module.y, module.x])
-
-    # Each feature's inputs reach back as far as it needs, and no further.
-    assert started == {"y": at(1 - 15), "x": at(1) - timedelta(days=2)}
-    assert joined.columns == ["line", "station", "made_at", "y", "x"]
-    assert joined.select("y", "x").rows() == [(1, 1)]
-
-
-def test_no_asks_and_a_function_that_is_not_a_feature_are_errors():
-    with pytest.raises(ValueError, match="no asks"):
-        with_features("postgresql://unused", pl.DataFrame(schema={"made_at": pl.Datetime("us")}), [recent_speed])
-    with pytest.raises(ValueError, match="pings is not a feature"):
-        with_features("postgresql://unused", pl.DataFrame({"made_at": [at(0)]}), [pings])

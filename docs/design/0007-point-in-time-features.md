@@ -52,7 +52,7 @@ Measured on 2026-12-18:
 - **Patterns skip the `position_version` view**, which also requires `last_seen` ≥ t, something serving couldn't know. The backdated first versions (Dec 5–15) are flagged with note 0005's `pattern_backfilled`, not excluded.
 - **Features never read `arrivals`.** It has no available time, and serving has none (it's rebuilt daily). Features about other buses' departures run `label_run` on their pings known at t, in training and serving alike. The labeller only looks back (except the start rule, which waits for the second stop). `arrivals` is the target only.
 
-**Each per-bus feature is one hand-written Python function, shared by training and serving.** Its parameters name the tables it needs, such as `pings`, and it returns rows of its key, its values and `known_at`. A contract on the function says so once: the key, the columns and their types, and the oldest age a value is used at. Hamilton matches parameter names to the functions that give them, and runs only what the features a model names need. First set:
+**Each per-bus feature is one hand-written Python function, shared by training and serving.** Its parameters name the tables it needs, such as `pings`, and it returns rows of its key, its values and `known_at`. A contract on the function says so once: the key, the columns and their types, and the oldest age a value is used at. A pipeline of blocks (note 0010) matches parameter names to the functions that give them, checks their contracts before it reads data, and runs only what its outputs need. First set:
 
 - distance left (`pdist` difference on the same pattern version)
 - recent speed, from `pdist` over the last few pings

@@ -33,7 +33,7 @@ EMAIL = re.compile(r"[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b")
 # A constant of a source's module, such as `datasets.pings.MAX_LAG`, reads nothing.
 DATA_MODULES = re.compile(
     r"(?!chicago_streets\.datasets\.\w+\.[A-Z][A-Z0-9_]*$)"
-    r"(psycopg\w*|adbc_\w+|sqlalchemy|redis|httpx|chicago_streets\.(database|datasets|join))(\.|$)"
+    r"(psycopg\w*|adbc_\w+|sqlalchemy|redis|httpx|chicago_streets\.(database|datasets|asks))(\.|$)"
 )
 # A source, a feature or a module of them, but not a module's constant or what a batch feature is declared with.
 STEPS = re.compile(
@@ -367,7 +367,7 @@ from ..features import recent_speed
 
 
 # Each imports only the ones before it, so none knows a source, a feature or what runs a pipeline.
-LAYERS = ["errors", "contracts", "pipeline"]
+LAYERS = ["errors", "contracts", "pipeline", "join", "asks"]
 
 
 @pytest.mark.parametrize("layer", LAYERS)

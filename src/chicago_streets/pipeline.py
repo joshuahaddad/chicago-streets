@@ -79,6 +79,16 @@ class Block:
             )
         )
 
+    def bind(self, name: str, value: Callable[[Step], object]) -> "Block":
+        """This block with the input `name` made a setting of each step that reads it: `value` of the step."""
+
+        def bound(step: Step) -> Step:
+            settings = {parameter: value(step) for parameter, wired in step.inputs.items() if wired == name}
+            inputs = {parameter: wired for parameter, wired in step.inputs.items() if wired != name}
+            return replace(step, settings={**step.settings, **settings}, inputs=inputs)
+
+        return Block(steps=tuple(bound(step) for step in self.steps))
+
     def only(self, *outputs: str) -> "Block":
         """The steps that these outputs need."""
         steps = by_output(self.steps)

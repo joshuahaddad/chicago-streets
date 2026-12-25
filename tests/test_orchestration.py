@@ -17,12 +17,13 @@ from test_labeller import DAY, PID, fetch, run_positions
 from test_run_trip import ping
 
 from chicago_streets import datasets, features
-from chicago_streets.contracts import contract, contracted
+from chicago_streets.asks import run_asks
+from chicago_streets.contracts import TIME, Contract, contract, contracted
 from chicago_streets.features.batch.route_speed import route_speed
 from chicago_streets.features.batch.table import BUILT_AT, build_of, span
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
 from chicago_streets.ingest.gtfs.load import feed_id
-from chicago_streets.join import with_features
+from chicago_streets.join import join_features
 from chicago_streets.orchestration import definitions
 from chicago_streets.orchestration.definitions import (
     GtfsArchive,
@@ -33,6 +34,7 @@ from chicago_streets.orchestration.definitions import (
     run_trip,
     service_days,
 )
+from chicago_streets.pipeline import block
 
 CHICAGO = ZoneInfo("America/Chicago")
 TABLES = {asset.key.to_user_string(): asset for asset in definitions.TABLES}
@@ -84,7 +86,7 @@ def test_materializing_run_trip_twice_leaves_one_copy_of_the_day_and_reports_its
     assert days == [(DAY, 2)] and (metadata["runs"].value, metadata["rows"].value) == (1, 2)
 
 
-def test_materializing_route_speed_twice_adds_rows_known_from_then_and_with_features_reads_both(database, monkeypatch):
+def test_materializing_route_speed_twice_adds_rows_known_from_then_and_the_feature_reads_both(database, monkeypatch):
     run_positions(database, vid="8002", stst=32400, start="09:00:00")
     with psycopg.connect(database) as conn:
         conn.execute("UPDATE positions SET inserted_at = tmstmp")
@@ -102,7 +104,10 @@ def test_materializing_route_speed_twice_adds_rows_known_from_then_and_with_feat
     [(_, rt, fps, _), _] = rows
     assert rows == [(DAY, rt, fps, first), (DAY, rt, fps, again)] and fps > 0
     asks = pl.DataFrame({"rt": rt, "made_at": [first - timedelta(seconds=1), first, again]})
-    assert with_features(database, asks, [route_speed])["route_fps"].to_list() == [None, fps, fps]
+    feature = block(route_speed, database_url=database)
+    ask = Contract(key=("rt", "made_at"), columns=pl.Schema({"rt": pl.String, "made_at": TIME}))
+    joined = run_asks(feature + join_features(feature, ask), asks, ["joined"])["joined"]
+    assert joined["route_fps"].to_list() == [None, fps, fps]
 
 
 def test_a_source_that_a_feature_does_not_read_cannot_break_its_asset(database, monkeypatch):
