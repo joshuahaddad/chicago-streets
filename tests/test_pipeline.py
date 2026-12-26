@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 from hamilton.function_modifiers import check_output, config, parameterize, pipe_output, step, tag, value
 
-from chicago_streets.contracts import Contract, ContractError, Feature, Need, contract, contract_of
+from chicago_streets.contracts import Contract, ContractError, Feature, Need, contract, contract_of, pick
 from chicago_streets.pipeline import block
 
 T0 = datetime(2026, 11, 20, 14)
@@ -151,6 +151,13 @@ def test_only_keeps_what_its_outputs_need_whatever_else_is_in_the_block():
 def test_an_argument_with_a_default_is_not_wired_to_a_step_of_its_name():
     n = block(bus_pings).rename({"bus_pings": "n"})
     assert (SOURCE + SPEED + n).compile(GIVEN).run(["speed"], GIVEN)["speed"].columns[1] == "speed_1"
+
+
+def test_picking_a_column_that_the_schema_does_not_have_is_an_error_that_names_it():
+    schema = pl.Schema({"vid": pl.String, "pdist": pl.Int32, **KNOWN_AT})
+    assert pick(schema, "vid", "pdist") == {"vid": pl.String, "pdist": pl.Int32}
+    with pytest.raises(ContractError, match="no column 'pdits'; did you mean 'pdist'"):
+        pick(schema, "vid", "pdits")
 
 
 def test_a_contract_follows_the_arguments_that_it_names():

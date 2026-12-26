@@ -4,8 +4,8 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from chicago_streets.contracts import Need, contract
-from chicago_streets.datasets.pings import RUN, TERMINAL_FT
+from chicago_streets.contracts import Need, contract, pick
+from chicago_streets.datasets.pings import RUN, SCHEMA, TERMINAL_FT
 from chicago_streets.features.batch.table import REACH, span, stored
 
 
@@ -13,20 +13,7 @@ from chicago_streets.features.batch.table import REACH, span, stored
     key=("stsd", "rt"),
     columns={"stsd": pl.Date, "rt": pl.String, "route_fps": pl.Float64, "known_at": pl.Datetime("us")},
     reach=REACH,
-    needs={
-        "pings": Need(
-            columns={
-                "vid": pl.String,
-                "rt": pl.String,
-                "stsd": pl.Date,
-                "stst": pl.Int32,
-                "pid": pl.Int32,
-                "pdist": pl.Int32,
-                "tmstmp": pl.Datetime("us"),
-                "known_at": pl.Datetime("us"),
-            }
-        )
-    },
+    needs={"pings": Need(columns=pick(SCHEMA, "vid", "rt", "stsd", "stst", "pid", "pdist", "tmstmp", "known_at"))},
 )
 def route_speed_day(pings: pl.LazyFrame, stsd: date) -> pl.LazyFrame:
     """Each route's speed on a service day, in feet a second, not counting time at the terminal."""

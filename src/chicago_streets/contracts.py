@@ -124,6 +124,14 @@ def contract[F: Function](
     return attach
 
 
+def pick(schema: pl.Schema, *names: str) -> Columns:
+    """These columns of a table's schema, for a `Need`. A name that it doesn't have is an error."""
+    for name in names:
+        if name not in schema:
+            raise ContractError(f"no column {name!r}{closest(name, schema)}")
+    return {name: schema[name] for name in names}
+
+
 def settle[T](part: Part[T], arguments: Mapping[str, object]) -> T:
     if not callable(part):
         return part

@@ -30,6 +30,8 @@ from chicago_streets.contracts import (
 
 # Called after each step of a run with its function, its output's name and the table it made.
 type After = Callable[[Function, str, pl.DataFrame], None]
+type Table = pl.DataFrame | pl.LazyFrame
+# The same for `isinstance`, which can't take a `type` alias.
 TABLE = (pl.DataFrame, pl.LazyFrame)
 
 
@@ -155,7 +157,7 @@ class Plan:
         outputs: Iterable[str],
         given: Mapping[str, object] | None = None,
         *,
-        overrides: Mapping[str, pl.DataFrame | pl.LazyFrame] | None = None,
+        overrides: Mapping[str, Table] | None = None,
     ) -> dict[str, pl.DataFrame]:
         """The tables named by `outputs`. Only the steps they need are run.
 
@@ -174,7 +176,7 @@ class Plan:
         tables = self.graph.execute([*outputs], inputs=dict(given), overrides=replaced)
         return {name: tables[name].collect() for name in outputs}
 
-    def replacement(self, name: str, table: pl.DataFrame | pl.LazyFrame) -> pl.LazyFrame:
+    def replacement(self, name: str, table: Table) -> pl.LazyFrame:
         try:
             return checked(self.steps[name], table, self.check_rows).lazy()
         except ContractError as error:
@@ -369,7 +371,7 @@ def first_line(error: Exception) -> str:
     return str(error).partition("\n")[0]
 
 
-def checked(step: Step, table: pl.DataFrame | pl.LazyFrame, check_rows: bool) -> pl.DataFrame:
+def checked(step: Step, table: Table, check_rows: bool) -> pl.DataFrame:
     """The step's table, collected, once it has kept to the step's contract."""
     rows = table.lazy().collect()
     check_promise(step, rows)

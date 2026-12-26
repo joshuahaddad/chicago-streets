@@ -70,6 +70,7 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 **Compiling checks everything that can be known without data**, and gives a plan or raises `ContractError`. It checks the names, then what each step needs against the contracts it reads, then runs its body on empty tables.
 
 - **`needs` declares what a step reads of each table**: columns, with a key if it needs one, or a whole contract. It is required, so two blocks are compared by their contracts alone, and what a new source must supply is written on the steps that read it.
+- **A feature picks what it reads from its source's schema**, a constant in the source's module: `Need(columns=pick(SCHEMA, "vid", "tmstmp"))`. A name that the schema doesn't have is an error when the feature is imported. The types follow the source's, so changing one there changes what the feature needs.
 - **A step is given only the columns that it needs**, when it compiles and when it runs. So a body that reads a column it doesn't declare is an error.
 - **Polars works out columns and types** on the empty tables, which checks a body against its own contract. They are collected, not only resolved: some type errors, such as text > number, appear only then.
 - **A step that reads no other step isn't run.** It is a data source, or a stored feature.
