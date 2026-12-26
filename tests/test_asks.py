@@ -56,8 +56,8 @@ def eta(joined: pl.LazyFrame, feet: float = 1200.0) -> pl.LazyFrame:
     return scored.lazy().select("vid", "made_at", eta_s=feet / pl.coalesce("recent_fps", "route_fps"))
 
 
-DATA = block(made_up_pings).wire(made_up_pings="pings")
-ROUTE_SPEED = block(made_up_route_speed).wire(made_up_route_speed="route_speed")
+DATA = block(made_up_pings).rename({"made_up_pings": "pings"})
+ROUTE_SPEED = block(made_up_route_speed).rename({"made_up_route_speed": "route_speed"})
 FEATURE = block(recent_speed) + ROUTE_SPEED
 MODEL = block(eta)
 # A bus's route is a column of an ask, and doesn't tell two of them apart.
@@ -71,7 +71,7 @@ def joined(features, asks, *sources, ask=ASK):
 
 def test_data_features_the_join_and_two_models_are_one_pipeline():
     one = DATA + FEATURE + join_features(FEATURE, ASK) + MODEL
-    two = one + block(eta, feet=2400.0).wire(eta="eta_far")
+    two = one + block(eta, feet=2400.0).rename({"eta": "eta_far"})
     ran = []
 
     tables = run_asks(two, ASKS, ["joined", "eta", "eta_far"], after=lambda function, name, rows: ran.append(name))
@@ -115,7 +115,10 @@ def test_features_on_one_source_share_a_pull_as_long_as_the_longest_needs_and_no
 def test_a_feature_the_outputs_do_not_need_pulls_nothing_and_widens_nothing():
     features = FEATURE + block(route_pings)
     pipeline = (
-        DATA + features + join_features(block(recent_speed), ASK) + join_features(features, ASK).wire(joined="all")
+        DATA
+        + features
+        + join_features(block(recent_speed), ASK)
+        + join_features(features, ASK).rename({"joined": "all"})
     )
 
     run_asks(pipeline, ASKS, ["joined"])
@@ -131,7 +134,7 @@ def newest_pings() -> pl.LazyFrame:
 
 def test_a_pipeline_need_not_read_every_name_that_run_asks_gives():
     speed = block(recent_speed)
-    live = block(newest_pings).wire(newest_pings="pings")
+    live = block(newest_pings).rename({"newest_pings": "pings"})
 
     assert run_asks(live + speed, ASKS, ["recent_speed"])["recent_speed"].height > 0
     assert_frame_equal(joined(speed, ASKS, live), joined(speed, ASKS, DATA))
@@ -184,7 +187,7 @@ def test_a_saved_table_that_does_not_cover_the_asks_gives_nulls():
 
 
 def test_a_feature_with_settings_or_another_name_is_joined():
-    features = block(route_pings) + block(route_pings, n=2).wire(route_pings="twice")
+    features = block(route_pings) + block(route_pings, n=2).rename({"route_pings": "twice"})
     table = joined(features, ASKS, DATA)
     assert table.columns == ["vid", "rt", "made_at", "pinged_1", "pinged_2"]
     assert table["pinged_2"].equals(table["pinged_1"] * 2, check_names=False)
@@ -215,7 +218,7 @@ def test_pipelines_that_share_their_data_features_and_join_add_up():
         features = block(recent_speed) + ROUTE_SPEED
         return DATA + features + join_features(features, ASK) + model
 
-    both = pipeline(MODEL) + pipeline(block(eta, feet=2400.0).wire(eta="eta_far"))
+    both = pipeline(MODEL) + pipeline(block(eta, feet=2400.0).rename({"eta": "eta_far"}))
 
     tables = run_asks(both, ASKS, ["eta", "eta_far"])
     assert tables["eta_far"]["eta_s"].equals(tables["eta"]["eta_s"] * 2)
@@ -255,16 +258,16 @@ def moving(pings: pl.LazyFrame) -> pl.LazyFrame:
 
 
 def test_a_step_that_a_feature_reads_can_be_in_the_block_of_features():
-    features = block(moving) + block(counted).wire(pings="moving")
+    features = block(moving) + block(counted).rename({"pings": "moving"})
     assert joined(features, ASKS, DATA)["times"].null_count() < 3
 
 
 def test_a_join_goes_with_its_features_however_they_are_written():
     join = join_features(block(counted), ASK)
-    renamed = (block(counted) + join).wire(counted="renamed", pings="positions")
+    renamed = (block(counted) + join).rename({"counted": "renamed", "pings": "positions"})
 
     default = run_asks(DATA + block(counted, times=1) + join, ASKS, ["joined"])["joined"]
-    wired = run_asks(DATA.wire(pings="positions") + renamed, ASKS, ["joined"])["joined"]
+    wired = run_asks(DATA.rename({"pings": "positions"}) + renamed, ASKS, ["joined"])["joined"]
 
     assert default["times"].null_count() < 3
     assert_frame_equal(default, wired)
@@ -291,7 +294,7 @@ SAVED = ASKS.with_columns(recent_fps=1.0, route_fps=2.0)
 
 
 def with_saved(table, name="joined", **settings):
-    pipeline = (DATA + FEATURE + JOIN + MODEL).wire(joined=name)
+    pipeline = (DATA + FEATURE + JOIN + MODEL).rename({"joined": name})
     return run_asks(pipeline, ASKS, ["eta"], overrides={name: table}, **settings)
 
 
@@ -374,7 +377,7 @@ MISTAKES = {
         "can't read asks: no column 'made_at'; there are ['rt', 'vid']",
     ),
     "two features with one column": (
-        lambda: join_features(FEATURE + ROUTE_SPEED.wire(route_speed="again"), ASK),
+        lambda: join_features(FEATURE + ROUTE_SPEED.rename({"route_speed": "again"}), ASK),
         "again can't be joined: route_speed has a column 'route_fps' too",
     ),
     "a feature with a column of the asks": (
@@ -409,7 +412,7 @@ MISTAKES = {
     ),
     "a join made from another function with the same contract": (
         lambda: run_asks(
-            DATA + block(aged, minutes=10).wire(aged="recent_speed") + join_features(block(recent_speed), ASK),
+            DATA + block(aged, minutes=10).rename({"aged": "recent_speed"}) + join_features(block(recent_speed), ASK),
             ASKS,
             ["joined"],
         ),
@@ -423,10 +426,10 @@ MISTAKES = {
             ["joined"],
         ),
         "two steps make 'joined', chicago_streets.join.joined and chicago_streets.join.joined; "
-        "rename one with .wire(joined=...)",
+        "rename one with .rename({'joined': ...})",
     ),
     "steps in a circle": (
-        lambda: run_asks(FEATURE.wire(recent_speed="pings"), ASKS, ["pings"]),
+        lambda: run_asks(FEATURE.rename({"recent_speed": "pings"}), ASKS, ["pings"]),
         "steps need each other in a circle: pings -> pings",
     ),
 }

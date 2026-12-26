@@ -67,7 +67,9 @@ def etas(table):
 
 
 def test_two_copies_of_a_feature_with_different_arguments_each_feed_their_own_model():
-    slow = block(speed, n=2).wire(speed="slow") + block(eta, column="speed_2").wire(speed="slow", eta="eta_slow")
+    slow = block(speed, n=2).rename({"speed": "slow"}) + block(eta, column="speed_2").rename(
+        {"speed": "slow", "eta": "eta_slow"}
+    )
     plan = (ETA + slow + SPEED + SOURCE).compile(GIVEN)
 
     tables = plan.run(["eta", "eta_slow", "slow"], GIVEN)
@@ -77,19 +79,33 @@ def test_two_copies_of_a_feature_with_different_arguments_each_feed_their_own_mo
     assert etas(tables["eta_slow"]) == {"1": 80.0, "2": 160.0}
 
 
-def test_wiring_a_whole_pipeline_keeps_its_inside_connected():
-    copy = (SPEED + ETA).wire(speed="speed_b", eta="eta_b")
+def test_renaming_a_whole_pipeline_keeps_its_inside_connected():
+    copy = (SPEED + ETA).rename({"speed": "speed_b", "eta": "eta_b"})
     assert etas((SOURCE + copy).compile(GIVEN).run(["eta_b"], GIVEN)["eta_b"]) == {"1": 60.0, "2": 120.0}
 
 
 def test_blocks_that_share_steps_add_up_to_one_of_each():
-    slow = SPEED.wire(speed="slow")
-    first, second = SOURCE + SPEED + ETA, SOURCE + SPEED + slow + ETA.wire(speed="slow", eta="eta_slow")
+    slow = SPEED.rename({"speed": "slow"})
+    first, second = SOURCE + SPEED + ETA, SOURCE + SPEED + slow + ETA.rename({"speed": "slow", "eta": "eta_slow"})
 
     assert SOURCE + SOURCE == SOURCE and block(speed, speed) == SPEED
-    assert first + second == SOURCE + SPEED + ETA + slow + ETA.wire(speed="slow", eta="eta_slow")
+    assert first + second == SOURCE + SPEED + ETA + slow + ETA.rename({"speed": "slow", "eta": "eta_slow"})
     tables = (first + second).compile(GIVEN).run(["eta", "eta_slow"], GIVEN)
     assert tables["eta"].equals(tables["eta_slow"]) and len(PULLS) == 1
+
+
+def test_a_block_shows_what_each_step_reads_and_what_it_needs_from_outside():
+    copy = (SPEED + ETA).rename({"speed": "speed_b", "eta": "eta_b"})
+    assert repr(copy).splitlines() == [
+        "speed_b (speed)  reads bus_pings",
+        "eta_b (eta)      reads speed_b",
+        "needs from outside: bus_pings",
+    ]
+    assert repr(block(bus_pings, url="secret")).splitlines() == [
+        "bus_pings  reads nothing",
+        "needs from outside: nothing",
+    ]
+    assert repr(block()) == "an empty block"
 
 
 @pytest.mark.parametrize("other", [{"feet": 1.0}, {"feet": 1200}, {}], ids=str)
@@ -124,7 +140,7 @@ def test_only_keeps_what_its_outputs_need_whatever_else_is_in_the_block():
 
 
 def test_an_argument_with_a_default_is_not_wired_to_a_step_of_its_name():
-    n = block(bus_pings).wire(bus_pings="n")
+    n = block(bus_pings).rename({"bus_pings": "n"})
     assert (SOURCE + SPEED + n).compile(GIVEN).run(["speed"], GIVEN)["speed"].columns[1] == "speed_1"
 
 
@@ -175,12 +191,12 @@ def takes_a_number(speed: int) -> pl.LazyFrame:
 
 MISTAKES = {
     "an input no step makes": (
-        lambda: SOURCE + SPEED + ETA.wire(speed="sped"),
+        lambda: SOURCE + SPEED + ETA.rename({"speed": "sped"}),
         "eta needs 'sped', which no step makes and isn't given; did you mean 'speed'?",
     ),
-    "a wiring name the block doesn't have": (
-        lambda: SOURCE + SPEED + ETA.wire(sped="speed"),
-        "can't wire 'sped': the block has no such input or output; did you mean 'speed'?",
+    "renaming a name the block doesn't have": (
+        lambda: SOURCE + SPEED + ETA.rename({"sped": "speed"}),
+        "can't rename 'sped': the block has no such input or output; did you mean 'speed'?",
     ),
     "a setting no step has": (
         lambda: SOURCE + block(speed, m=2),
@@ -188,14 +204,18 @@ MISTAKES = {
     ),
     "two steps making one output": (
         lambda: SOURCE + SPEED + ETA + block(eta, feet=1.0),
-        "two steps make 'eta', test_pipeline.eta and test_pipeline.eta; rename one with .wire(eta=...)",
+        "two steps make 'eta', test_pipeline.eta and test_pipeline.eta; rename one with .rename({'eta': ...})",
     ),
     "an output that is also given": (
-        lambda: SOURCE + SPEED.wire(speed="url"),
+        lambda: SOURCE + SPEED.rename({"speed": "url"}),
         "'url' is given, and url (speed) makes it too",
     ),
     "a source left out, which isn't guessed to be the step itself": (
-        lambda: SOURCE.wire(bus_pings="pings") + SPEED.wire(speed="bus_ping") + ETA.wire(speed="bus_ping"),
+        lambda: (
+            SOURCE.rename({"bus_pings": "pings"})
+            + SPEED.rename({"speed": "bus_ping"})
+            + ETA.rename({"speed": "bus_ping"})
+        ),
         "bus_ping (speed) needs 'bus_pings', which no step makes and isn't given; there are ['eta', 'pings', 'url']",
     ),
     "a missing column, from the body": (
@@ -203,7 +223,7 @@ MISTAKES = {
         "reads can't read speed: no column 'sped_1'; did you mean 'speed_1'?",
     ),
     "a missing column, declared": (
-        lambda: SOURCE + SPEED + block(eta, column="speed_2").wire(eta="eta_2"),
+        lambda: SOURCE + SPEED + block(eta, column="speed_2").rename({"eta": "eta_2"}),
         "eta_2 (eta) can't read speed: no column 'speed_2'; did you mean 'speed_1'?",
     ),
     "a column of the wrong type, from the body": (
@@ -235,7 +255,7 @@ MISTAKES = {
         "needy was made for another speed: no column 'x'; there are ['known_at', 'speed_1', 'vid']",
     ),
     "steps in a circle": (
-        lambda: SOURCE + SPEED.wire(speed="fast", bus_pings="fast"),
+        lambda: SOURCE + SPEED.rename({"speed": "fast", "bus_pings": "fast"}),
         "steps need each other in a circle: fast -> fast",
     ),
     "a function with no contract": (
@@ -295,7 +315,7 @@ def test_a_function_with_a_hamilton_decorator_is_not_a_step(decorator, contract_
 
 def test_a_run_makes_only_what_its_outputs_need_and_a_shared_step_once():
     seen = []
-    pipeline = SOURCE + SPEED + ETA + block(eta, feet=2400.0).wire(eta="eta_far")
+    pipeline = SOURCE + SPEED + ETA + block(eta, feet=2400.0).rename({"eta": "eta_far"})
     plan = pipeline.compile(GIVEN, after=lambda function, name, rows: seen.append((function, name, rows.height)))
 
     plan.run(["eta", "eta_far"], GIVEN)
@@ -350,7 +370,7 @@ def test_an_override_is_used_in_place_of_its_step_and_the_steps_only_it_needs(ta
 
 def test_an_overridden_table_is_checked_as_its_steps_own_is_before_any_step_runs():
     # `other` still reads the source, so a run that started would pull.
-    pipeline = SOURCE + SPEED + SPEED.wire(speed="other")
+    pipeline = SOURCE + SPEED + SPEED.rename({"speed": "other"})
     plan, live = (pipeline.compile(GIVEN, check_rows=check) for check in (True, False))
 
     for table, message in (

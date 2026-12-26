@@ -23,7 +23,7 @@ def eta(joined: pl.LazyFrame, feet: float = 1200.0) -> pl.LazyFrame:
 
 DATA = block(pings, database_url=url)
 FEATURE = block(recent_speed) + block(route_speed, database_url=url)
-MODELS = block(eta) + block(eta, feet=2400.0).wire(eta="eta_far")
+MODELS = block(eta) + block(eta, feet=2400.0).rename({"eta": "eta_far"})
 
 ASK = Contract(
     key=("vid", "stpid", "made_at"),
@@ -45,7 +45,7 @@ pipeline = DATA + FEATURE + join_features(FEATURE, ASK) + MODELS
 run_asks(pipeline, asks, ["eta", "eta_far"])
 ```
 
-A parameter is wired to the step whose output has its name, and an output has its function's name unless `.wire` renames it. So the example wires up as:
+A parameter is wired to the step whose output has its name, and an output has its function's name unless `.rename` changes it. So the example wires up as:
 
 | Output | Function | Wired by name | Already set |
 |---|---|---|---|
@@ -59,7 +59,7 @@ A parameter is wired to the step whose output has its name, and an output has it
 No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 - **`+` merges steps that are alike**, so `DATA + DATA` is `DATA`, and two pipelines that share blocks add up to one that reads the data once. Alike is the same function, settings, contract and names. Two different steps with one output's name are an error.
-- **An input is wired by name**, to the step or given value of that name. `.wire(old="new")` renames a block's inputs and outputs, so two variants of it fit in one pipeline.
+- **An input is wired by name**, to the step or given value of that name. `.rename({"old": "new"})` renames a block's inputs and outputs, so two variants of it fit in one pipeline. Printing a block shows each step, the names it reads, and the names that no step in it makes.
 - **A stored feature is its own source.** `route_speed` reads its table, so its block has the URL, and no other feature's does. Swapping `DATA` for a live source changes where pings come from, and not where batch features do.
 - **An argument with a setting or a default is never wired.** In plain Hamilton, every step with a parameter `n` shares one `n`, which would couple blocks that know nothing of each other.
 - **A setting isn't shown or logged.** Hamilton logs the inputs of a step that fails, so a database's URL is bound to its block and isn't given at run time.

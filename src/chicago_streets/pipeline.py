@@ -1,7 +1,7 @@
 """Pipelines made of blocks: composed with `+`, checked by `Block.compile` before any data is read, then run.
 
-A step's parameter is wired to the step of that name, whichever block it is in, or to the name `Block.wire` gives
-it. Hamilton owns the graph: which steps an output needs, their order, and running each once.
+A step's parameter is wired to the step of that name, whichever block it is in, or to the name `Block.rename`
+gives it. Hamilton owns the graph: which steps an output needs, their order, and running each once.
 """
 
 import graphlib
@@ -61,15 +61,25 @@ class Block:
 
     steps: tuple[Step, ...]
 
+    def __repr__(self) -> str:
+        """Each step with the names it reads, then the names that no step here makes."""
+        if not self.steps:
+            return "an empty block"
+        width = max(len(str(step)) for step in self.steps)
+        lines = [f"{step!s:<{width}}  reads {', '.join(step.inputs.values()) or 'nothing'}" for step in self.steps]
+        made = {step.output for step in self.steps}
+        needed = dict.fromkeys(name for step in self.steps for name in step.inputs.values() if name not in made)
+        return "\n".join([*lines, f"needs from outside: {', '.join(needed) or 'nothing'}"])
+
     def __add__(self, other: "Block") -> "Block":
         """Both blocks' steps, with one of each that are alike."""
         return Block(steps=merge(self.steps + other.steps))
 
-    def wire(self, **names: str) -> "Block":
+    def rename(self, names: Mapping[str, str]) -> "Block":
         """This block with inputs and outputs renamed, old name to new."""
         ports = {name for step in self.steps for name in (*step.inputs.values(), step.output)}
         for name in names.keys() - ports:
-            raise ContractError(f"can't wire {name!r}: the block has no such input or output{closest(name, ports)}")
+            raise ContractError(f"can't rename {name!r}: the block has no such input or output{closest(name, ports)}")
         return Block(
             steps=merge(
                 replace(
@@ -233,7 +243,7 @@ def by_output(steps: Iterable[Step]) -> dict[str, Step]:
         name = step.output
         if name in makers:
             both = " and ".join(f"{s.function.__module__}.{s.function.__name__}" for s in (makers[name], step))
-            raise ContractError(f"two steps make {name!r}, {both}; rename one with .wire({name}=...)")
+            raise ContractError(f"two steps make {name!r}, {both}; rename one with .rename({{{name!r}: ...}})")
         makers[name] = step
     return makers
 
