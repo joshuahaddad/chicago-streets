@@ -270,12 +270,32 @@ def test_a_join_goes_with_its_features_however_they_are_written():
     assert_frame_equal(default, wired)
 
 
+def test_a_saved_join_can_have_the_asks_in_another_order_and_with_null_keys():
+    asks = ASKS.with_columns(vid=pl.Series(["1", None, "9"]))
+    pipeline = DATA + FEATURE + JOIN
+    saved = joined(FEATURE, asks, DATA).reverse()
+    PULLS.clear()
+
+    for table in (saved, saved.lazy()):
+        assert run_asks(pipeline, asks, ["joined"], overrides={"joined": table})["joined"].equals(saved)
+    assert PULLS == []
+
+
 def asks_with(columns):
     return Contract(key=("vid",), columns=pl.Schema(columns))
 
 
 JOIN = join_features(FEATURE, ASK)
 NO_TIMES = pl.DataFrame(schema={"made_at": pl.Datetime("us")})
+SAVED = ASKS.with_columns(recent_fps=1.0, route_fps=2.0)
+
+
+def with_saved(table, name="joined", **settings):
+    pipeline = (DATA + FEATURE + JOIN + MODEL).wire(joined=name)
+    return run_asks(pipeline, ASKS, ["eta"], overrides={name: table}, **settings)
+
+
+NOT_THE_ASKS = "its rows aren't the asks', by ('vid', 'made_at')"
 MISTAKES = {
     # Not a hint at a name the pipeline doesn't show, such as a source's own `start`.
     "a source left out": (
@@ -312,6 +332,34 @@ MISTAKES = {
         lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"joined": ASKS}),
         "can't override 'joined': joined breaks its contract: "
         "no column 'recent_fps'; there are ['made_at', 'rt', 'vid']",
+    ),
+    "a saved join without one of the asks": (
+        lambda: with_saved(SAVED[[0, 2]]),
+        f"can't override 'joined': {NOT_THE_ASKS}: 1 of 3 asks have no row, and 0 of 2 rows have no ask",
+    ),
+    "a saved join with a row for no ask": (
+        lambda: with_saved(pl.concat([SAVED, SAVED[:1].with_columns(vid=pl.lit("7"))])),
+        f"can't override 'joined': {NOT_THE_ASKS}: 0 of 3 asks have no row, and 1 of 4 rows have no ask",
+    ),
+    "a saved join from another time": (
+        lambda: with_saved(SAVED.with_columns(pl.col("made_at") + timedelta(minutes=1))),
+        f"can't override 'joined': {NOT_THE_ASKS}: 3 of 3 asks have no row, and 3 of 3 rows have no ask",
+    ),
+    "a saved join under another name": (
+        lambda: with_saved(SAVED[[0, 2]], name="table"),
+        f"can't override 'table': {NOT_THE_ASKS}: 1 of 3 asks have no row, and 0 of 2 rows have no ask",
+    ),
+    "a saved join with an ask's row twice and check_rows off": (
+        lambda: with_saved(SAVED[[0, 0, 1, 2]], check_rows=False),
+        f"can't override 'joined': {NOT_THE_ASKS}: 0 of 3 asks have no row, and 0 of 4 rows have no ask",
+    ),
+    "a saved join with one ask's row in place of another's and check_rows off": (
+        lambda: with_saved(SAVED[[0, 0, 2]], check_rows=False),
+        f"can't override 'joined': {NOT_THE_ASKS}: 1 of 3 asks have no row, and 0 of 3 rows have no ask",
+    ),
+    "a saved join for asks that repeat": (
+        lambda: run_asks(DATA + FEATURE + JOIN, ASKS[[0, 0, 2]], ["joined"], overrides={"joined": SAVED}),
+        f"can't override 'joined': {NOT_THE_ASKS}: 0 of 3 asks have no row, and 1 of 3 rows have no ask",
     ),
     "asks without a feature's key": (
         lambda: run_asks(DATA + FEATURE + JOIN, ASKS.rename({"vid": "vids"}), ["joined"]),
