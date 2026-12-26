@@ -23,7 +23,7 @@ from chicago_streets import datasets
 from chicago_streets.contracts import Function, contracted
 from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.features import batch
-from chicago_streets.features.batch.table import BUILT_AT, CHICAGO, add_day, build_of, span
+from chicago_streets.features.batch.table import BUILT_AT, CHICAGO, add_day, build_of, day_rows
 from chicago_streets.ingest.gtfs import fetch
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, GtfsFetchError
 from chicago_streets.ingest.utils import utc_now
@@ -116,12 +116,9 @@ def feature_asset(feature: Function, build: Function) -> dg.AssetsDefinition:
     )
     def table(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
         stsd = date.fromisoformat(context.partition_key)
-        start, end = span(stsd)
-        sources = block(*datasets.sources(), database_url=postgres.url, start=start, end=end)
-        plan = (sources + block(build, stsd=stsd)).only(build.__name__).compile()
+        sources = block(*datasets.sources(), database_url=postgres.url)
         with postgres.connect() as conn:
-            rows = plan.run([build.__name__])[build.__name__]
-            added = add_day(conn, feature.__name__, stsd, rows, built_at=utc_now())
+            added = add_day(conn, feature.__name__, stsd, day_rows(build, sources, stsd))
         return dg.MaterializeResult(metadata={"rows": added})
 
     return table
