@@ -47,7 +47,7 @@ Measured on 2026-12-18:
 | GTFS | `fetched_at` | the newest `run_trip` row with `known_at` ≤ t |
 | patterns | `first_seen` | the `pid`'s newest version with `first_seen` ≤ t |
 | other buses' departures | when their pings were written | `label_run` over their pings with `inserted_at` ≤ t |
-| batch features | `known_at`: 07:30 Chicago time, the morning after the service day | the key's newest row with `known_at` ≤ t |
+| batch features | `known_at`: when the rows were written to Postgres | the key's newest row with `known_at` ≤ t |
 
 - **Patterns skip the `position_version` view**, which also requires `last_seen` ≥ t, something serving couldn't know. The backdated first versions (Dec 5–15) are flagged with note 0005's `pattern_backfilled`, not excluded.
 - **Features never read `arrivals`.** It has no available time, and serving has none (it's rebuilt daily). Features about other buses' departures run `label_run` on their pings known at t, in training and serving alike. The labeller only looks back (except the start rule, which waits for the second stop). `arrivals` is the target only.
@@ -68,10 +68,11 @@ Feast's batch path doesn't do rolling features, and its join compares a single t
 **Batch features are Postgres tables, one a feature, each built every morning by a Dagster asset and read with `as_of`.** `as_of` is the one join every feature goes through. A streaming feature is a module in `features/streaming/`, and a batch feature one in `features/batch/`: a function that makes a service day's rows, and `stored`, which gives the feature that reads them back. Its table's columns, its queries and its asset all come from that function's contract, so a new batch feature is a module and a migration.
 
 - Planned: usual travel time per stop-to-stop stretch by hour of week, and the same hour and weekday over the last N weeks. "This time last year" waits for a year of history.
-- **A service day's rows are known at 07:30 Chicago time the next morning**, when the asset runs, and use only inputs known by then. 04:00 is too early: the day's pings still arrive until 06:00, or 07:00 the day the clocks go forward.
-- **A day built again adds rows, known from when it was built.** Its first rows stay, so training on past dates sees what was known then. The rebuild uses the same inputs, those known by 07:30.
-- **The feature is the newest service day known at t, in that day's newest build.** Rebuilding an older day changes no ask made after a newer day was known. A day built again more than 2 days after its 07:30 is left out, since its value is too old to use.
-- **History is simulated:** the rows known on day D come from service days before D, stamped at D's 07:30 run.
+- **A service day is due at 07:30 Chicago time the next morning**, when the asset runs. Its rows use only inputs known by then, however late they are built. 04:00 is too early: the day's pings still arrive until 06:00, or 07:00 the day the clocks go forward.
+- **Rows are known from when they are written to Postgres**, a day's first build included. A build that lands at 09:00 can't answer an 08:00 question, in training as in serving. Stamping it 07:30 would let training use a value that serving didn't have, and make a backfill look like history.
+- **A day built again adds rows.** Its earlier ones stay, so training on past dates sees what was known then.
+- **The feature is the newest service day known at t, in that day's newest build.** Rebuilding an older day changes no ask made after a newer day was known. A build that lands more than 2 days after its day was due is left out, since its value is too old to use.
+- **History is simulated only in an experiment.** `simulate(route_speed, DATA, days)` runs the feature's daily step over past service days and gives the table that on-time builds would have made, each day known at 07:30 the next morning. An experiment passes it to `run_asks` in `overrides`. Nothing is stored.
 - **Daily, not hourly.** These figures move slowly, and bus-ahead features catch sudden disruptions. A route's delay so far today is the next step if #54 does badly on disrupted days.
 - **Not Feast.** There is no online store to manage yet, and `as_of` does the join for a training set and a live request alike. Revisit when live requests need precomputed values from Redis, or when several models share features.
 
@@ -89,7 +90,7 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 **Training and serving read the same inputs.**
 
 - **S3 reads pings from Postgres at first.** A Redis cache fed from the stream could hold pings that never reach `positions`, which training never sees. A cache comes later, filled from the table.
-- **Accepted by design:** backdated pattern versions, simulated batch history, and CTA's request time as t in the benchmark.
+- **Accepted by design:** backdated pattern versions, an experiment's simulated batch history, and CTA's request time as t in the benchmark.
 - **S3 owns the check:** it logs every feature vector served with t, recomputes them nightly from the tables, and counts differences per feature.
 
 **Only the (run, t) grain is stored; rows for the stops ahead are expanded on load.** The expensive work (pings known at t, the bus ahead's `label_run`, trip match, pattern version) depends on the bus and t, not the stop: about 460,000 rows a weekday. The per-stop part is a join with the pattern's stops and the labels, about 25 stops a grid point. Full rows would be about 2.9 GB a day.
@@ -138,8 +139,10 @@ A stale ping is still a lower bound on the bus's position, and a tree model give
 
 - Every training load does the expansion, in exchange for about 25 times less storage.
 - Stale pings lean on the model to learn what an old ping is worth; #54 can check its errors on that 2%.
-- A day's first batch rows say 07:30 even when their build ran late, so training can use a value that serving didn't have.
-- Rebuilding a day doesn't correct the values that training on past dates sees. A changed rule reaches those only if the table is emptied and backfilled.
+- Backfilled batch rows can't answer questions from before they were written, so a new feature has no stored history. `simulate` gives an experiment one, and reads the days' pings again each time.
+- `simulate` assumes that every build was on time, so it can use a value on a morning when serving's build was late or failed.
+- Rebuilding a day doesn't correct the values that training on past dates sees. A changed rule reaches those only through `simulate`.
+- A batch value's age counts from when it was written, so one that landed late, up to 2 days, is used for 2 days more.
 - About ten days of rows sit on backdated pattern versions, flagged, not excluded.
 - Running `label_run` over the bus ahead at each grid point costs compute, for one code path.
 

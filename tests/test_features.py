@@ -1,10 +1,12 @@
 """Tests for chicago_streets.features and the join to them: each feature's rows, and that none knows the future."""
 
 import pkgutil
+import re
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import psycopg
@@ -19,14 +21,17 @@ from chicago_streets.contracts import (
     Contract,
     ContractError,
     Feature,
+    Need,
+    contract,
     contract_of,
     contracted,
     declaration_of,
+    pick,
 )
-from chicago_streets.datasets.pings import pings
+from chicago_streets.datasets.pings import SCHEMA, pings
 from chicago_streets.features.batch import table
 from chicago_streets.features.batch.route_speed import route_speed, route_speed_day
-from chicago_streets.features.batch.table import REACH, add_day, build_of, newest_day, span
+from chicago_streets.features.batch.table import REACH, add_day, build_of, newest_day, simulate, span, stored
 from chicago_streets.features.streaming.recent_speed import recent_speed
 from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.join import as_of, join_features
@@ -256,7 +261,7 @@ def test_a_row_is_its_keys_newest_day_known_in_that_days_newest_build():
 
 
 @pytest.mark.parametrize("stsd", [DAY, date(2027, 7, 15), *CLOCK_CHANGES], ids=str)
-def test_a_build_counts_until_max_age_after_its_day_was_first_known(stsd):
+def test_a_build_counts_until_max_age_after_its_day_was_due(stsd):
     max_age, second = timedelta(days=2), timedelta(seconds=1)
     last = span(stsd)[1] + max_age
     rows = pl.LazyFrame({"stsd": [stsd] * 2, "rt": ["22"] * 2, "known_at": [last, last + second]})
@@ -270,7 +275,7 @@ def test_a_day_is_built_once_its_positions_are_in(stsd):
     assert start + labeller.WINDOW <= known_at
 
 
-def test_reach_is_the_longest_from_a_days_start_to_when_it_is_known():
+def test_reach_is_the_longest_from_a_days_start_to_when_it_is_due():
     spans = [span(stsd) for stsd in (DAY, *CLOCK_CHANGES)]
     assert max(end - start for start, end in spans) == REACH
 
@@ -319,12 +324,18 @@ def test_a_training_set_and_a_live_request_get_the_same_values(database, conn):
     assert not [name for name in sys.modules.keys() - modules if name.startswith("temporary_module")]
 
 
-def build(conn, stsd, fps, *, built_at=None):
-    rows = pl.DataFrame({"stsd": [stsd], "rt": ["22"], "route_fps": [fps], "known_at": [known(stsd)]})
-    add_day(conn, "route_speed", stsd, rows, built_at=built_at or known(stsd))
+def build(conn, stsd, fps):
+    rows = pl.DataFrame({"stsd": [stsd], "rt": ["22"], "route_fps": [fps], "known_at": [due(stsd)]})
+    add_day(conn, "route_speed", stsd, rows)
 
 
-def known(stsd):
+def build_at(landed, conn, stsd, fps):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(table, "utc_now", lambda: landed)
+        build(conn, stsd, fps)
+
+
+def due(stsd):
     return span(stsd)[1]
 
 
@@ -339,37 +350,141 @@ def route_fps(database, *moments):
 
 def test_rebuilding_a_day_changes_only_the_asks_after_it(database, conn):
     hour = timedelta(hours=1)
-    build(conn, DAY, 9.0, built_at=known(DAY) + hour)  # Late, but the day's first build.
-    build(conn, DAY, 10.0, built_at=known(DAY) + 3 * hour)
+    build_at(due(DAY), conn, DAY, 9.0)
+    build_at(due(DAY) + 3 * hour, conn, DAY, 10.0)
 
-    asks = [known(DAY) - hour, known(DAY), known(DAY) + 2 * hour, known(DAY) + 3 * hour]
+    asks = [due(DAY) - hour, due(DAY), due(DAY) + 2 * hour, due(DAY) + 3 * hour]
     assert route_fps(database, *asks) == [None, 9.0, 9.0, 10.0]
+
+
+def test_a_first_build_that_lands_late_is_used_only_from_when_it_landed(database, conn):
+    older, minute = DAY - timedelta(days=1), timedelta(minutes=1)
+    landed = due(DAY) + 90 * minute  # 09:00 in Chicago.
+    build_at(due(older), conn, older, 8.0)
+    build_at(landed, conn, DAY, 9.0)
+
+    assert route_fps(database, landed - 60 * minute, landed - minute, landed, landed + minute) == [8.0, 8.0, 9.0, 9.0]
+
+
+def test_a_backfilled_day_is_not_used_before_it_landed_nor_taken_for_a_fresh_one(database, conn):
+    hour, landed = timedelta(hours=1), due(DAY) + timedelta(days=10)
+    build_at(landed, conn, DAY, 9.0)
+
+    assert route_fps(database, due(DAY) + hour, landed, landed + hour) == [None, None, None]
+
+
+def test_a_day_that_lands_after_the_next_one_is_never_used(database, conn):
+    hour, newer = timedelta(hours=1), DAY + timedelta(days=1)
+    build_at(due(newer), conn, newer, 11.0)
+    build_at(due(newer) + 23 * hour, conn, DAY, 9.0)
+
+    # The last two are after the newer day is too old to use, and before the older one would be.
+    asks = [due(newer) - hour, *(due(newer) + n * hour for n in (0, 22, 23, 48, 49, 70))]
+    assert route_fps(database, *asks) == [None, 11.0, 11.0, 11.0, 11.0, None, None]
 
 
 def test_rebuilding_an_older_day_changes_no_ask_made_after_a_newer_day_was_known(database, conn):
     hour, newer = timedelta(hours=1), DAY + timedelta(days=1)
-    build(conn, DAY, 9.0)
-    build(conn, newer, 11.0)
-    asks = [known(newer) + n * hour for n in (0, 2, 30, 47, 49, 60, 101)]
+    build_at(due(DAY), conn, DAY, 9.0)
+    build_at(due(newer), conn, newer, 11.0)
+    asks = [due(newer) + n * hour for n in (0, 2, 30, 47, 49, 60, 101)]
     before = route_fps(database, *asks)
 
     # The last two are after the newer day is too old to use, and the last when no pull for an ask reaches it.
     for hours in (1, 25, 46, 48, 100):
-        build(conn, DAY, 1.0, built_at=known(newer) + hours * hour)
+        build_at(due(newer) + hours * hour, conn, DAY, 1.0)
 
     assert before == [11.0, 11.0, 11.0, 11.0, None, None, None]
     assert route_fps(database, *asks) == before
 
 
-def test_two_builds_of_a_day_at_once_are_a_first_and_a_later_one(database, conn):
-    later = known(DAY) + timedelta(hours=1)
+def test_two_builds_of_a_day_at_once_are_each_known_from_when_they_were_written(database, conn, monkeypatch):
+    first, later = due(DAY), due(DAY) + timedelta(hours=1)
+    monkeypatch.setattr(table, "utc_now", lambda: first)
     with ThreadPoolExecutor() as pool, psycopg.connect(database, autocommit=True) as other:
         with conn.transaction():
             build(conn, DAY, 9.0)
-            second = pool.submit(build, other, DAY, 10.0, built_at=later)
+            second = pool.submit(build, other, DAY, 10.0)
             with pytest.raises(TimeoutError):  # It waits for the first to commit.
                 second.result(timeout=0.5)
+            monkeypatch.setattr(table, "utc_now", lambda: later)
         second.result(timeout=30)
 
     stored = conn.execute("SELECT route_fps, known_at FROM route_speed ORDER BY known_at").fetchall()
-    assert stored == [(9.0, known(DAY)), (10.0, later)]
+    assert stored == [(9.0, first), (10.0, later)]
+
+
+# Simulated days
+
+
+def test_old_questions_get_values_from_simulated_days_and_nothing_is_stored(database, conn):
+    for minutes, pdist in ((0, 1000), (1, 1600), (2, 2200)):
+        store(conn, minutes, pdist)
+    build_at(due(DAY) + timedelta(days=10), conn, DAY, 9.0)
+    counts = "SELECT (SELECT count(*) FROM positions), (SELECT count(*) FROM route_speed)"
+    before = conn.execute(counts).fetchone()
+    # A write through this URL is an error.
+    read_only = f"{database}?options=-c%20default_transaction_read_only%3Don"
+
+    simulated = simulate(route_speed, block(pings, database_url=read_only), [DAY, DAY])
+
+    asks = pl.DataFrame({"rt": "22", "made_at": [due(DAY) - timedelta(seconds=1), due(DAY), due(DAY) + timedelta(1)]})
+    feature = block(route_speed, database_url=database)
+    pipeline = feature + join_features(feature, Contract(key=("rt", "made_at"), columns=asks.schema))
+    stored_only = run_asks(pipeline, asks, ["joined"])["joined"]
+    replayed = run_asks(pipeline, asks, ["joined"], overrides={"route_speed": simulated})["joined"]
+    assert stored_only["route_fps"].to_list() == [None, None, None]
+    assert replayed["route_fps"].to_list() == [None, 10.0, 10.0]
+    assert conn.execute(counts).fetchone() == before
+
+
+@contract(
+    key=("stsd", "rt"),
+    columns={"stsd": pl.Date, "rt": pl.String, "pings_seen": pl.UInt32, "known_at": TIME},
+    needs={"pings": Need(columns=pick(SCHEMA, "rt", "known_at"))},
+)
+def pings_seen_day(pings, stsd):
+    """It takes every ping it is given, and stamps its rows with the first one's time."""
+    rows = pings.group_by("rt").agg(pings_seen=pl.len(), known_at=pl.col("known_at").min())
+    return rows.select(pl.lit(stsd).alias("stsd"), "rt", "pings_seen", "known_at")
+
+
+pings_seen = stored("pings_seen", pings_seen_day, max_age=timedelta(days=2))
+
+
+@pytest.mark.parametrize("stsd", [DAY, *CLOCK_CHANGES], ids=str)
+def test_a_simulated_day_is_known_at_0730_from_the_pings_known_by_then(stsd):
+    morning = datetime.combine(stsd + timedelta(days=1), time(7, 30), tzinfo=ZoneInfo("America/Chicago"))
+    built = morning.astimezone(UTC).replace(tzinfo=None)
+    pulls = []
+
+    @contract(key=("vid", "tmstmp"), columns=SCHEMA)
+    def made_up(start, end):
+        pulls.append((start, end))
+        landed = [built - timedelta(hours=1), built, built + timedelta(seconds=1)]
+        rows = [ping(n, 1000) | {"known_at": known_at} for n, known_at in enumerate(landed)]
+        table = pl.LazyFrame(rows, schema=SCHEMA)
+        return table.filter(pl.col("known_at").is_between(start, end))
+
+    before = stsd - timedelta(days=1)
+    simulated = simulate(pings_seen, block(made_up).rename({"made_up": "pings"}), [stsd, before])
+
+    assert simulated.schema == contract_of(pings_seen).columns
+    assert simulated.rows() == [("22", 2, built)]
+    assert pulls == [span(before), span(stsd)]  # A day at a time.
+
+
+@pytest.mark.parametrize("fixed", [["start"], ["end"], ["end", "start"]], ids=str)
+def test_a_simulated_day_is_an_error_when_its_source_has_a_range_of_its_own(fixed):
+    @contract(key=("vid", "tmstmp"), columns=SCHEMA)
+    def made_up(start, end):
+        raise AssertionError("it was read")
+
+    source = block(made_up, **dict.fromkeys(fixed, at(0))).rename({"made_up": "pings"})
+    with pytest.raises(ContractError, match=re.escape(f"pings (made_up) has {fixed} set")):
+        simulate(pings_seen, source, [DAY])
+
+
+def test_simulating_a_feature_that_is_not_stored_is_an_error():
+    with pytest.raises(ContractError, match="recent_speed isn't a stored feature"):
+        simulate(recent_speed, block(pings, database_url="postgresql://unused"), [DAY])

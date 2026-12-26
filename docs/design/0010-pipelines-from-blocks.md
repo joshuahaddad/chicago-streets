@@ -86,7 +86,7 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 **Nothing handed to a run is ignored.** An override that no step makes is an error, and so is one that the outputs don't need, or that only another override needs. So is a given name that no step reads. A function with a Hamilton decorator can't be a step, because Hamilton is handed a function made from it and never sees the decorator.
 
-**A Dagster asset runs a plan.** A batch feature's asset is the step that makes a service day's rows and the sources it needs (`Block.only`), so those rows are checked before they are stored, and a source it doesn't read can't break it. The asset is the table, not the steps: Dagster keeps schedules, retries and history.
+**A Dagster asset runs a plan.** A batch feature's asset is the step that makes a service day's rows and the sources it needs (`Block.only`), so those rows are checked before they are stored, and a source it doesn't read can't break it. They are stamped when they are stored (note 0007). `simulate` runs the same plan for past days, and gives a table for `overrides`. The asset is the table, not the steps: Dagster keeps schedules, retries and history.
 
 **Hamilton owns the graph**: which steps an output needs, their order, and running a shared step once. `pipeline.py` is only the wiring and the checks. `contracts`, `pipeline`, `join` and `asks` each import only the ones before it, and none imports a source or a feature.
 

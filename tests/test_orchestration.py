@@ -19,6 +19,7 @@ from test_run_trip import ping
 from chicago_streets import datasets, features
 from chicago_streets.asks import run_asks
 from chicago_streets.contracts import TIME, Contract, contract, contracted
+from chicago_streets.features.batch import table
 from chicago_streets.features.batch.route_speed import route_speed
 from chicago_streets.features.batch.table import BUILT_AT, build_of, span
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
@@ -90,10 +91,11 @@ def test_materializing_route_speed_twice_adds_rows_known_from_then_and_the_featu
     run_positions(database, vid="8002", stst=32400, start="09:00:00")
     with psycopg.connect(database) as conn:
         conn.execute("UPDATE positions SET inserted_at = tmstmp")
-    _, first = span(DAY)
-    again = first + timedelta(hours=3)
-    monkeypatch.setattr(definitions, "utc_now", lambda: again)
+    _, due = span(DAY)
+    first, again = due + timedelta(hours=1), due + timedelta(hours=3)
+    monkeypatch.setattr(table, "utc_now", lambda: first)
     materialize(database, asset=TABLES["route_speed"])
+    monkeypatch.setattr(table, "utc_now", lambda: again)
 
     result = materialize(database, asset=TABLES["route_speed"])
 
@@ -103,7 +105,7 @@ def test_materializing_route_speed_twice_adds_rows_known_from_then_and_the_featu
         rows = conn.execute("SELECT stsd, rt, route_fps, known_at FROM route_speed ORDER BY known_at").fetchall()
     [(_, rt, fps, _), _] = rows
     assert rows == [(DAY, rt, fps, first), (DAY, rt, fps, again)] and fps > 0
-    asks = pl.DataFrame({"rt": rt, "made_at": [first - timedelta(seconds=1), first, again]})
+    asks = pl.DataFrame({"rt": rt, "made_at": [due, first, again]})
     feature = block(route_speed, database_url=database)
     ask = Contract(key=("rt", "made_at"), columns=pl.Schema({"rt": pl.String, "made_at": TIME}))
     joined = run_asks(feature + join_features(feature, ask), asks, ["joined"])["joined"]
@@ -129,7 +131,7 @@ def test_the_tables_are_the_labels_and_every_stored_feature():
 
 @pytest.mark.parametrize("stsd", [DAY, date(2027, 3, 13), date(2027, 11, 6)], ids=str)
 @pytest.mark.parametrize("name", TABLES)
-def test_a_service_day_is_first_known_when_its_schedule_builds_it(name, stsd):
+def test_a_service_day_is_due_when_its_schedule_builds_it(name, stsd):
     minute, hour = map(int, defs.resolve_schedule_def(f"{name}_daily_schedule").cron_schedule.split()[:2])
     tick = datetime.combine(stsd + timedelta(days=1), time(hour, minute), tzinfo=CHICAGO)
     assert tick.astimezone(UTC).replace(tzinfo=None) == span(stsd)[1]
