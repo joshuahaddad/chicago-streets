@@ -96,6 +96,8 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 **`run_asks`, in `asks.py`, is the one way to run a pipeline for asks**, a training set's or a live request's. It checks that the asks have the columns the join needs, works out how far back each source must be read, compiles and runs.
 
 - **Each source is pulled once.** From the outputs asked for, it follows the graph to the sources, and pulls each over the longest span that a feature reading it needs: `max_age`, plus `reach` for every step on the way. A feature that reads four days of one table doesn't lengthen another source's pull, and one that no output needs lengthens none.
+- **A saved table can stand in for a step** (`overrides`), so an experiment can reuse a pull, a feature or `joined`. Nothing is read for the step it replaces, and that step lengthens no other source's pull. An override that the outputs don't need is an error. A saved table that doesn't cover the asks' times gives nulls, as a bus with no pings does.
+- **It gives a run only the names that its steps read.** `asks`, `start` and `end` are its own, so leaving one out hides no mistake of the caller's.
 - **It compiles on every call.** That takes about 5 ms, and a live request about 300 ms on 1,100 buses' pings, so there is no plan to keep and pass around.
 
 ## Alternatives

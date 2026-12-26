@@ -123,6 +123,66 @@ def test_a_feature_the_outputs_do_not_need_pulls_nothing_and_widens_nothing():
     assert [("pings", at(5 - 30), at(12))] == PULLS
 
 
+@contract(key=("vid", "tmstmp"), columns=contract_of(pings).columns)
+def newest_pings() -> pl.LazyFrame:
+    """A live source: it has no span to read."""
+    return PINGS
+
+
+def test_a_pipeline_need_not_read_every_name_that_run_asks_gives():
+    speed = block(recent_speed)
+    live = block(newest_pings).wire(newest_pings="pings")
+
+    assert run_asks(live + speed, ASKS, ["recent_speed"])["recent_speed"].height > 0
+    assert_frame_equal(joined(speed, ASKS, live), joined(speed, ASKS, DATA))
+
+
+PINGS_PULL = ("pings", at(5 - 30), at(12))
+ROUTE_SPEED_PULL = ("route_speed", at(5) - STORED_SPEED.max_age - REACH, at(12))
+
+
+@pytest.mark.parametrize(
+    ("name", "pulls"),
+    [
+        ("pings", [ROUTE_SPEED_PULL]),
+        ("recent_speed", [ROUTE_SPEED_PULL]),
+        ("route_speed", [PINGS_PULL]),
+        ("joined", []),
+        ("eta", []),
+    ],
+)
+def test_a_saved_table_replaces_a_step_and_what_only_it_needs_is_not_pulled(name, pulls):
+    pipeline = DATA + FEATURE + join_features(FEATURE, ASK) + MODEL
+    saved = run_asks(pipeline, ASKS, [name, "eta"])
+    assert sorted(PULLS) == [PINGS_PULL, ROUTE_SPEED_PULL]
+    PULLS.clear()
+
+    again = run_asks(pipeline, ASKS, ["eta"], overrides={name: saved[name]})
+
+    assert again["eta"].equals(saved["eta"])
+    assert pulls == PULLS
+
+
+def test_an_overridden_feature_does_not_lengthen_the_pull_of_a_source_it_shares():
+    features = FEATURE + block(route_pings)
+    pipeline = DATA + features + join_features(features, ASK)
+    saved = run_asks(pipeline, ASKS, ["route_pings", "joined"])
+    assert ("pings", at(5 - 75), at(12)) in PULLS
+    PULLS.clear()
+
+    again = run_asks(pipeline, ASKS, ["joined"], overrides={"route_pings": saved["route_pings"]})
+
+    assert_frame_equal(again["joined"], saved["joined"])
+    assert sorted(PULLS) == [PINGS_PULL, ROUTE_SPEED_PULL]
+
+
+def test_a_saved_table_that_does_not_cover_the_asks_gives_nulls():
+    speed = block(recent_speed)
+    old = PINGS.filter(pl.col("known_at") < at(-60))
+    tables = run_asks(DATA + speed + join_features(speed, ASK), ASKS, ["joined"], overrides={"pings": old})
+    assert tables["joined"]["recent_fps"].to_list() == [None] * 3
+
+
 def test_a_feature_with_settings_or_another_name_is_joined():
     features = block(route_pings) + block(route_pings, n=2).wire(route_pings="twice")
     table = joined(features, ASKS, DATA)
@@ -231,6 +291,27 @@ MISTAKES = {
     "an output that no step makes": (
         lambda: run_asks(DATA + FEATURE + JOIN + MODEL, ASKS, ["etaa"]),
         "no step makes 'etaa'; did you mean 'eta'?",
+    ),
+    "an override that no step makes": (
+        lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"ping": PINGS}),
+        "no step makes 'ping'; did you mean 'pings'?",
+    ),
+    "an override of a table that run_asks gives": (
+        lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"asks": ASKS}),
+        "no step makes 'asks'; there are ['joined', 'pings', 'recent_speed', 'route_speed']",
+    ),
+    "an override that the outputs don't need": (
+        lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["recent_speed"], overrides={"route_speed": NO_TIMES}),
+        "'route_speed' is overridden, and nothing that makes ['recent_speed'] reads it",
+    ),
+    "an override that only another override needs": (
+        lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"pings": PINGS, "recent_speed": NO_TIMES}),
+        "'pings' is overridden, and nothing that makes ['joined'] reads it",
+    ),
+    "an override that breaks its step's contract": (
+        lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"joined": ASKS}),
+        "can't override 'joined': joined breaks its contract: "
+        "no column 'recent_fps'; there are ['made_at', 'rt', 'vid']",
     ),
     "asks without a feature's key": (
         lambda: run_asks(DATA + FEATURE + JOIN, ASKS.rename({"vid": "vids"}), ["joined"]),
