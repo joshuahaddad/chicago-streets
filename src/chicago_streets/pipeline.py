@@ -38,7 +38,7 @@ class Step:
 
     function: Function
     declared: Declaration
-    # Not shown: a setting can be a database's URL.
+    # With the function's defaults for those not given. Not shown: a setting can be a database's URL.
     settings: Mapping[str, object] = field(repr=False)
     # Each other parameter, and the name it is wired to.
     inputs: Mapping[str, str]
@@ -193,13 +193,14 @@ def block(*functions: Function, **settings: object) -> Block:
 
 def make_step(function: Function, settings: Mapping[str, object]) -> Step:
     parameters = inspect.signature(function).parameters
-    settings = {name: value for name, value in settings.items() if name in parameters}
+    defaults = {name: p.default for name, p in parameters.items() if p.default is not p.empty}
+    settings = defaults | {name: value for name, value in settings.items() if name in parameters}
     declared = declaration_of(function, settings)
     if declared is None:
         raise ContractError(f"{function.__name__} has no contract, so it can't be a step")
     if decorated_by_hamilton(function):
         raise ContractError(f"{function.__name__} has a Hamilton decorator, which a pipeline would ignore")
-    inputs = {name: name for name, p in parameters.items() if name not in settings and p.default is p.empty}
+    inputs = {name: name for name in parameters if name not in settings}
     return Step(function=function, declared=declared, settings=settings, inputs=inputs, output=function.__name__)
 
 
@@ -318,16 +319,9 @@ def check_maker(step: Step, wanted: Step, maker: Step) -> None:
         found, other = (f"{f.__module__}.{f.__name__}" for f in (maker.function, wanted.function))
         raise ContractError(f"{step} was made for another {maker}: it is made by {found}, not {other}")
     # What only the maker has set was an input when the other was made, such as a source's `start`.
-    found = arguments(maker)
-    for name, value in arguments(wanted).items():
-        if name not in found or not same(found[name], value):
+    for name, value in wanted.settings.items():
+        if name not in maker.settings or not same(maker.settings[name], value):
             raise ContractError(f"{step} was made for another {maker}: its {name!r} has another value")
-
-
-def arguments(step: Step) -> dict[str, object]:
-    """The step's settings, and its function's defaults for the rest."""
-    parameters = inspect.signature(step.function).parameters.items()
-    return {name: p.default for name, p in parameters if p.default is not p.empty} | dict(step.settings)
 
 
 def check_body(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:
