@@ -13,7 +13,7 @@ import polars as pl
 
 from chicago_streets.contracts import ContractError, Feature, mismatch
 from chicago_streets.join import ASKS, MADE_AT, joined
-from chicago_streets.pipeline import After, Block, Plan
+from chicago_streets.pipeline import After, Block, Plan, Table
 
 START, END = "start", "end"
 
@@ -23,7 +23,7 @@ def run_asks(
     asks: pl.DataFrame,
     outputs: Iterable[str],
     *,
-    overrides: Mapping[str, pl.DataFrame | pl.LazyFrame] | None = None,
+    overrides: Mapping[str, Table] | None = None,
     after: After | None = None,
     check_rows: bool = True,
 ) -> dict[str, pl.DataFrame]:
@@ -52,9 +52,7 @@ def run_asks(
     return plan.run(outputs, {name: value for name, value in given.items() if name in read}, overrides=overrides)
 
 
-def saved_join(
-    plan: Plan, name: str, table: pl.DataFrame | pl.LazyFrame, asks: pl.DataFrame
-) -> pl.DataFrame | pl.LazyFrame:
+def saved_join(plan: Plan, name: str, table: Table, asks: pl.DataFrame) -> Table:
     """The override as it was given. One in place of a join is an error unless its rows are the asks', by key.
 
     An ask with no row would be missing from the outputs, where a feature with no value is only null.

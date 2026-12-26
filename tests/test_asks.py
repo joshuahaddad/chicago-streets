@@ -46,7 +46,7 @@ def made_up_route_speed(start: datetime, end: datetime) -> pl.LazyFrame:
 @contract(
     key=("vid", "made_at"),
     columns={"vid": pl.String, "made_at": pl.Datetime("us"), "eta_s": pl.Float64},
-    needs={"joined": Need(columns={"recent_fps": pl.Float64, "route_fps": pl.Float64})},
+    needs={"joined": Need(key=("vid", "made_at"), columns={"recent_fps": pl.Float64, "route_fps": pl.Float64})},
     trusted=True,
 )
 def eta(joined: pl.LazyFrame, feet: float = 1200.0) -> pl.LazyFrame:
@@ -91,6 +91,7 @@ def test_data_features_the_join_and_two_models_are_one_pipeline():
     columns=lambda n: {"rt": pl.String, f"pinged_{n}": pl.UInt32, "known_at": pl.Datetime("us")},
     max_age=timedelta(minutes=30),
     reach=timedelta(minutes=45),
+    needs={"pings": Need(columns={"rt": pl.String, "known_at": TIME})},
 )
 def route_pings(pings: pl.LazyFrame, n: int = 1) -> pl.LazyFrame:
     return pings.group_by("rt", "known_at").agg((pl.len() * n).alias(f"pinged_{n}"))
@@ -236,7 +237,12 @@ def test_asks_are_told_apart_by_their_key_and_keep_their_order():
         joined(FEATURE, asks, DATA)
 
 
-@contract(key=("vid",), columns=contract_of(recent_speed).columns, max_age=lambda minutes: timedelta(minutes=minutes))
+@contract(
+    key=("vid",),
+    columns=contract_of(recent_speed).columns,
+    max_age=lambda minutes: timedelta(minutes=minutes),
+    needs=declaration_of(recent_speed).needs,
+)
 def aged(pings: pl.LazyFrame, minutes: int) -> pl.LazyFrame:
     return recent_speed(pings)
 
@@ -245,13 +251,14 @@ def aged(pings: pl.LazyFrame, minutes: int) -> pl.LazyFrame:
     key=("vid",),
     columns={"vid": pl.String, "times": pl.UInt32, "known_at": TIME},
     max_age=timedelta(minutes=30),
+    needs={"pings": Need(columns={"vid": pl.String, "known_at": TIME})},
 )
 def counted(pings: pl.LazyFrame, times: int = 1) -> pl.LazyFrame:
     """A feature whose setting isn't in its contract."""
     return pings.group_by("vid", "known_at").agg(times=pl.len() * times)
 
 
-@contract(key=("vid", "tmstmp"), columns=contract_of(pings).columns)
+@contract(key=("vid", "tmstmp"), columns=contract_of(pings).columns, needs={"pings": Need(contract=contract_of(pings))})
 def moving(pings: pl.LazyFrame) -> pl.LazyFrame:
     """Not a feature: it has no max_age."""
     return pings

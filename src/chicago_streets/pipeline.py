@@ -30,6 +30,9 @@ from chicago_streets.contracts import (
 
 # Called after each step of a run with its function, its output's name and the table it made.
 type After = Callable[[Function, str, pl.DataFrame], None]
+type Table = pl.DataFrame | pl.LazyFrame
+# The same for `isinstance`, which can't take a `type` alias.
+TABLE = (pl.DataFrame, pl.LazyFrame)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,7 +157,7 @@ class Plan:
         outputs: Iterable[str],
         given: Mapping[str, object] | None = None,
         *,
-        overrides: Mapping[str, pl.DataFrame | pl.LazyFrame] | None = None,
+        overrides: Mapping[str, Table] | None = None,
     ) -> dict[str, pl.DataFrame]:
         """The tables named by `outputs`. Only the steps they need are run.
 
@@ -173,7 +176,7 @@ class Plan:
         tables = self.graph.execute([*outputs], inputs=dict(given), overrides=replaced)
         return {name: tables[name].collect() for name in outputs}
 
-    def replacement(self, name: str, table: pl.DataFrame | pl.LazyFrame) -> pl.LazyFrame:
+    def replacement(self, name: str, table: Table) -> pl.LazyFrame:
         try:
             return checked(self.steps[name], table, self.check_rows).lazy()
         except ContractError as error:
@@ -287,6 +290,13 @@ def check_wiring(step: Step, steps: Mapping[str, Step], given: Mapping[str, obje
 
 
 def check_needs(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:
+    for parameter, name in step.inputs.items():
+        need = step.declared.needs.get(parameter)
+        if (name in steps or isinstance(given.get(name), TABLE)) and not (need and need.names):
+            raise ContractError(
+                f"{step} doesn't say what it reads of {steps.get(name, name)}: "
+                f"add needs={{{parameter!r}: Need(columns=...)}} to its contract"
+            )
     for parameter, need in step.declared.needs.items():
         name = step.inputs.get(parameter, "")
         table = given.get(name)
@@ -295,12 +305,12 @@ def check_needs(step: Step, steps: Mapping[str, Step], given: Mapping[str, objec
             check_contract(step, need, steps[name])
             if parameter in step.made_from:
                 check_maker(step, step.made_from[parameter], steps[name])
-        elif not isinstance(table, pl.DataFrame):
+        elif not isinstance(table, TABLE):
             raise ContractError(f"{step} has a need of {parameter!r}, which isn't a table that is made or given")
         elif need.key is not None or need.contract is not None:
             raise ContractError(f"{step} needs a key of {name}, which is given, so it has no contract that names one")
         else:
-            columns = table.schema
+            columns = table.lazy().collect_schema()
         if wrong := mismatch(columns, need.columns):
             raise ContractError(f"{step} can't read {steps.get(name, name)}: {wrong}")
 
@@ -328,20 +338,32 @@ def check_body(step: Step, steps: Mapping[str, Step], given: Mapping[str, object
     sources = {parameter: steps[name] for parameter, name in step.inputs.items() if name in steps}
     if step.declared.trusted or not sources:
         return
-    tables = {parameter: pl.LazyFrame(schema=source.contract.columns) for parameter, source in sources.items()}
-    values = {parameter: given[name] for parameter, name in step.inputs.items() if name in given}
+    tables = {source.output: pl.LazyFrame(schema=source.contract.columns) for source in sources.values()}
     read = f"{step} can't read {', '.join(map(str, sources.values()))}"
     try:
         # Collected, not only resolved: polars finds some wrong types, such as text > number, only when it runs.
-        rows = step.function(**step.settings, **values, **tables).lazy().collect()
+        rows = step.function(**step.settings, **read_inputs(step, {**given, **tables})).lazy().collect()
     except pl.exceptions.ColumnNotFoundError as error:
         name = re.search(r"column:? [\"'](.+?)[\"']", str(error))
         columns = {column for table in sources.values() for column in table.contract.columns}
-        problem = f"no column {name[1]!r}{closest(name[1], columns)}" if name else first_line(error)
+        if name and name[1] in columns:
+            problem = f"it reads {name[1]!r}, which its needs don't name"
+        else:
+            problem = f"no column {name[1]!r}{closest(name[1], columns)}" if name else first_line(error)
         raise ContractError(f"{read}: {problem}") from error
     except Exception as error:
         raise ContractError(f"{read}: {type(error).__name__}: {first_line(error)}") from error
     check_promise(step, rows)
+
+
+def read_inputs(step: Step, values: Mapping[str, object]) -> dict[str, object]:
+    """The step's inputs by parameter, each table with only the columns that the step needs."""
+    inputs = {parameter: values[name] for parameter, name in step.inputs.items()}
+    for parameter, need in step.declared.needs.items():
+        table = inputs[parameter]
+        if isinstance(table, TABLE):
+            inputs[parameter] = table.select(need.names)
+    return inputs
 
 
 def first_line(error: Exception) -> str:
@@ -349,7 +371,7 @@ def first_line(error: Exception) -> str:
     return str(error).partition("\n")[0]
 
 
-def checked(step: Step, table: pl.DataFrame | pl.LazyFrame, check_rows: bool) -> pl.DataFrame:
+def checked(step: Step, table: Table, check_rows: bool) -> pl.DataFrame:
     """The step's table, collected, once it has kept to the step's contract."""
     rows = table.lazy().collect()
     check_promise(step, rows)
@@ -376,8 +398,7 @@ def hamilton_function(step: Step, after: After | None, check_rows: bool) -> Func
     """The step as Hamilton reads it: named by its output, with a parameter for each input it is wired to."""
 
     def call(**values: object) -> pl.LazyFrame:
-        inputs = {parameter: values[name] for parameter, name in step.inputs.items()}
-        rows = checked(step, step.function(**step.settings, **inputs), check_rows)
+        rows = checked(step, step.function(**step.settings, **read_inputs(step, values)), check_rows)
         if after:
             after(step.function, step.output, rows)
         return rows.lazy()
