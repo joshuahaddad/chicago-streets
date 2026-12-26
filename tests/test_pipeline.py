@@ -30,7 +30,11 @@ def bus_pings(url: str) -> pl.LazyFrame:
     )
 
 
-@contract(key=("vid",), columns=lambda n: {"vid": pl.String, f"speed_{n}": pl.Float64, **KNOWN_AT})
+@contract(
+    key=("vid",),
+    columns=lambda n: {"vid": pl.String, f"speed_{n}": pl.Float64, **KNOWN_AT},
+    needs={"bus_pings": Need(columns={"vid": pl.String, "feet": pl.Int64, **KNOWN_AT})},
+)
 def speed(bus_pings: pl.LazyFrame, n: int = 1) -> pl.LazyFrame:
     """Feet a second over the last `n` pings."""
     moved = pl.col("feet").diff(n).over("vid", order_by="known_at")
@@ -40,7 +44,7 @@ def speed(bus_pings: pl.LazyFrame, n: int = 1) -> pl.LazyFrame:
 @contract(
     key=("vid",),
     columns={"vid": pl.String, "eta_s": pl.Float64, **KNOWN_AT},
-    needs=lambda column: {"speed": Need(key=("vid",), columns={column: pl.Float64})},
+    needs=lambda column: {"speed": Need(key=("vid",), columns={column: pl.Float64, **KNOWN_AT})},
     trusted=True,
 )
 def eta(speed: pl.LazyFrame, column: str = "speed_1", feet: float = 1200.0) -> pl.LazyFrame:
@@ -151,7 +155,9 @@ def test_an_argument_with_a_default_is_not_wired_to_a_step_of_its_name():
 
 def test_a_contract_follows_the_arguments_that_it_names():
     @contract(
-        key=lambda levels: levels, columns=lambda levels: {**dict.fromkeys(levels, pl.String), "buses": pl.UInt32}
+        key=lambda levels: levels,
+        columns=lambda levels: {**dict.fromkeys(levels, pl.String), "buses": pl.UInt32},
+        needs=lambda levels: {"bus_pings": Need(columns={**dict.fromkeys(levels, pl.String), "vid": pl.String})},
     )
     def count(bus_pings: pl.LazyFrame, levels: tuple[str, ...]) -> pl.LazyFrame:
         return bus_pings.group_by(levels).agg(buses=pl.col("vid").n_unique())
@@ -168,14 +174,33 @@ def test_a_contract_follows_the_arguments_that_it_names():
 # What compiling finds
 
 
-@contract(key=("vid",), columns={"vid": pl.String, "x": pl.Float64})
+@contract(
+    key=("vid",),
+    columns={"vid": pl.String, "x": pl.Float64},
+    needs=lambda column: {"speed": Need(columns={"vid": pl.String, column: pl.Float64})},
+)
 def reads(speed: pl.LazyFrame, column: str = "speed_1", output: str = "x") -> pl.LazyFrame:
     return speed.select("vid", (pl.col(column) * 2).alias(output))
 
 
-@contract(key=("vid",), columns={"vid": pl.String})
+@contract(key=("vid",), columns={"vid": pl.String}, needs={"speed": Need(columns={"vid": pl.String})})
 def reads_text_as_a_number(speed: pl.LazyFrame) -> pl.LazyFrame:
     return speed.filter(pl.col("vid") > 2).select("vid")
+
+
+@contract(key=("vid",), columns={"vid": pl.String}, needs={"speed": Need(columns={"vid": pl.String})})
+def reads_more_than_it_says(speed: pl.LazyFrame, column: str) -> pl.LazyFrame:
+    return speed.filter(pl.col(column) > 0).select("vid")
+
+
+@contract(key=("vid",), columns={"vid": pl.String}, needs={"speed": Need(columns={"vid": pl.String})}, trusted=True)
+def trusted_reads_more_than_it_says(speed: pl.LazyFrame) -> pl.LazyFrame:
+    return speed.filter(pl.col("speed_1") > 0).select("vid").unique()
+
+
+@contract(key=("vid",), columns={"vid": pl.String}, trusted=True)
+def says_nothing(speed: pl.LazyFrame) -> pl.LazyFrame:
+    raise AssertionError("a trusted step was run")
 
 
 SPEEDS = contract_of(speed).columns
@@ -224,8 +249,20 @@ MISTAKES = {
         "bus_ping (speed) needs 'bus_pings', which no step makes and isn't given; there are ['eta', 'pings', 'url']",
     ),
     "a missing column, from the body": (
-        lambda: SOURCE + SPEED + block(reads, column="sped_1"),
-        "reads can't read speed: no column 'sped_1'; did you mean 'speed_1'?",
+        lambda: SOURCE + SPEED + block(reads_more_than_it_says, column="sped_1"),
+        "reads_more_than_it_says can't read speed: no column 'sped_1'; did you mean 'speed_1'?",
+    ),
+    "a column that a step reads and doesn't say so": (
+        lambda: SOURCE + SPEED + block(reads_more_than_it_says, column="speed_1"),
+        "reads_more_than_it_says can't read speed: it reads 'speed_1', which its needs don't name",
+    ),
+    "a step that doesn't say what it reads, though it is trusted": (
+        lambda: SOURCE + SPEED + block(says_nothing),
+        "says_nothing doesn't say what it reads of speed: add needs={'speed': Need(columns=...)} to its contract",
+    ),
+    "a need that names no column": (
+        lambda: SOURCE + SPEED + needing(),
+        "needy doesn't say what it reads of speed: add needs={'speed': Need(columns=...)} to its contract",
     ),
     "a missing column, declared": (
         lambda: SOURCE + SPEED + block(eta, column="speed_2").rename({"eta": "eta_2"}),
@@ -282,6 +319,21 @@ def test_a_mistake_is_found_without_reading_data(pipeline, message):
 def test_a_key_needed_of_a_table_that_is_given_is_an_error_and_not_ignored(need):
     with pytest.raises(ContractError, match="needy needs a key of speed, which is given"):
         needing(**need).compile({"speed": pl.DataFrame(schema=SPEEDS)})
+
+
+@pytest.mark.parametrize("kind", [pl.DataFrame, pl.LazyFrame])
+def test_a_table_that_is_given_needs_its_columns_declared_too(kind):
+    with pytest.raises(ContractError, match="says_nothing doesn't say what it reads of speed"):
+        block(says_nothing).compile({"speed": kind(schema=SPEEDS)})
+    with pytest.raises(ContractError, match="needy can't read speed: no column 'x'"):
+        needing(columns={"x": pl.Int8}).compile({"speed": kind(schema=SPEEDS)})
+
+
+def test_a_trusted_step_is_given_only_the_columns_it_says_it_reads():
+    plan = (SOURCE + SPEED + block(trusted_reads_more_than_it_says)).compile(GIVEN)
+    for overrides in ({}, {"speed": GOOD}):
+        with pytest.raises(pl.exceptions.ColumnNotFoundError, match="speed_1"):
+            plan.run(["trusted_reads_more_than_it_says"], GIVEN, overrides=overrides)
 
 
 def test_an_input_of_another_python_type_is_found_too():
@@ -343,10 +395,10 @@ GOOD = pl.DataFrame({"vid": ["1", "1"], "speed_1": [1.0, 2.0], "known_at": [T0, 
 
 
 def test_real_tables_are_checked_against_the_contract():
-    given = {"rows": pl.DataFrame()}
-    plan, live = (block(stored).compile(given, check_rows=check) for check in (True, False))
+    def run(rows, check_rows=True):
+        return block(stored, rows=rows).compile(check_rows=check_rows).run(["stored"])["stored"]
 
-    assert plan.run(["stored"], {"rows": GOOD})["stored"].equals(GOOD)
+    assert run(GOOD).equals(GOOD)
     for rows, message in (
         (GOOD.drop("speed_1"), "stored breaks its contract: no column 'speed_1'; there are"),
         (GOOD.cast({"speed_1": pl.Int64}), "stored breaks its contract: 'speed_1' is Int64, not Float64"),
@@ -354,11 +406,11 @@ def test_real_tables_are_checked_against_the_contract():
         (GOOD.vstack(GOOD[:1]), r"stored breaks its contract: 1 rows repeat another's \['vid', 'known_at'\]"),
     ):
         with pytest.raises(ContractError, match=message):
-            plan.run(["stored"], {"rows": rows})
+            run(rows)
     # Only the check of the rows is off.
-    assert live.run(["stored"], {"rows": GOOD.vstack(GOOD[:1])})["stored"].height == 3
+    assert run(GOOD.vstack(GOOD[:1]), check_rows=False).height == 3
     with pytest.raises(ContractError, match="no column 'speed_1'"):
-        live.run(["stored"], {"rows": GOOD.drop("speed_1")})
+        run(GOOD.drop("speed_1"), check_rows=False)
 
 
 @pytest.mark.parametrize("table", [GOOD, GOOD.lazy()], ids=["DataFrame", "LazyFrame"])

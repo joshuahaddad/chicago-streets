@@ -15,6 +15,9 @@ Data, features and models should be blocks: `DATA + FEATURE + MODEL` is a pipeli
 @contract(
     key=("vid", "stpid", "made_at"),
     columns={"vid": pl.String, "stpid": pl.String, "made_at": TIME, "eta_s": pl.Float64},
+    needs={
+        "joined": Need(key=("vid", "stpid", "made_at"), columns={"recent_fps": pl.Float64, "route_fps": pl.Float64})
+    },
 )
 def eta(joined: pl.LazyFrame, feet: float = 1200.0) -> pl.LazyFrame:
     speed = pl.coalesce("recent_fps", "route_fps")
@@ -64,11 +67,12 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 - **An argument with a setting or a default is never wired.** In plain Hamilton, every step with a parameter `n` shares one `n`, which would couple blocks that know nothing of each other.
 - **A setting isn't shown or logged.** Hamilton logs the inputs of a step that fails, so a database's URL is bound to its block and isn't given at run time.
 
-**Compiling checks everything that can be known without data**, and gives a plan or raises `ContractError`. It checks the names, then runs each step's body on empty tables of the contracts it reads.
+**Compiling checks everything that can be known without data**, and gives a plan or raises `ContractError`. It checks the names, then what each step needs against the contracts it reads, then runs its body on empty tables.
 
-- **Polars works out columns and types**, so a step doesn't list what it reads. The empty tables are collected, not only resolved: some type errors, such as text > number, appear only then.
+- **`needs` declares what a step reads of each table**: columns, with a key if it needs one, or a whole contract. It is required, so two blocks are compared by their contracts alone, and what a new source must supply is written on the steps that read it.
+- **A step is given only the columns that it needs**, when it compiles and when it runs. So a body that reads a column it doesn't declare is an error.
+- **Polars works out columns and types** on the empty tables, which checks a body against its own contract. They are collected, not only resolved: some type errors, such as text > number, appear only then.
 - **A step that reads no other step isn't run.** It is a data source, or a stored feature.
-- **`needs` declares what a step needs of an input**: a key, columns, or a whole contract. A key can't be worked out from a body.
 - **`trusted` marks a step whose body can't run on empty tables**, such as a call to a model, or one that reads data as well as other steps. Compiling takes its contract's word.
 
 **A contract says what a table is, and nothing of how it is made.** `Contract` is a key and columns. `Feature` is one with a `max_age`, which is what lets it be joined to asks. What a step needs to make its table right (`reach`, `needs`, `trusted`) is in its `Declaration`, beside the contract. How a batch feature is stored is known only to `features/batch/table.py`. One decorator, `contract`, still declares it all.
@@ -109,7 +113,8 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 ## Tradeoffs
 
-- **A trusted step is only as good as its contract** until it runs. If it doesn't declare `needs`, a column it misspells is found at run time.
+- **A trusted step is only as good as its contract** until it runs: a column that its body reads and its `needs` don't name is found at run time.
+- **The columns a step reads are written twice**, in its `needs` and its body. Compiling keeps the two the same, except that a column declared and never read isn't found.
 - **A pull that also reads another step must be marked `trusted`**, or compiling would run it on an empty table. A test compiles every source and feature with a database that isn't there, so one that isn't marked fails it.
 - **What is in the data is only known at run time**: rows, duplicates, nulls. Nulls aren't checked at all.
 - **Each step's table is collected**, so polars doesn't optimise across steps. That is what makes one place to check and count.

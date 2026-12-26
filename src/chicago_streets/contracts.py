@@ -61,19 +61,29 @@ class Feature(Contract):
 
 @dataclass(frozen=True, kw_only=True)
 class Need:
-    """What a step needs of one input table: a key, some columns, or that it has exactly this contract."""
+    """What a step needs of one input table: the columns it reads, or that it has exactly this contract.
+
+    With a `key`, that is what a row must describe, and the step reads its columns too. A step is given only the
+    columns that it needs.
+    """
 
     key: tuple[str, ...] | None = None
     columns: Columns = field(default_factory=dict[str, pl.DataType | type[pl.DataType]])
     contract: Contract | None = None
+
+    @property
+    def names(self) -> list[str]:
+        """The columns that the step is given."""
+        return [*dict.fromkeys((*(self.key or ()), *self.columns, *(self.contract.columns if self.contract else ())))]
 
 
 @dataclass(frozen=True, kw_only=True)
 class Declaration:
     """What `contract` says of a function: the table it returns, and what it needs to make it right.
 
-    `reach` is how long before a row its inputs must start. `needs` is by parameter. `trusted` is for a step that
-    can't run on empty tables, or that reads data as well as other steps: its contract is checked only when it runs.
+    `reach` is how long before a row its inputs must start. `needs` is by parameter, one for each table
+    it reads. `trusted` is for a step that can't run on empty tables, or that reads data as well as other steps: its
+    contract is checked only when it runs.
     """
 
     contract: Contract

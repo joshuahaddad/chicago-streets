@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import polars as pl
 
-from chicago_streets.contracts import contract
+from chicago_streets.contracts import Need, contract
 from chicago_streets.datasets.pings import MAX_LAG, RUN, TERMINAL_FT
 
 WINDOW = timedelta(minutes=10)
@@ -18,6 +18,19 @@ WINDOW = timedelta(minutes=10)
     columns={"vid": pl.String, "recent_fps": pl.Float64, "known_at": pl.Datetime("us")},
     max_age=WINDOW,
     reach=WINDOW + MAX_LAG,
+    needs={
+        "pings": Need(
+            columns={
+                "vid": pl.String,
+                "stsd": pl.Date,
+                "stst": pl.Int32,
+                "pid": pl.Int32,
+                "pdist": pl.Int32,
+                "tmstmp": pl.Datetime("us"),
+                "known_at": pl.Datetime("us"),
+            }
+        )
+    },
 )
 def recent_speed(pings: pl.LazyFrame) -> pl.LazyFrame:
     """One row a ping: the speed from the first to the last ping of the run in the 10 minutes up to it.
