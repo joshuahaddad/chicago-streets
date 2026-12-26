@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import polars as pl
 import pytest
+from hamilton.function_modifiers import check_output, config, parameterize, pipe_output, step, tag, value
 
 from chicago_streets.contracts import ContractError, contract, contract_of
 from chicago_streets.pipeline import block
@@ -194,6 +195,32 @@ def test_an_input_of_another_python_type_is_found_too():
         (SOURCE + SPEED + block(takes_a_number)).compile(GIVEN)
 
 
+def first_row(rows: pl.LazyFrame) -> pl.LazyFrame:
+    return rows.head(1)
+
+
+@pytest.mark.parametrize(
+    "decorator",
+    [
+        check_output(importance="fail"),
+        pipe_output(step(first_row)),
+        parameterize(copy={"n": value(2)}),
+        config.when(city="chicago"),
+        tag(team="buses"),
+    ],
+    ids=lambda decorator: type(decorator).__name__,
+)
+@pytest.mark.parametrize("contract_first", [True, False])
+def test_a_function_with_a_hamilton_decorator_is_not_a_step(decorator, contract_first):
+    def decorated(n: int = 1) -> pl.LazyFrame:
+        return pl.LazyFrame({"vid": ["1"]})
+
+    promise = contract(key=("vid",), columns={"vid": pl.String})
+    function = decorator(promise(decorated)) if contract_first else promise(decorator(decorated))
+    with pytest.raises(ContractError, match="decorated has a Hamilton decorator, which a pipeline would ignore"):
+        block(function)
+
+
 # Running
 
 
@@ -238,6 +265,61 @@ def test_real_tables_are_checked_against_the_contract():
     assert live.run(["stored"], {"rows": GOOD.vstack(GOOD[:1])})["stored"].height == 3
     with pytest.raises(ContractError, match="no column 'speed_1'"):
         live.run(["stored"], {"rows": GOOD.drop("speed_1")})
+
+
+@pytest.mark.parametrize("table", [GOOD, GOOD.lazy()], ids=["DataFrame", "LazyFrame"])
+def test_an_override_is_used_in_place_of_its_step_and_the_steps_only_it_needs(table):
+    seen = []
+    pipeline = SOURCE + SPEED + ETA
+    plan = pipeline.compile(GIVEN, after=lambda function, name, rows: seen.append(name))
+
+    tables = plan.run(["speed", "eta"], overrides={"speed": table})
+
+    assert tables["speed"].equals(GOOD) and etas(tables["eta"]) == {"1": 600.0}
+    assert seen == ["eta"] and PULLS == []
+
+
+def test_an_overridden_table_is_checked_as_its_steps_own_is_before_any_step_runs():
+    # `other` still reads the source, so a run that started would pull.
+    pipeline = SOURCE + SPEED + SPEED.wire(speed="other")
+    plan, live = (pipeline.compile(GIVEN, check_rows=check) for check in (True, False))
+
+    for table, message in (
+        (GOOD.drop("speed_1"), "can't override 'speed': speed breaks its contract: no column 'speed_1'; there are"),
+        (GOOD.cast({"speed_1": pl.Int64}), "'speed_1' is Int64, not Float64"),
+        (GOOD.with_columns(x=1), r"it doesn't name the columns \['x'\]"),
+        (GOOD.vstack(GOOD[:1]), r"1 rows repeat another's \['vid', 'known_at'\]"),
+    ):
+        with pytest.raises(ContractError, match=message):
+            plan.run(["other", "speed"], GIVEN, overrides={"speed": table})
+    assert PULLS == []
+    repeated = GOOD.vstack(GOOD[:1])
+    assert live.run(["speed"], overrides={"speed": repeated})["speed"].height == 3
+
+
+UNUSABLE = {
+    "an override no step makes": (
+        {"overrides": {"sped": GOOD}},
+        "no step makes 'sped'; did you mean 'speed'?",
+    ),
+    "a given table that a step makes": (
+        {"given": {**GIVEN, "speed": GOOD}},
+        "'speed' is given, and speed makes it; to replace it, pass it in overrides",
+    ),
+    "a given name that no step reads": (
+        {"given": {**GIVEN, "urls": "postgresql://unused"}},
+        "'urls' is given, and no step reads it; did you mean 'url'?",
+    ),
+}
+
+
+@pytest.mark.parametrize(("arguments", "message"), UNUSABLE.values(), ids=UNUSABLE)
+def test_a_table_or_value_that_would_be_ignored_is_refused_before_any_step_runs(arguments, message):
+    plan = (SOURCE + SPEED + ETA).compile(GIVEN)
+    with pytest.raises(ContractError) as error:
+        plan.run(["eta"], **{"given": GIVEN, **arguments})
+    assert str(error.value) == message
+    assert PULLS == []
 
 
 def test_a_setting_is_not_shown_or_logged_when_its_step_fails(caplog):

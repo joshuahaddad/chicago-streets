@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 
 import polars as pl
 from hamilton import ad_hoc_utils, driver
+from hamilton.function_modifiers.base import NodeTransformLifecycle
 
 from chicago_streets.contracts import (
     Contract,
@@ -112,7 +113,7 @@ class Block:
             check_wiring(step, steps, given)
         self.ordered()  # Hamilton would follow a circle round for ever.
         graph = build([hamilton_function(step, after, check_rows) for step in self.steps])
-        return Plan(steps=steps, graph=graph)
+        return Plan(steps=steps, graph=graph, check_rows=check_rows)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -121,13 +122,32 @@ class Plan:
 
     steps: Mapping[str, Step]
     graph: driver.Driver
+    check_rows: bool
 
-    def run(self, outputs: Iterable[str], given: Mapping[str, object] | None = None) -> dict[str, pl.DataFrame]:
-        """The tables named by `outputs`. Only the steps they need are run."""
-        outputs = list(outputs)
-        check_made(outputs, self.steps)
-        tables = self.graph.execute([*outputs], inputs=dict(given or {}))
+    def run(
+        self,
+        outputs: Iterable[str],
+        given: Mapping[str, object] | None = None,
+        *,
+        overrides: Mapping[str, pl.DataFrame | pl.LazyFrame] | None = None,
+    ) -> dict[str, pl.DataFrame]:
+        """The tables named by `outputs`. Only the steps they need are run.
+
+        `overrides` has a table to use in place of running a step, by the step's output. It is checked as the step's
+        own table would be, and `after` isn't called for it.
+        """
+        outputs, given, overrides = list(outputs), given or {}, overrides or {}
+        check_made([*outputs, *overrides], self.steps)
+        check_read(given, self.steps)
+        replaced = {name: self.replacement(name, table) for name, table in overrides.items()}
+        tables = self.graph.execute([*outputs], inputs=dict(given), overrides=replaced)
         return {name: tables[name].collect() for name in outputs}
+
+    def replacement(self, name: str, table: pl.DataFrame | pl.LazyFrame) -> pl.LazyFrame:
+        try:
+            return checked(self.steps[name], table, self.check_rows).lazy()
+        except ContractError as error:
+            raise ContractError(f"can't override {name!r}: {error}") from None
 
 
 def block(*functions: Function, **settings: object) -> Block:
@@ -147,8 +167,16 @@ def make_step(function: Function, settings: Mapping[str, object]) -> Step:
     declared = declaration_of(function, settings)
     if declared is None:
         raise ContractError(f"{function.__name__} has no contract, so it can't be a step")
+    if decorated_by_hamilton(function):
+        raise ContractError(f"{function.__name__} has a Hamilton decorator, which a pipeline would ignore")
     inputs = {name: name for name, p in parameters.items() if name not in settings and p.default is p.empty}
     return Step(function=function, declared=declared, settings=settings, inputs=inputs, output=function.__name__)
+
+
+def decorated_by_hamilton(function: Function) -> bool:
+    """Hamilton's decorators only add themselves to a list on the function, one list for each kind of decorator."""
+    lists = [value for value in vars(function).values() if isinstance(value, list)]
+    return any(isinstance(item, NodeTransformLifecycle) for items in lists for item in items)
 
 
 def merge(steps: Iterable[Step]) -> tuple[Step, ...]:
@@ -194,6 +222,15 @@ def check_made(outputs: Iterable[str], steps: Mapping[str, Step]) -> None:
             raise ContractError(f"no step makes {name!r}{closest(name, steps)}")
 
 
+def check_read(given: Iterable[str], steps: Mapping[str, Step]) -> None:
+    read = {name for step in steps.values() for name in step.inputs.values()}
+    for name in given:
+        if name in steps:
+            raise ContractError(f"{name!r} is given, and {steps[name]} makes it; to replace it, pass it in overrides")
+        if name not in read:
+            raise ContractError(f"{name!r} is given, and no step reads it{closest(name, read - steps.keys())}")
+
+
 def check_wiring(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:
     if step.output in given:
         raise ContractError(f"{step.output!r} is given, and {step} makes it too")
@@ -202,6 +239,15 @@ def check_wiring(step: Step, steps: Mapping[str, Step], given: Mapping[str, obje
         if name not in names:
             others = names - {step.output}
             raise ContractError(f"{step} needs {name!r}, which no step makes and isn't given{closest(name, others)}")
+
+
+def checked(step: Step, table: pl.DataFrame | pl.LazyFrame, check_rows: bool) -> pl.DataFrame:
+    """The step's table, collected, once it has kept to the step's contract."""
+    rows = table.lazy().collect()
+    check_promise(step, rows)
+    if check_rows:
+        check_unique(step, rows)
+    return rows
 
 
 def check_promise(step: Step, rows: pl.DataFrame) -> None:
@@ -223,10 +269,7 @@ def hamilton_function(step: Step, after: After | None, check_rows: bool) -> Func
 
     def call(**values: object) -> pl.LazyFrame:
         inputs = {parameter: values[name] for parameter, name in step.inputs.items()}
-        rows = step.function(**step.settings, **inputs).lazy().collect()
-        check_promise(step, rows)
-        if check_rows:
-            check_unique(step, rows)
+        rows = checked(step, step.function(**step.settings, **inputs), check_rows)
         if after:
             after(step.function, step.output, rows)
         return rows.lazy()

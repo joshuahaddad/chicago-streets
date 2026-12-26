@@ -77,6 +77,10 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 **Every step of a run passes through one function.** It makes the table, checks its columns and types, checks that its key and `known_at` are unique, and calls one hook with the step, its output's name and the table. The uniqueness check can be turned off. Row counts and checkpoints are hooks.
 
+**A run can be handed a step's table.** `plan.run(outputs, given, overrides={"pings": table})` uses the table in place of running the step, and doesn't run a step that only the replaced one needed. So one saved pull can feed many experiments. The table is checked against the step's contract before any step runs, and the hook isn't called for it.
+
+**Nothing handed to a run is ignored.** An override that no step makes is an error, and so is a given name that no step reads. A function with a Hamilton decorator can't be a step, because Hamilton is handed a function made from it and never sees the decorator.
+
 **A Dagster asset runs a plan.** A batch feature's asset is the step that makes a service day's rows and the sources it needs (`Block.only`), so those rows are checked before they are stored, and a source it doesn't read can't break it. The asset is the table, not the steps: Dagster keeps schedules, retries and history.
 
 **Hamilton owns the graph**: which steps an output needs, their order, and running a shared step once. `pipeline.py` is only the wiring and the checks. `contracts`, `pipeline`, `join` and `asks` each import only the ones before it, and none imports a source or a feature.
