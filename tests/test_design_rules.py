@@ -337,7 +337,7 @@ def imported_steps(source):
 
 
 def test_steps_import_no_other_step():
-    # Sources and features meet in `join`, on contracts, so either can be swapped without the other knowing.
+    # Sources and features meet in a pipeline, on contracts, so either can be swapped without the other knowing.
     bad = [
         f"{path.relative_to(REPO)}:{line} {name}"
         for package in ("datasets", "features")
@@ -364,6 +364,17 @@ from ..features import recent_speed
         (6, "chicago_streets.datasets.pings"),
         (7, "chicago_streets.features.recent_speed"),
     ]
+
+
+# Each imports only the ones before it, so none knows a source, a feature or what runs a pipeline.
+LAYERS = ["errors", "contracts", "pipeline"]
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+def test_a_layer_imports_only_the_ones_before_it(layer):
+    before = {f"chicago_streets.{name}" for name in LAYERS[: LAYERS.index(layer)]}
+    ours = {name for _, name in imports((PACKAGE / f"{layer}.py").read_text()) if name.startswith("chicago_streets")}
+    assert {name.rpartition(".")[0] for name in ours} <= before
 
 
 def loaded_after(code):
