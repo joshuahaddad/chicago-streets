@@ -1,16 +1,18 @@
 """Batch features' tables: adding a service day, and reading them back as features."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from datetime import date, datetime, time, timedelta
 
 import polars as pl
 import psycopg
 from psycopg import sql
 
-from chicago_streets.contracts import contract, contract_of
+from chicago_streets.contracts import ContractError, Function, contract, contract_of
 from chicago_streets.ingest.gtfs.schedule import stop_time_utc
 
 CHICAGO = "America/Chicago"
+# Where `stored` keeps, on a feature, the step that makes its rows.
+BUILD = "__build__"
 # Chicago time, the morning after the service day.
 BUILT_AT = time(7, 30)
 # The extra hour is for the night the clocks go back.
@@ -31,18 +33,18 @@ def identifiers(names: Iterable[str]) -> sql.Composed:
     return sql.SQL(", ").join(map(sql.Identifier, names))
 
 
-def stored(table: str, build: Callable[..., pl.LazyFrame], *, max_age: timedelta) -> Callable[..., pl.LazyFrame]:
+def stored(table: str, build: Function, *, max_age: timedelta) -> Function:
     """The feature that reads back the rows `build` makes for each service day."""
     day = contract_of(build)
     if day is None:
-        raise ValueError(f"{build.__name__} has no contract, so its rows can't be stored")
+        raise ContractError(f"{build.__name__} has no contract, so its rows can't be stored")
     key = tuple(name for name in day.key if name != "stsd")
     columns = {name: kind for name, kind in day.columns.items() if name != "stsd"}
     select = sql.SQL("SELECT {} FROM {} WHERE known_at >= $1 AND known_at <= $2")
     query = select.format(identifiers(day.columns), sql.Identifier(table)).as_string()
 
     # `reach`: far enough to see the newer day that a rebuilt one is behind.
-    @contract(key=key, columns=columns, max_age=max_age, reach=max_age, build=build)
+    @contract(key=key, columns=columns, max_age=max_age, reach=max_age)
     def feature(database_url: str, start: datetime, end: datetime) -> pl.LazyFrame:
         parameters = (start, end)
         rows = pl.read_database_uri(query, database_url, engine="adbc", execute_options={"parameters": parameters})
@@ -50,7 +52,13 @@ def stored(table: str, build: Callable[..., pl.LazyFrame], *, max_age: timedelta
 
     feature.__name__ = feature.__qualname__ = table
     feature.__module__, feature.__doc__ = build.__module__, build.__doc__
+    setattr(feature, BUILD, build)
     return feature
+
+
+def build_of(feature: Function) -> Function | None:
+    """The step that makes a stored feature's rows, or None when the feature isn't stored."""
+    return getattr(feature, BUILD, None)
 
 
 def newest_day(rows: pl.LazyFrame, key: tuple[str, ...], max_age: timedelta) -> pl.LazyFrame:

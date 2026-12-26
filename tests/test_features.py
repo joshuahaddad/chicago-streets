@@ -14,11 +14,20 @@ from hamilton import ad_hoc_utils, driver
 from polars.testing import assert_frame_equal
 
 from chicago_streets import datasets, features
-from chicago_streets.contracts import Contract, contract, contract_of, contracted
+from chicago_streets.contracts import (
+    TIME,
+    Contract,
+    ContractError,
+    Feature,
+    contract,
+    contract_of,
+    contracted,
+    declaration_of,
+)
 from chicago_streets.datasets.pings import pings
 from chicago_streets.features.batch import table
 from chicago_streets.features.batch.route_speed import route_speed, route_speed_day
-from chicago_streets.features.batch.table import REACH, add_day, newest_day, span
+from chicago_streets.features.batch.table import REACH, add_day, build_of, newest_day, span
 from chicago_streets.features.streaming.recent_speed import recent_speed
 from chicago_streets.ingest.bus_tracker import writer
 from chicago_streets.join import as_of, with_features
@@ -79,7 +88,7 @@ INPUTS = {
     "stsd": DAY,
 }
 FEATURES = contracted(features)
-STORED = [feature for feature in FEATURES if contract_of(feature).build]
+STORED = [feature for feature in FEATURES if build_of(feature)]
 WORKED_OUT = [step for step in FEATURES if step not in STORED]
 
 
@@ -87,8 +96,7 @@ def test_the_features_are_found_one_a_module():
     assert {recent_speed, route_speed_day, route_speed} <= set(FEATURES)
     found = pkgutil.walk_packages(features.__path__, f"{features.__name__}.")
     modules = [info.name for info in found if not info.ispkg and info.name != table.__name__]
-    # A module can also have a step that isn't a feature: it has no `max_age`.
-    assert sorted(step.__module__ for step in FEATURES if contract_of(step).max_age) == sorted(modules)
+    assert sorted(step.__module__ for step in FEATURES if isinstance(contract_of(step), Feature)) == sorted(modules)
 
 
 @pytest.mark.parametrize("step", FEATURES, ids=lambda step: step.__name__)
@@ -97,17 +105,17 @@ def test_a_step_has_the_name_its_module_gives_it(step):
 
 
 @pytest.mark.parametrize("step", [*datasets.sources(), *FEATURES], ids=lambda step: step.__name__)
-def test_a_contract_has_a_key_values_and_known_at(step):
+def test_a_source_or_feature_has_a_key_values_and_known_at(step):
     promised = contract_of(step)
     assert promised.key
-    assert promised.columns["known_at"] == pl.Datetime("us")
+    assert promised.columns["known_at"] == TIME
     assert {*promised.key, "known_at"} < promised.columns.keys()
 
 
 @pytest.mark.parametrize("feature", WORKED_OUT, ids=lambda feature: feature.__name__)
 def test_a_row_is_right_when_its_inputs_start_its_reach_before_it(feature):
     rows = rows_of(feature)
-    everything, reach = rows(pl.lit(True)), contract_of(feature).reach
+    everything, reach = rows(pl.lit(True)), declaration_of(feature).reach
     for t in everything["known_at"].unique():
         then = pl.col("known_at") == t
         assert_frame_equal(
@@ -140,12 +148,26 @@ def test_the_rows_known_at_a_time_are_the_same_without_the_inputs_known_after_it
         assert_frame_equal(rows(known).filter(known), everything.filter(known), check_row_order=False)
 
 
+# Contracts
+
+
+def test_a_key_that_is_not_a_column_is_an_error():
+    with pytest.raises(ContractError, match=r"its key has \['rt'\], which its columns don't"):
+        Contract(key=("rt",), columns=pl.Schema({"vid": pl.String}))
+
+
+@pytest.mark.parametrize("known_at", [{}, {"known_at": pl.Datetime("ms")}])
+def test_a_feature_with_no_known_at_to_join_on_is_an_error(known_at):
+    with pytest.raises(ContractError, match="it has a max_age, so it needs a column 'known_at'"):
+        Feature(key=("vid",), columns=pl.Schema({"vid": pl.String, **known_at}), max_age=timedelta(1))
+
+
 # as_of
 
 
 def test_an_ask_gets_the_newest_row_known_by_then_and_null_when_there_is_none_or_it_is_too_old():
     columns = {"vid": pl.String, "x": pl.Int64, "known_at": pl.Datetime("us")}
-    promised = Contract(key=("vid",), columns=pl.Schema(columns), max_age=timedelta(minutes=10))
+    promised = Feature(key=("vid",), columns=pl.Schema(columns), max_age=timedelta(minutes=10))
     rows = pl.LazyFrame({"vid": ["1", "1", "2"], "x": [2, 1, 9], "known_at": [at(5), at(1), at(1)]})
     asks = pl.DataFrame({"vid": ["1"] * 5, "made_at": [at(16), at(5), at(4), at(0), at(15)], "n": range(5)})
 

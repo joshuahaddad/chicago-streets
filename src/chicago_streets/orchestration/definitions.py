@@ -12,21 +12,19 @@ schedule run it each morning before the tables are built, so `run_trip` matches 
 The code server is started with `-m chicago_streets.orchestration.definitions`.
 """
 
-from collections.abc import Callable
 from datetime import date
 from inspect import signature
 from pathlib import Path
 from typing import Any
 
 import dagster as dg
-import polars as pl
 import psycopg
 
 from chicago_streets import datasets
-from chicago_streets.contracts import contract_of, contracted
+from chicago_streets.contracts import Function, contracted
 from chicago_streets.database.connection import DATABASE_URL_VARIABLE, connect
 from chicago_streets.features import batch
-from chicago_streets.features.batch.table import BUILT_AT, CHICAGO, add_day, span
+from chicago_streets.features.batch.table import BUILT_AT, CHICAGO, add_day, build_of, span
 from chicago_streets.ingest.gtfs import fetch
 from chicago_streets.ingest.gtfs.errors import GtfsFeedError, GtfsFeedRefused, GtfsFetchError
 from chicago_streets.ingest.utils import utc_now
@@ -107,7 +105,7 @@ def run_trip(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.Materi
     return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
 
 
-def feature_asset(feature: Callable[..., object], build: Callable[..., pl.LazyFrame]) -> dg.AssetsDefinition:
+def feature_asset(feature: Function, build: Function) -> dg.AssetsDefinition:
     @dg.asset(
         name=feature.__name__,
         description=feature.__doc__,
@@ -129,11 +127,7 @@ def feature_asset(feature: Callable[..., object], build: Callable[..., pl.LazyFr
     return table
 
 
-FEATURES = [
-    feature_asset(feature, promised.build)
-    for feature in contracted(batch)
-    if (promised := contract_of(feature)) and promised.build
-]
+FEATURES = [feature_asset(feature, build) for feature in contracted(batch) if (build := build_of(feature))]
 ASSETS = [asset for asset in dg.load_assets_from_current_module() if isinstance(asset, dg.AssetsDefinition)]
 TABLES = [asset for asset in ASSETS if asset.partitions_def == service_days]
 # One job a table, named `<asset>_daily`, so a day of one table is built without the other.
