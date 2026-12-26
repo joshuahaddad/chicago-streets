@@ -13,3 +13,4 @@ dist/
 .claude/worktrees/
 .claude/settings.local.json
 .lavish/
+node_modules/
