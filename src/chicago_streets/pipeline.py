@@ -1,12 +1,19 @@
-"""Pipelines made of blocks, composed with `+`.
+"""Pipelines made of blocks: composed with `+`, checked by `Block.compile` before any data is read, then run.
 
 A step's parameter is wired to the step of that name, whichever block it is in, or to the name `Block.wire` gives
-it.
+it. Hamilton owns the graph: which steps an output needs, their order, and running each once.
 """
 
+import graphlib
 import inspect
-from collections.abc import Iterable, Mapping
+import sys
+import typing
+from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+
+import polars as pl
+from hamilton import ad_hoc_utils, driver
+from hamilton.function_modifiers.base import NodeTransformLifecycle
 
 from chicago_streets.contracts import (
     Contract,
@@ -15,7 +22,11 @@ from chicago_streets.contracts import (
     Function,
     closest,
     declaration_of,
+    mismatch,
 )
+
+# Called after each step of a run with its function, its output's name and the table it made.
+type After = Callable[[Function, str, pl.DataFrame], None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,13 +80,74 @@ class Block:
         """The steps that these outputs need."""
         steps = by_output(self.steps)
         check_made(outputs, steps)
-        needed, left = set[str](), [*outputs]
-        while left:
-            name = left.pop()
-            if name in steps and name not in needed:
-                needed.add(name)
-                left.extend(steps[name].inputs.values())
-        return Block(steps=tuple(step for step in self.steps if step.output in needed))
+        names = needed(outputs, steps)
+        return Block(steps=tuple(step for step in self.steps if step.output in names))
+
+    def ordered(self) -> tuple[Step, ...]:
+        """The steps, each after the ones it reads."""
+        steps = by_output(self.steps)
+        reads = {name: step.inputs.values() for name, step in steps.items()}
+        try:
+            names = [*graphlib.TopologicalSorter(reads).static_order()]
+        except graphlib.CycleError as error:
+            raise ContractError(f"steps need each other in a circle: {' -> '.join(error.args[1])}") from None
+        return tuple(steps[name] for name in names if name in steps)
+
+    def compile(
+        self, given: Mapping[str, object] | None = None, *, after: After | None = None, check_rows: bool = True
+    ) -> "Plan":
+        """Check the whole pipeline without reading data, and give the plan that runs it.
+
+        `given` has an example of each input that `Plan.run` will be handed.
+
+        A run checks each output against its contract, `check_rows` its rows too, then calls `after`.
+        """
+        given = given or {}
+        steps = by_output(self.steps)
+        for step in self.steps:
+            check_wiring(step, steps, given)
+        self.ordered()  # Hamilton would follow a circle round for ever.
+        graph = build([hamilton_function(step, after, check_rows) for step in self.steps])
+        return Plan(steps=steps, graph=graph, check_rows=check_rows)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Plan:
+    """A pipeline that passed its checks."""
+
+    steps: Mapping[str, Step]
+    graph: driver.Driver
+    check_rows: bool
+
+    def run(
+        self,
+        outputs: Iterable[str],
+        given: Mapping[str, object] | None = None,
+        *,
+        overrides: Mapping[str, pl.DataFrame | pl.LazyFrame] | None = None,
+    ) -> dict[str, pl.DataFrame]:
+        """The tables named by `outputs`. Only the steps they need are run.
+
+        `overrides` has a table to use in place of running a step, by the step's output. It is checked as the step's
+        own table would be, and `after` isn't called for it. One that the outputs don't need, given the others, is an
+        error.
+        """
+        outputs, given, overrides = list(outputs), given or {}, overrides or {}
+        check_made([*outputs, *overrides], self.steps)
+        check_read(given, self.steps)
+        used = needed(outputs, self.steps, overrides)
+        for name in overrides:
+            if name not in used:
+                raise ContractError(f"{name!r} is overridden, and the outputs {outputs} don't need it")
+        replaced = {name: self.replacement(name, table) for name, table in overrides.items()}
+        tables = self.graph.execute([*outputs], inputs=dict(given), overrides=replaced)
+        return {name: tables[name].collect() for name in outputs}
+
+    def replacement(self, name: str, table: pl.DataFrame | pl.LazyFrame) -> pl.LazyFrame:
+        try:
+            return checked(self.steps[name], table, self.check_rows).lazy()
+        except ContractError as error:
+            raise ContractError(f"can't override {name!r}: {error}") from None
 
 
 def block(*functions: Function, **settings: object) -> Block:
@@ -95,8 +167,16 @@ def make_step(function: Function, settings: Mapping[str, object]) -> Step:
     declared = declaration_of(function, settings)
     if declared is None:
         raise ContractError(f"{function.__name__} has no contract, so it can't be a step")
+    if decorated_by_hamilton(function):
+        raise ContractError(f"{function.__name__} has a Hamilton decorator, which a pipeline would ignore")
     inputs = {name: name for name, p in parameters.items() if name not in settings and p.default is p.empty}
     return Step(function=function, declared=declared, settings=settings, inputs=inputs, output=function.__name__)
+
+
+def decorated_by_hamilton(function: Function) -> bool:
+    """Hamilton's decorators only add themselves to a list on the function, one list for each kind of decorator."""
+    lists = [value for value in vars(function).values() if isinstance(value, list)]
+    return any(isinstance(item, NodeTransformLifecycle) for items in lists for item in items)
 
 
 def merge(steps: Iterable[Step]) -> tuple[Step, ...]:
@@ -136,7 +216,94 @@ def by_output(steps: Iterable[Step]) -> dict[str, Step]:
     return makers
 
 
+def needed(outputs: Iterable[str], steps: Mapping[str, Step], overrides: Container[str] = ()) -> set[str]:
+    """These outputs and those of the steps they need. An overridden step needs no other."""
+    names, left = set[str](), [*outputs]
+    while left:
+        name = left.pop()
+        if name in steps and name not in names:
+            names.add(name)
+            if name not in overrides:
+                left.extend(steps[name].inputs.values())
+    return names
+
+
 def check_made(outputs: Iterable[str], steps: Mapping[str, Step]) -> None:
     for name in outputs:
         if name not in steps:
             raise ContractError(f"no step makes {name!r}{closest(name, steps)}")
+
+
+def check_read(given: Iterable[str], steps: Mapping[str, Step]) -> None:
+    read = {name for step in steps.values() for name in step.inputs.values()}
+    for name in given:
+        if name in steps:
+            raise ContractError(f"{name!r} is given, and {steps[name]} makes it; to replace it, pass it in overrides")
+        if name not in read:
+            raise ContractError(f"{name!r} is given, and no step reads it{closest(name, read - steps.keys())}")
+
+
+def check_wiring(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:
+    if step.output in given:
+        raise ContractError(f"{step.output!r} is given, and {step} makes it too")
+    names = {*steps, *given}
+    for name in step.inputs.values():
+        if name not in names:
+            others = names - {step.output}
+            raise ContractError(f"{step} needs {name!r}, which no step makes and isn't given{closest(name, others)}")
+
+
+def checked(step: Step, table: pl.DataFrame | pl.LazyFrame, check_rows: bool) -> pl.DataFrame:
+    """The step's table, collected, once it has kept to the step's contract."""
+    rows = table.lazy().collect()
+    check_promise(step, rows)
+    if check_rows:
+        check_unique(step, rows)
+    return rows
+
+
+def check_promise(step: Step, rows: pl.DataFrame) -> None:
+    promised = step.contract.columns
+    if wrong := mismatch(rows.schema, promised):
+        raise ContractError(f"{step} breaks its contract: {wrong}")
+    if extra := rows.schema.keys() - promised.keys():
+        raise ContractError(f"{step} breaks its contract: it doesn't name the columns {sorted(extra)}")
+
+
+def check_unique(step: Step, rows: pl.DataFrame) -> None:
+    row = [name for name in rows.columns if name in (*step.contract.key, "known_at")]
+    if repeated := rows.height - rows.n_unique(row):
+        raise ContractError(f"{step} breaks its contract: {repeated} rows repeat another's {row}")
+
+
+def hamilton_function(step: Step, after: After | None, check_rows: bool) -> Function:
+    """The step as Hamilton reads it: named by its output, with a parameter for each input it is wired to."""
+
+    def call(**values: object) -> pl.LazyFrame:
+        inputs = {parameter: values[name] for parameter, name in step.inputs.items()}
+        rows = checked(step, step.function(**step.settings, **inputs), check_rows)
+        if after:
+            after(step.function, step.output, rows)
+        return rows.lazy()
+
+    types = typing.get_type_hints(step.function)
+    parameters = {
+        name: inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, annotation=types.get(parameter, typing.Any))
+        for parameter, name in step.inputs.items()
+    }
+    call.__name__ = step.output
+    call.__doc__ = step.function.__doc__
+    call.__annotations__ = {name: p.annotation for name, p in parameters.items()} | {"return": pl.LazyFrame}
+    call.__dict__["__signature__"] = inspect.Signature(list(parameters.values()))
+    return call
+
+
+def build(functions: Iterable[Function]) -> driver.Driver:
+    module = ad_hoc_utils.create_temporary_module(*functions)
+    try:
+        return driver.Builder().with_modules(module).build()
+    except ValueError as error:  # A parameter whose Python type isn't its input's.
+        raise ContractError(str(error)) from error
+    finally:
+        # Hamilton finds the module here while it builds, and never again.
+        del sys.modules[module.__name__]

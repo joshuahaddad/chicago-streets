@@ -131,6 +131,16 @@ def closest(name: str, names: Iterable[str]) -> str:
     return f"; did you mean {near[0]!r}?" if near else f"; there are {sorted(names)}"
 
 
+def mismatch(columns: pl.Schema, wanted: Columns) -> str | None:
+    """What is wrong with the first wanted column that is missing or of another type."""
+    for name, dtype in wanted.items():
+        if name not in columns:
+            return f"no column {name!r}{closest(name, columns)}"
+        if columns[name] != dtype:
+            return f"{name!r} is {columns[name]}, not {dtype}"
+    return None
+
+
 def contracted(package: ModuleType) -> list[Function]:
     """Every function with a contract defined in the package's modules, found by importing them all."""
     modules = [

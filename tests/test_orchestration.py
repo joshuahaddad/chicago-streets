@@ -16,8 +16,8 @@ from test_gtfs_schedule import load_tied
 from test_labeller import DAY, PID, fetch, run_positions
 from test_run_trip import ping
 
-from chicago_streets import features
-from chicago_streets.contracts import contracted
+from chicago_streets import datasets, features
+from chicago_streets.contracts import contract, contracted
 from chicago_streets.features.batch.route_speed import route_speed
 from chicago_streets.features.batch.table import BUILT_AT, build_of, span
 from chicago_streets.ingest.gtfs import fetch as gtfs_fetch
@@ -103,6 +103,17 @@ def test_materializing_route_speed_twice_adds_rows_known_from_then_and_with_feat
     assert rows == [(DAY, rt, fps, first), (DAY, rt, fps, again)] and fps > 0
     asks = pl.DataFrame({"rt": rt, "made_at": [first - timedelta(seconds=1), first, again]})
     assert with_features(database, asks, [route_speed])["route_fps"].to_list() == [None, fps, fps]
+
+
+def test_a_source_that_a_feature_does_not_read_cannot_break_its_asset(database, monkeypatch):
+    @contract(key=("hour",), columns={"hour": pl.Int64})
+    def weather(api_key: str) -> pl.LazyFrame:
+        raise AssertionError("a source no step needs was read")
+
+    sources = [*datasets.sources(), weather]
+    monkeypatch.setattr(datasets, "sources", lambda: sources)
+
+    assert materialize(database, asset=TABLES["route_speed"]).success
 
 
 def test_the_tables_are_the_labels_and_every_stored_feature():
