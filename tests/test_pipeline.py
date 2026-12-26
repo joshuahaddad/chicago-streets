@@ -108,10 +108,15 @@ def test_a_block_shows_what_each_step_reads_and_what_it_needs_from_outside():
     assert repr(block()) == "an empty block"
 
 
-@pytest.mark.parametrize("other", [{"feet": 1.0}, {"feet": 1200}, {}], ids=str)
+def test_a_default_and_the_same_value_given_are_one_step():
+    assert block(eta) + block(eta, feet=1200.0) == ETA
+    assert block(eta, feet=1200.0) + block(eta) == ETA
+
+
+@pytest.mark.parametrize("other", [{"feet": 1.0}, {"feet": 1200}], ids=str)
 def test_steps_with_other_settings_are_not_merged(other):
     with pytest.raises(ContractError, match="two steps make 'eta'"):
-        (block(eta, feet=1200.0) + block(eta, **other)).compile()
+        (block(eta) + block(eta, **other)).compile()
 
 
 def test_a_table_as_a_setting_is_alike_only_when_it_is_the_same_one():
