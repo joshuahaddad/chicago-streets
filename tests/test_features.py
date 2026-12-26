@@ -453,9 +453,10 @@ pings_seen = stored("pings_seen", pings_seen_day, max_age=timedelta(days=2))
 
 
 @pytest.mark.parametrize("stsd", [DAY, *CLOCK_CHANGES], ids=str)
-def test_a_simulated_day_is_known_at_0730_from_the_pings_known_by_then(stsd):
+def test_a_simulated_day_is_known_at_0730_from_the_pings_known_by_then(stsd, monkeypatch):
     morning = datetime.combine(stsd + timedelta(days=1), time(7, 30), tzinfo=ZoneInfo("America/Chicago"))
     built = morning.astimezone(UTC).replace(tzinfo=None)
+    monkeypatch.setattr(table, "utc_now", lambda: built)
     pulls = []
 
     @contract(key=("vid", "tmstmp"), columns=SCHEMA)
@@ -483,6 +484,16 @@ def test_a_simulated_day_is_an_error_when_its_source_has_a_range_of_its_own(fixe
     source = block(made_up, **dict.fromkeys(fixed, at(0))).rename({"made_up": "pings"})
     with pytest.raises(ContractError, match=re.escape(f"pings (made_up) has {fixed} set")):
         simulate(pings_seen, source, [DAY])
+
+
+def test_simulating_a_day_before_it_is_due_is_an_error(monkeypatch):
+    @contract(key=("vid", "tmstmp"), columns=SCHEMA)
+    def made_up(start, end):
+        raise AssertionError("it was read")
+
+    monkeypatch.setattr(table, "utc_now", lambda: due(DAY) - timedelta(seconds=1))
+    with pytest.raises(ValueError, match=f"service day {DAY} can't be built before it is due"):
+        simulate(pings_seen, block(made_up).rename({"made_up": "pings"}), [DAY])
 
 
 def test_simulating_a_feature_that_is_not_stored_is_an_error():

@@ -76,6 +76,8 @@ def newest_day(rows: pl.LazyFrame, key: tuple[str, ...], max_age: timedelta) -> 
 def day_rows(build: Function, sources: Block, stsd: date) -> pl.DataFrame:
     """The rows `build` makes for service day `stsd`, from what `sources` knew when the day was due."""
     start, end = span(stsd)
+    if utc_now() < end:
+        raise ValueError(f"service day {stsd} can't be built before it is due, {end} UTC: its pings may not all be in")
     steps = (sources + block(build, stsd=stsd)).only(build.__name__)
     for step in steps.steps:
         if step.function is not build and (fixed := {"start", "end"} & step.settings.keys()):
