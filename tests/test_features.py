@@ -113,6 +113,11 @@ def test_a_source_or_feature_has_a_key_values_and_known_at(step):
     assert {*promised.key, "known_at"} < promised.columns.keys()
 
 
+def test_every_step_fits_the_sources():
+    steps = block(*datasets.sources(), *FEATURES, database_url="postgresql://unused", stsd=DAY)
+    steps.compile({"start": at(0), "end": at(1)})
+
+
 @pytest.mark.parametrize("feature", WORKED_OUT, ids=lambda feature: feature.__name__)
 def test_a_row_is_right_when_its_inputs_start_its_reach_before_it(feature):
     rows = rows_of(feature)

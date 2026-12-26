@@ -6,6 +6,7 @@ it. Hamilton owns the graph: which steps an output needs, their order, and runni
 
 import graphlib
 import inspect
+import re
 import sys
 import typing
 from collections.abc import Callable, Container, Iterable, Mapping
@@ -20,8 +21,10 @@ from chicago_streets.contracts import (
     ContractError,
     Declaration,
     Function,
+    Need,
     closest,
     declaration_of,
+    difference,
     mismatch,
 )
 
@@ -98,7 +101,9 @@ class Block:
     ) -> "Plan":
         """Check the whole pipeline without reading data, and give the plan that runs it.
 
-        `given` has an example of each input that `Plan.run` will be handed.
+        `given` has an example of each input that `Plan.run` will be handed. A step that reads other steps is run on
+        empty tables of their contracts, so polars works out its columns and types. One that reads none is taken for
+        a data source, and isn't run.
 
         A run checks each output against its contract, `check_rows` its rows too, then calls `after`.
         """
@@ -108,6 +113,9 @@ class Block:
             check_wiring(step, steps, given)
         self.ordered()  # Hamilton would follow a circle round for ever.
         graph = build([hamilton_function(step, after, check_rows) for step in self.steps])
+        for step in self.steps:
+            check_needs(step, steps, given)
+            check_body(step, steps, given)
         return Plan(steps=steps, graph=graph, check_rows=check_rows)
 
 
@@ -251,6 +259,56 @@ def check_wiring(step: Step, steps: Mapping[str, Step], given: Mapping[str, obje
         if name not in names:
             others = names - {step.output}
             raise ContractError(f"{step} needs {name!r}, which no step makes and isn't given{closest(name, others)}")
+
+
+def check_needs(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:
+    for parameter, need in step.declared.needs.items():
+        name = step.inputs.get(parameter, "")
+        table = given.get(name)
+        if name in steps:
+            columns = steps[name].contract.columns
+            check_contract(step, need, steps[name])
+        elif not isinstance(table, pl.DataFrame):
+            raise ContractError(f"{step} has a need of {parameter!r}, which isn't a table that is made or given")
+        elif need.key is not None or need.contract is not None:
+            raise ContractError(f"{step} needs a key of {name}, which is given, so it has no contract that names one")
+        else:
+            columns = table.schema
+        if wrong := mismatch(columns, need.columns):
+            raise ContractError(f"{step} can't read {steps.get(name, name)}: {wrong}")
+
+
+def check_contract(step: Step, need: Need, maker: Step) -> None:
+    key = maker.contract.key
+    if need.key is not None and set(need.key) != set(key):
+        raise ContractError(f"{step} needs one {need.key} a row from {maker}, which has one {key} a row")
+    if need.contract is not None and (wrong := difference(maker.contract, need.contract)):
+        raise ContractError(f"{step} was made for another {maker}: {wrong}")
+
+
+def check_body(step: Step, steps: Mapping[str, Step], given: Mapping[str, object]) -> None:
+    sources = {parameter: steps[name] for parameter, name in step.inputs.items() if name in steps}
+    if step.declared.trusted or not sources:
+        return
+    tables = {parameter: pl.LazyFrame(schema=source.contract.columns) for parameter, source in sources.items()}
+    values = {parameter: given[name] for parameter, name in step.inputs.items() if name in given}
+    read = f"{step} can't read {', '.join(map(str, sources.values()))}"
+    try:
+        # Collected, not only resolved: polars finds some wrong types, such as text > number, only when it runs.
+        rows = step.function(**step.settings, **values, **tables).lazy().collect()
+    except pl.exceptions.ColumnNotFoundError as error:
+        name = re.search(r"column:? [\"'](.+?)[\"']", str(error))
+        columns = {column for table in sources.values() for column in table.contract.columns}
+        problem = f"no column {name[1]!r}{closest(name[1], columns)}" if name else first_line(error)
+        raise ContractError(f"{read}: {problem}") from error
+    except Exception as error:
+        raise ContractError(f"{read}: {type(error).__name__}: {first_line(error)}") from error
+    check_promise(step, rows)
+
+
+def first_line(error: Exception) -> str:
+    """The error without the query plan polars adds."""
+    return str(error).partition("\n")[0]
 
 
 def checked(step: Step, table: pl.DataFrame | pl.LazyFrame, check_rows: bool) -> pl.DataFrame:
