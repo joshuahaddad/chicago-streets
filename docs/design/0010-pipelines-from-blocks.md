@@ -89,12 +89,15 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 - **The caller says what an ask is**, with a contract. Its key is the key of `joined`, and a feature's key only has to be among its columns. So a feature with a new key adds a column to the asks, and changes no key that a model declares.
 - **The asks' other columns are left out**, so a training set that carries labels and a live request fit one pipeline.
-- **Its values and their types are worked out from the features' contracts.** It reads the features from the block they are in, with their settings and names, so they are listed once. It needs the contracts it was made from, so joining one variant of a feature in a pipeline that has another is an error.
+- **Its values and their types are worked out from the features' contracts.** It reads the features from the block they are in, with their settings and names, so they are listed once. It needs the features it was made from, with the same functions and settings, so joining one variant of a feature in a pipeline that has another is an error, even when both have one contract.
+- **A step in the block that isn't a feature, and that no other step there reads, is an error.** It is most likely a feature that forgot its `max_age`, whose column would be missing from a training set.
 - **Two features that give the same column are an error**, before anything is run.
 
 **`run_asks`, in `asks.py`, is the one way to run a pipeline for asks**, a training set's or a live request's. It checks that the asks have the columns the join needs, works out how far back each source must be read, compiles and runs.
 
 - **Each source is pulled once.** From the outputs asked for, it follows the graph to the sources, and pulls each over the longest span that a feature reading it needs: `max_age`, plus `reach` for every step on the way. A feature that reads four days of one table doesn't lengthen another source's pull, and one that no output needs lengthens none.
+- **A saved table can stand in for a step** (`overrides`), so an experiment can reuse a pull, a feature or `joined`. Nothing is read for the step it replaces, and that step lengthens no other source's pull. An override that the outputs don't need is an error. A saved table that doesn't cover the asks' times gives nulls, as a bus with no pings does. A saved `joined` whose rows aren't the asks', by key, is an error: an ask without a row would be missing from the outputs, not null.
+- **It gives a run only the names that its steps read.** `asks`, `start` and `end` are its own, so leaving one out hides no mistake of the caller's.
 - **It compiles on every call.** That takes about 5 ms, and a live request about 300 ms on 1,100 buses' pings, so there is no plan to keep and pass around.
 
 ## Alternatives
