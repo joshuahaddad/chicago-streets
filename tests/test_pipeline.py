@@ -297,10 +297,19 @@ def test_an_overridden_table_is_checked_as_its_steps_own_is_before_any_step_runs
     assert live.run(["speed"], overrides={"speed": repeated})["speed"].height == 3
 
 
+SOURCE_ROWS = GOOD.select("vid", "known_at", rt=pl.lit("22"), feet=pl.lit(1, pl.Int64))
 UNUSABLE = {
     "an override no step makes": (
         {"overrides": {"sped": GOOD}},
         "no step makes 'sped'; did you mean 'speed'?",
+    ),
+    "an override that the outputs don't need": (
+        {"outputs": ["speed"], "overrides": {"eta": GOOD.rename({"speed_1": "eta_s"})}},
+        "'eta' is overridden, and the outputs ['speed'] don't need it",
+    ),
+    "an override that only another override needs": (
+        {"overrides": {"speed": GOOD, "bus_pings": SOURCE_ROWS}},
+        "'bus_pings' is overridden, and the outputs ['eta'] don't need it",
     ),
     "a given table that a step makes": (
         {"given": {**GIVEN, "speed": GOOD}},
@@ -317,7 +326,7 @@ UNUSABLE = {
 def test_a_table_or_value_that_would_be_ignored_is_refused_before_any_step_runs(arguments, message):
     plan = (SOURCE + SPEED + ETA).compile(GIVEN)
     with pytest.raises(ContractError) as error:
-        plan.run(["eta"], **{"given": GIVEN, **arguments})
+        plan.run(**{"outputs": ["eta"], "given": GIVEN, **arguments})
     assert str(error.value) == message
     assert PULLS == []
 

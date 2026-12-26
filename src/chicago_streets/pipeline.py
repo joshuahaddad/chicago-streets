@@ -8,7 +8,7 @@ import graphlib
 import inspect
 import sys
 import typing
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
 import polars as pl
@@ -80,13 +80,8 @@ class Block:
         """The steps that these outputs need."""
         steps = by_output(self.steps)
         check_made(outputs, steps)
-        needed, left = set[str](), [*outputs]
-        while left:
-            name = left.pop()
-            if name in steps and name not in needed:
-                needed.add(name)
-                left.extend(steps[name].inputs.values())
-        return Block(steps=tuple(step for step in self.steps if step.output in needed))
+        names = needed(outputs, steps)
+        return Block(steps=tuple(step for step in self.steps if step.output in names))
 
     def ordered(self) -> tuple[Step, ...]:
         """The steps, each after the ones it reads."""
@@ -134,11 +129,16 @@ class Plan:
         """The tables named by `outputs`. Only the steps they need are run.
 
         `overrides` has a table to use in place of running a step, by the step's output. It is checked as the step's
-        own table would be, and `after` isn't called for it.
+        own table would be, and `after` isn't called for it. One that the outputs don't need, given the others, is an
+        error.
         """
         outputs, given, overrides = list(outputs), given or {}, overrides or {}
         check_made([*outputs, *overrides], self.steps)
         check_read(given, self.steps)
+        used = needed(outputs, self.steps, overrides)
+        for name in overrides:
+            if name not in used:
+                raise ContractError(f"{name!r} is overridden, and the outputs {outputs} don't need it")
         replaced = {name: self.replacement(name, table) for name, table in overrides.items()}
         tables = self.graph.execute([*outputs], inputs=dict(given), overrides=replaced)
         return {name: tables[name].collect() for name in outputs}
@@ -214,6 +214,18 @@ def by_output(steps: Iterable[Step]) -> dict[str, Step]:
             raise ContractError(f"two steps make {name!r}, {both}; rename one with .wire({name}=...)")
         makers[name] = step
     return makers
+
+
+def needed(outputs: Iterable[str], steps: Mapping[str, Step], overrides: Container[str] = ()) -> set[str]:
+    """These outputs and those of the steps they need. An overridden step needs no other."""
+    names, left = set[str](), [*outputs]
+    while left:
+        name = left.pop()
+        if name in steps and name not in names:
+            names.add(name)
+            if name not in overrides:
+                left.extend(steps[name].inputs.values())
+    return names
 
 
 def check_made(outputs: Iterable[str], steps: Mapping[str, Step]) -> None:

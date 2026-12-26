@@ -79,7 +79,7 @@ No step makes `asks`, `start` or `end`: `run_asks` gives them.
 
 **A run can be handed a step's table.** `plan.run(outputs, given, overrides={"pings": table})` uses the table in place of running the step, and doesn't run a step that only the replaced one needed. So one saved pull can feed many experiments. The table is checked against the step's contract before any step runs, and the hook isn't called for it.
 
-**Nothing handed to a run is ignored.** An override that no step makes is an error, and so is a given name that no step reads. A function with a Hamilton decorator can't be a step, because Hamilton is handed a function made from it and never sees the decorator.
+**Nothing handed to a run is ignored.** An override that no step makes is an error, and so is one that the outputs don't need, or that only another override needs. So is a given name that no step reads. A function with a Hamilton decorator can't be a step, because Hamilton is handed a function made from it and never sees the decorator.
 
 **A Dagster asset runs a plan.** A batch feature's asset is the step that makes a service day's rows and the sources it needs (`Block.only`), so those rows are checked before they are stored, and a source it doesn't read can't break it. The asset is the table, not the steps: Dagster keeps schedules, retries and history.
 
