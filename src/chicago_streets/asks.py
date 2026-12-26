@@ -13,7 +13,7 @@ import polars as pl
 
 from chicago_streets.contracts import ContractError, Feature, mismatch
 from chicago_streets.join import ASKS, MADE_AT
-from chicago_streets.pipeline import After, Block, check_made
+from chicago_streets.pipeline import After, Block
 
 START, END = "start", "end"
 
@@ -46,11 +46,7 @@ def run_asks(
     spans = reaches(pipeline, outputs, overrides)
     started = pipeline.bind(START, lambda step: start - spans.get(step.output, timedelta(0)))
     plan = started.compile(given | {ASKS: asks.clear()}, after=after, check_rows=check_rows)
-    check_made([*outputs, *overrides], plan.steps)
     read = {name for step in plan.steps.values() if step.output in spans for name in step.inputs.values()}
-    for name in overrides:
-        if name not in read and name not in outputs:
-            raise ContractError(f"{name!r} is overridden, and nothing that makes {outputs} reads it")
     # The names given here aren't the caller's, so one that nothing reads isn't a mistake of theirs.
     return plan.run(outputs, {name: value for name, value in given.items() if name in read}, overrides=overrides)
 

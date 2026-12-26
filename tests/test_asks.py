@@ -302,11 +302,11 @@ MISTAKES = {
     ),
     "an override that the outputs don't need": (
         lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["recent_speed"], overrides={"route_speed": NO_TIMES}),
-        "'route_speed' is overridden, and nothing that makes ['recent_speed'] reads it",
+        "'route_speed' is overridden, and the outputs ['recent_speed'] don't need it",
     ),
     "an override that only another override needs": (
         lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"pings": PINGS, "recent_speed": NO_TIMES}),
-        "'pings' is overridden, and nothing that makes ['joined'] reads it",
+        "'pings' is overridden, and the outputs ['joined'] don't need it",
     ),
     "an override that breaks its step's contract": (
         lambda: run_asks(DATA + FEATURE + JOIN, ASKS, ["joined"], overrides={"joined": ASKS}),
