@@ -39,7 +39,7 @@ What it builds on:
 
 **The stream is bounded by memory, not by `MAXLEN`.** Redis runs with `maxmemory 4gb` and `noeviction` ([#50](https://github.com/joshuahaddad/chicago-streets/issues/50)). Without a cap, a long Postgres outage grows the stream until the host's OOM killer picks a process, and that may not be Redis.
 
-- An entry takes about 101 KB of Redis memory: 91.7 KB of JSON, 2.5 times its raw body (base64, plus the parsed vehicles). This was measured on 260 entries with the writer stopped, 2026-12-18. At about 35,000 requests a weekday that is about 4 GB a day, so the cap holds about a day of a Postgres outage.
+- How long a Postgres outage the cap holds is `redis_headroom_days` in the `ingest_daily` view, worked out for each day from the bodies it received. An entry's memory is a fixed multiple of its raw body (base64, plus the parsed vehicles); the view's migration has the ratio and when it was measured. Measure it again if the entry's format changes.
 - At the cap, Redis refuses `XADD` with an OOM error (`OutOfMemoryError` in redis-py, a `RedisError`). The sender retries every second, as it does when Redis is down, and its one log line names the error. The poller's daily count and `last_request` writes are refused too, and they fail open. The buffer fills in about an hour, then `poll` blocks and no group is dispatched. Positions from then until the writer drains the stream are never fetched: CTA has no replay.
 - A full Redis still serves reads, acks and deletes, so the writer drains it as usual, and `XADD` succeeds again once a few entries are gone. Two of the writer's own writes would block that drain, and neither does. A full Redis refuses `XGROUP CREATE` even for a group that exists, so a writer started then looks for the group instead. It also refuses the move to `positions-dead`, so that entry stays pending and is moved on a later pass, once the entries behind it have made room.
 - The append-only file is bounded by the same cap. Redis rewrites it once it has doubled since the last rewrite (and is at least 64 MB), so at the cap it is at most about twice the stream, plus a new copy while a rewrite runs. The disk has 300 GB free. The rewrite's fork copies only the pages written while it runs (1.3 MB at the last rewrite), and `vm.overcommit_memory` is 1 on the host, so the fork of a full Redis isn't refused.
@@ -89,7 +89,7 @@ What it builds on:
 
 ## Tradeoffs
 
-The stream adds a service and a second process to buy a write path where neither a Postgres outage nor a kill mid-write loses data. In exchange, Redis is now on the write path, and losing it and restarting the poller together loses the buffer. Keys taken from the request make every replay harmless, at the cost of hashing at dispatch. Full raw bodies give a parser bug a way back, at a storage cost not yet measured. Starting with no indexes keeps inserts cheap until the feature queries say what they read.
+The stream adds a service and a second process to buy a write path where neither a Postgres outage nor a kill mid-write loses data. In exchange, Redis is now on the write path, and losing it and restarting the poller together loses the buffer. Keys taken from the request make every replay harmless, at the cost of hashing at dispatch. Full raw bodies give a parser bug a way back, at the storage cost `ingest_daily` reports as `stored_body_gb`. Starting with no indexes keeps inserts cheap until the feature queries say what they read.
 
 ## Open questions
 
