@@ -170,7 +170,7 @@ def test_a_retried_route_replaces_its_earlier_vehicles_rather_than_duplicating_t
 
 
 def test_each_request_record_carries_the_vehicles_its_body_parsed():
-    # Design note 0004: the stream entry is the request's record, parsed once in the client (#4).
+    # The stream entry is the request's record, parsed once in the client (#4).
     clock = Clock()
     bad = vehicle_json("3", "36") | {"lat": "north"}
     first = httpx.Response(200, json={"bustime-response": {"vehicle": [vehicle_json("2", "36"), bad]}})
@@ -235,7 +235,7 @@ def test_a_throttled_call_backs_off_before_asking_again():
 
 
 def test_every_request_sent_gets_a_record_timeouts_included():
-    # Design note 0002: N requests sent, N records. The poller counts them against the daily budget.
+    # N requests sent, N records. The poller counts them against the daily budget.
     clock = Clock()
     down = httpx.Response(503, content=b"<html>503</html>")
     script = Script(clock, httpx.ReadTimeout("timed out"), down, answer(("1", "22")))
@@ -263,7 +263,7 @@ def test_a_route_still_failing_when_attempts_run_out_is_listed_and_the_rest_retu
 
 
 def test_a_route_still_dropping_a_record_returns_its_valid_vehicles_even_alone():
-    # Design note 0002: retry a malformed record, then keep the valid records and drop the malformed ones.
+    # Retry a malformed record, then keep the valid records and drop the malformed ones.
     clock = Clock()
     bad = vehicle_json("3", "22") | {"lat": "north"}
     each_time = httpx.Response(200, json={"bustime-response": {"vehicle": [vehicle_json("1", "22"), bad]}})
@@ -410,7 +410,7 @@ def test_the_key_never_appears_in_an_exception(failure):
 
 
 def test_a_report_made_during_the_request_is_read_against_the_requests_end_in_the_repeated_hour():
-    # Design note 0002: polled_at is the request's end time. On 2026-11-01, 01:00-02:00 Chicago time
+    # `polled_at` is the request's end time. On 2026-11-01, 01:00-02:00 Chicago time
     # happens twice; this request is in the second pass (CST, UTC-6), from 07:30:00 to 07:30:03 UTC.
     # The bus reports at 01:30:02 local while the request is in flight. Against the start, 07:30:00, the
     # rule would take the first pass's reading, 06:30:02: an hour early.

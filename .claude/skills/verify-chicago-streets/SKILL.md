@@ -18,7 +18,7 @@ only user-facing surface at this commit is a library, `CTABusAPI` in
 Each takes up to 10 IDs and shares one retry loop. `records` holds one `RequestRecord` per request sent.
 Each raises `DailyLimitExceeded`, `KeyRejected`, `RequestRejected`, `BusTrackerUnavailable` or
 `UnhandledError`, all `CallError`s carrying the same `records`. Its rules are in
-`docs/design/0002-bus-tracker-client.md` and the module docstrings.
+the module docstrings.
 
 You drive it with one helper, `scripts/verify.py`, which builds the real client (`read_key` plus
 `CTABusAPI` with default `RetrySettings`, over a real `httpx.Client`) and calls the live API. It is not

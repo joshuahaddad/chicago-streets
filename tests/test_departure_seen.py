@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.labels.departure_seen: the day builder of note 0008's table.
+"""Tests for chicago_streets.labels.departure_seen: the day builder of `departure_seen`.
 
 The replay itself is tested in test_replay.py. Every pattern and ping here is made up.
 """

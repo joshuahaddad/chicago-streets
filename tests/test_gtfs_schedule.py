@@ -1,4 +1,4 @@
-"""Reading the schedule in force: which feed covers a date as known at a time, and stop times as UTC (note 0003)."""
+"""Reading the schedule in force: which feed covers a date as known at a time, and stop times as UTC."""
 
 from datetime import UTC, date, datetime
 

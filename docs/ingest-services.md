@@ -1,6 +1,6 @@
 # Ingest services
 
-The ingest services poll Bus Tracker's vehicle positions and store them in Postgres, through a Redis Stream, and keep the patterns those positions run on, versioned. They run in Docker Compose ([`compose.yaml`](../compose.yaml)), from one image ([`Dockerfile`](../Dockerfile)). The design is [note 0004](design/0004-vehicle-positions.md), and for patterns [note 0006](design/0006-pattern-versions.md).
+The ingest services poll Bus Tracker's vehicle positions and store them in Postgres, through a Redis Stream, and keep the patterns those positions run on, versioned. They run in Docker Compose ([`compose.yaml`](../compose.yaml)), from one image ([`Dockerfile`](../Dockerfile)).
 
 | Service | Runs | Restart |
 |---|---|---|
@@ -10,6 +10,7 @@ The ingest services poll Bus Tracker's vehicle positions and store them in Postg
 | `writer` | [`ingest/bus_tracker/stream.py`](../src/chicago_streets/ingest/bus_tracker/stream.py) `main`: the stream into Postgres | unless stopped |
 | `poller` | [`ingest/bus_tracker/poller.py`](../src/chicago_streets/ingest/bus_tracker/poller.py) `main`: Bus Tracker onto the stream | unless stopped; 60 s to stop |
 | `watcher` | [`ingest/bus_tracker/watcher.py`](../src/chicago_streets/ingest/bus_tracker/watcher.py) `main`: Bus Tracker's patterns into Postgres, versioned | unless stopped; 30 s to stop |
+| `predictions` | [`ingest/bus_tracker/cta_predictions.py`](../src/chicago_streets/ingest/bus_tracker/cta_predictions.py) `main`: CTA's own predictions for every bus in service, every 3 minutes, into Postgres | unless stopped; 30 s to stop |
 | `gtfs-fetch` | [`ingest/gtfs/fetch.py`](../src/chicago_streets/ingest/gtfs/fetch.py) `main`: one fetch and load of the schedule, by hand. Dagster's `gtfs_feed` asset runs the same fetch each day ([orchestration](orchestration.md)) | only when run |
 
 ## Setup
@@ -18,7 +19,7 @@ An untracked `.env` next to `compose.yaml` sets:
 
 - `POSTGRES_PASSWORD`: the database password.
 - `CTA_BUS_TRACKER_KEY_FILE`: the path, on the host, of the file holding the Bus Tracker key. The poller reads it as a Compose secret.
-- `KEY_FILE_UID`: the uid that owns that file. The poller and the watcher run as this uid, so they can read the file.
+- `KEY_FILE_UID`: the uid that owns that file. The poller, the watcher and the predictions poller run as this uid, so they can read the file.
 
 It may also set:
 
@@ -31,7 +32,7 @@ It may also set:
 docker compose build
 docker compose up -d postgres redis migrate writer
 docker compose run --rm gtfs-fetch   # The poller's route groups come from the schedule.
-docker compose up -d poller watcher
+docker compose up -d poller watcher predictions
 ```
 
 The poller reads its route groups once, at start; restart it to pick up a new schedule. `docker compose stop poller` lets the polls in flight finish and gives its buffer 30 s to reach the stream.

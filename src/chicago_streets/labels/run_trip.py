@@ -1,9 +1,9 @@
 """Each run's scheduled trip, in each feed that covers its day: the `run_trip` table, rebuilt one service day at a time.
 
-Note 0008's second table of derived facts. A run is a route (`rt`), a service day (`stsd`) and a scheduled start
+The second table of derived facts. A run is a route (`rt`), a service day (`stsd`) and a scheduled start
 (`stst`), as Bus Tracker sends them. `rebuild_day` reads the runs the day's positions name, with each pattern
 (`pid`) a run reported, and picks each one's trip in every loaded feed whose service dates cover the day
-(`pick_trips`, note 0009). `trip_id` is null when no single trip matches. `known_at` is when the feed was fetched,
+(`pick_trips`). `trip_id` is null when no single trip matches. `known_at` is when the feed was fetched,
 so a run's trip as known at a time is its row with the newest `known_at` at or before then.
 """
 

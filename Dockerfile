@@ -1,4 +1,4 @@
-# One image for every ingest process; Compose picks the process by `command` (note 0004). The Dagster
+# One image for every ingest process; Compose picks the process by `command`. The Dagster
 # services use the same file built with GROUPS="--group orchestration".
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 

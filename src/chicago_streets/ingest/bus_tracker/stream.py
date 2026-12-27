@@ -1,6 +1,6 @@
 """The stream between the poller and the writer: polled requests on a Redis Stream, as JSON.
 
-The rules are in docs/design/0004-vehicle-positions.md. The poller `add`s each `PolledRequest` to
+The poller `add`s each `PolledRequest` to
 `STREAM`. The writer reads them in the consumer group `GROUP`, as the one consumer `CONSUMER`, and
 `consume` makes one pass: its own pending entries first, then one new entry. An entry written to
 Postgres is acked and deleted together, so the stream holds only entries not yet written.
@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 STREAM = "positions"
 DEAD_STREAM = "positions-dead"
 GROUP = "writers"
-# One writer (note 0004), under a fixed name: a restarted writer reads its own pending entries.
+# One writer, under a fixed name: a restarted writer reads its own pending entries.
 CONSUMER = "writer"
 FIELD = b"polled"
 MAX_DELIVERIES = 5

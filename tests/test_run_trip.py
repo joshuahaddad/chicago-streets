@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.labels.run_trip: the day builder of note 0008's table of each run's trip.
+"""Tests for chicago_streets.labels.run_trip: the day builder of each run's trip.
 
 The feed is the shared one with a tie on route 22 at 08:15 (29,700 s) that only the pid breaks. Every ping is made up.
 """

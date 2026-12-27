@@ -1,4 +1,4 @@
-"""A run's departures as each new piece of data revealed them: note 0008's replay, as pure functions.
+"""A run's departures as each new piece of data revealed them, as pure functions.
 
 `labels.labeller.label_run` gives a run's departures from all of its pings. Here the same labeller is given only
 what was known at a time: the pings committed by then (`Committed.known_at`, the row's `inserted_at`), each on
@@ -52,8 +52,8 @@ def version_at(tmstmp: datetime, versions: Sequence[Version], at: datetime) -> d
 
     `versions` are one pid's, in `first_seen` order. Only those fetched by `at` are read. The ping is on the
     newest of them fetched at or before `tmstmp`. If a later one was also fetched by `at` and the ping is after
-    this one's `last_seen`, the pattern changed somewhere between the two fetches and the ping has no version
-    (note 0006's gap). Until that later fetch nothing shows a change, so `last_seen` isn't read: at `at` it was
+    this one's `last_seen`, the pattern changed somewhere between the two fetches and the ping has no version.
+    Until that later fetch nothing shows a change, so `last_seen` isn't read: at `at` it was
     still moving.
     """
     known = versions[: bisect.bisect_right(versions, at, key=lambda v: v.first_seen)]

@@ -1,6 +1,6 @@
 """`getvehicles`: the vehicle record, the body asked by route, and what `CTABusAPI.get_vehicles` returns.
 
-The rules are in docs/design/0002-bus-tracker-client.md:
+The rules:
 
 - Types are converted from the JSON's: `lat`, `lon` and `hdg` arrive as strings.
 - A field the schema marks optional is `None` when absent, and so is `spd`, which CTA never sends.

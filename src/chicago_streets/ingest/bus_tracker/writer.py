@@ -1,6 +1,6 @@
 """The writer's commit: one polled request into Postgres, as one transaction.
 
-The rules are in docs/design/0004-vehicle-positions.md. `PolledRequest` is the stream record: the
+`PolledRequest` is the stream record: the
 client's `RequestRecord` plus the keys the poller gives it. `write_request` inserts the request's log
 row, its raw body (when a response came back) and its positions, in one transaction, so a failed write
 leaves none of them. Every insert is `ON CONFLICT DO NOTHING` on a key taken from the request or the

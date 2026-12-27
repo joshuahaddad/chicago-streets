@@ -4,7 +4,7 @@ Revision ID: 507d1063d3d4
 Revises: 22d263bfce7b
 Create Date: 2026-12-20
 
-The rules are design note 0008's. One row is what became known at `known_at` about one bus departing one stop on
+One row is what became known at `known_at` about one bus departing one stop on
 one run: `arrivals`' key and columns, with `known_at` added to the key. A departure whose value changed later has
 a later row, and a read as of t takes each key's newest row with `known_at` at or before t. A row with
 `departed_at` null says the departure was withdrawn: from then the run no longer has it, and the row holds no

@@ -1,11 +1,11 @@
 """Reading the schedule in force: which loaded feed applies, its stop times as UTC, and what the poller asks.
 
-The rules are in docs/design/0003-gtfs-schedule.md. `feed_in_force` picks, for an observation at a
+`feed_in_force` picks, for an observation at a
 time on a service date, the newest feed fetched at or before that time whose service dates cover the
 date, so a feature rebuilt later sees the schedule the service had live. `stop_time_utc` turns a
 stop time (seconds from the start of a service day) into naive UTC.
 
-The poller (#4, docs/design/0004-vehicle-positions.md) asks two things. `bus_routes` lists the bus
+The poller (#4) asks two things. `bus_routes` lists the bus
 routes in force on a date with that day's scheduled trips, for grouping busy routes together.
 `next_departure` gives when an empty group next runs: the earliest trip start of its routes at or
 after a time, looking `HORIZON_DAYS` service days ahead. A service runs on a date when its calendar
@@ -18,8 +18,8 @@ date by route and start. Route, date and start name one trip on most observation
 the schedule period, the pick, so no pick is hard-coded). Only a single trip is a match: no trip, or a tie `pid`
 can't break, is None. `pick_trips` does this for a day's runs. It looks for a run that starts after midnight
 under the next date, where CTA's feed files it, and gives a run whose pattern starts before its trip's first stop
-the one trip on its `pid` that starts up to `NEAR_SECONDS` later (note 0009). `labels.run_trip` stores each
-run's trip in each feed, with when the feed was fetched (note 0008).
+the one trip on its `pid` that starts up to `NEAR_SECONDS` later. `labels.run_trip` stores each
+run's trip in each feed, with when the feed was fetched.
 """
 
 import math
@@ -45,7 +45,7 @@ HORIZON_DAYS = 7
 # The seconds in a service day. A run's `stst` at or past this is a trip that starts after midnight.
 DAY_SECONDS = 86_400
 # How long after a run's `stst` its trip's first departure can be, when the run's pattern starts before the trip's
-# first stop. Note 0009 measured it: 60 loses about a quarter of the trips, and 180 adds few.
+# first stop. Measured on production days: 60 loses about a quarter of the trips, and 180 adds few.
 NEAR_SECONDS = 120
 
 # {(route, first stop's departure): [(trip ID, shape ID)]}: a feed's trips on one date, as `trip_starts` reads them.
@@ -204,7 +204,7 @@ def on_pid(candidates: Iterable[tuple[str, str | None]], *, pid: int) -> list[st
 def pick_trips(runs: Iterable[Run], *, starts: Starts, next_starts: Starts) -> dict[Run, str | None]:
     """Each run's trip in one feed, or None: `starts` is the feed's trips on the runs' day, `next_starts` the day after.
 
-    The three rules of note 0009, in order:
+    The three rules, in order:
 
     1. A run's candidates are the trips of its route that start at its `stst` on its day.
     2. When there are none, they are the trips that start at `stst` less a day on the next date: Bus Tracker keeps

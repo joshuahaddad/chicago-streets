@@ -4,7 +4,7 @@ Revision ID: 7677fbfcbe61
 Revises: f0c395529990
 Create Date: 2026-12-04
 
-The rules are design note 0003's. A version is a full copy of a feed: every table's key starts with `feed_id`, the
+A version is a full copy of a feed: every table's key starts with `feed_id`, the
 hash of the files inside the feed, and every row references the feed's row in `gtfs_feed`. Each table has the
 columns of CTA's file, typed. IDs are text, as GTFS defines them. Stop times are integer seconds from the start of the
 service day, since they can pass 24:00. Times are timezone-naive UTC. There are no foreign keys between the GTFS

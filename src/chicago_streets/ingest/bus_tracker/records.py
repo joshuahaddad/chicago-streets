@@ -1,10 +1,10 @@
 """What one request to Bus Tracker asked and what came back: a `RequestRecord` for every request sent.
 
-The rules are in docs/design/0002-bus-tracker-client.md ("Each request carries its own record"). A call
+A call
 sends 1 to 4 requests. Every one gets a record, a timeout included, so the poller can log, store and
 count each request whether the call returns or raises. A call's result and every exception that leaves
 a call carry its records. A record also carries what its body parsed into, so a request's rows reach the
-poller even when a later request stops the call (design note 0004). This module imports nothing from the
+poller even when a later request stops the call. This module imports nothing from the
 package, so `errors.py` can use it.
 """
 

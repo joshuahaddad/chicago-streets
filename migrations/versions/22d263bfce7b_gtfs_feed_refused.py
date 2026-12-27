@@ -4,7 +4,7 @@ Revision ID: 22d263bfce7b
 Revises: 027f8b450d22
 Create Date: 2026-12-18
 
-The rules are design note 0003's. One row is one fetch whose feed `load_feed` refused with `GtfsFeedError`. It is a
+One row is one fetch whose feed `load_feed` refused with `GtfsFeedError`. It is a
 table of its own, not a status on `gtfs_feed`, so the as-of queries, which read `gtfs_feed`, never see a refused
 feed. The daily fetch's If-Modified-Since takes the newest `published_at` here and in `gtfs_feed`, so a refused feed
 is not downloaded again. Times are timezone-naive UTC.

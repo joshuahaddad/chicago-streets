@@ -14,7 +14,7 @@ import polars as pl
 
 # The horizon bands' edges, in minutes from when a prediction was made to the time it is banded by:
 # [0, 2), [2, 5), ...
-# The last edge is the horizon past which nothing is scored (note 0007).
+# The last edge is the horizon past which nothing is scored.
 HORIZON_EDGES = (0, 2, 5, 10, 20, 30)
 
 

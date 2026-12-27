@@ -91,7 +91,7 @@ def classify[R](attempt: Parsed[R], *, requested: tuple[str, ...]) -> dict[str, 
 def answered[R](result: IdResult[R]) -> bool:
     """Whether an ID got any answer: done, empty, or still pending but with records that parsed.
 
-    A route that keeps sending one malformed record still returns its valid ones (design note 0002);
+    A route that keeps sending one malformed record still returns its valid ones;
     an ID with neither records nor an empty answer, such as one that only ever met server errors, has none.
     """
     return result.status != "pending" or bool(result.records)

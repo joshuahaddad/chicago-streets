@@ -1,11 +1,11 @@
 """Dagster's definitions (`defs`): the assets, the jobs and schedules that build them, and their resources.
 
-`departure_seen` and `run_trip` are note 0008's tables, each an asset with one partition per service day
+`departure_seen` and `run_trip` are tables of derived facts, each an asset with one partition per service day
 (`stsd`). Materializing a partition is the table's `rebuild_day`: it replaces that day in one transaction, so a
 retry or a second run is safe. Each has its own job and schedule, which builds a day once its positions are all
 in. Labels are read from `departure_seen` (`datasets.labels`), so they are built with it.
 
-`gtfs_feed` is note 0003's daily fetch of CTA's schedule, as an asset with no partitions. Materializing it is
+`gtfs_feed` is the daily fetch of CTA's schedule, as an asset with no partitions. Materializing it is
 `fetch.fetch_and_load`: one conditional GET, and a load when CTA has published a newer feed. Its job and
 schedule run it each morning before the tables are built, so `run_trip` matches against the newest feed.
 
@@ -64,7 +64,7 @@ class GtfsArchive(dg.ConfigurableResource["GtfsArchive"]):
 
 @dg.asset(retry_policy=RETRIES, group_name="schedule", kinds={"postgres"})
 def gtfs_feed(postgres: Postgres, gtfs_archive: GtfsArchive) -> dg.MaterializeResult[Any]:
-    """CTA's GTFS schedule (note 0003): fetched when CTA has published a newer feed, kept and loaded.
+    """CTA's GTFS schedule: fetched when CTA has published a newer feed, kept and loaded.
 
     `outcome` is `loaded`, `already loaded` (CTA sent the files of a feed that is loaded) or `not modified`
     (a 304). A failed download, or a failure in Postgres, records nothing, so it is tried again. A refused
@@ -91,7 +91,7 @@ def gtfs_feed(postgres: Postgres, gtfs_archive: GtfsArchive) -> dg.MaterializeRe
 
 @dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="labels", kinds={"postgres"})
 def departure_seen(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
-    """Each departure as each ping and pattern fetch revealed it (note 0008): one service day a partition."""
+    """Each departure as each ping and pattern fetch revealed it: one service day a partition."""
     with postgres.connect() as conn:
         result = departures.rebuild_day(conn, date.fromisoformat(context.partition_key))
     return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})
@@ -99,7 +99,7 @@ def departure_seen(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.
 
 @dg.asset(partitions_def=service_days, retry_policy=RETRIES, group_name="labels", kinds={"postgres"})
 def run_trip(context: dg.AssetExecutionContext, postgres: Postgres) -> dg.MaterializeResult[Any]:
-    """Each run's trip in each feed covering its day (note 0008): one service day a partition."""
+    """Each run's trip in each feed covering its day: one service day a partition."""
     with postgres.connect() as conn:
         result = trips.rebuild_day(conn, date.fromisoformat(context.partition_key))
     return dg.MaterializeResult(metadata={"runs": result.runs, "rows": result.rows})

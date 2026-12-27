@@ -1,4 +1,4 @@
-"""Tests for ingest.bus_tracker.pattern_store: patterns stored as versions, timed by when seen (note 0006)."""
+"""Tests for ingest.bus_tracker.pattern_store: patterns stored as versions, timed by when seen."""
 
 import dataclasses
 import json

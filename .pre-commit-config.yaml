@@ -1,6 +1,6 @@
 # The checks .github/workflows/checks.yml runs, as git hooks, with the tool versions from
 # uv.lock rather than a second pin here. The ruff hooks fix the staged files where the
-# workflow only checks (docs/design/0001-project-setup.md). The fast checks run on every
+# workflow only checks. The fast checks run on every
 # commit; pytest runs on push. Install both hook types once per clone:
 #
 #   uv run pre-commit install

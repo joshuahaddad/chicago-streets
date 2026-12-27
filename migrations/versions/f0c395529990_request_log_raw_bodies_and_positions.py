@@ -4,7 +4,7 @@ Revision ID: f0c395529990
 Revises:
 Create Date: 2026-12-04
 
-The tables and their keys are design note 0004's. Every key is taken from the request (`poll_id`, `request_number`)
+Every key is taken from the request (`poll_id`, `request_number`)
 or from the observation (`vid`, `tmstmp`), never minted by Postgres, so a replayed write inserts nothing. Times are
 timezone-naive UTC. There are no indexes beyond the keys until the feature queries are known.
 """
@@ -18,7 +18,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # One row per request sent, a failed one included: its RequestRecord (design note 0002), without the body.
+    # One row per request sent, a failed one included: its RequestRecord, without the body.
     op.execute("""
         CREATE TABLE request_log (
             poll_id            uuid      NOT NULL,

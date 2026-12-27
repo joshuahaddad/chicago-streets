@@ -149,6 +149,6 @@ reportTypeCommentUsage = "error"
 
 
 [tool.alembic]
-# Migrations are plain SQL through op.execute, with no ORM models (design note 0004).
+# Migrations are plain SQL through op.execute, with no ORM models.
 script_location = "%(here)s/migrations"
 file_template = "%%(rev)s_%%(slug)s"

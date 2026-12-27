@@ -1,4 +1,4 @@
-"""Tests for ingest.bus_tracker.poller: when a group is polled next, and what one poll hands on (note 0004)."""
+"""Tests for ingest.bus_tracker.poller: when a group is polled next, and what one poll hands on."""
 
 import logging
 import os

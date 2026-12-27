@@ -1,6 +1,6 @@
 """Patterns into Postgres, versioned: a version is a run of identical content, timed by when it was seen.
 
-The rules are in docs/design/0006-pattern-versions.md. `store_pattern` compares one fetched pattern with the
+`store_pattern` compares one fetched pattern with the
 latest stored version of its `pid`, by `content_hash`:
 
 - No version yet: the first version, backdated to the pid's first position when one is given.
@@ -38,7 +38,7 @@ from chicago_streets.ingest.bus_tracker.writer import INSERT_RAW, INSERT_REQUEST
 type Outcome = Literal["first", "changed", "seen", "stale"]
 
 # The first key of every advisory lock this module takes; the second is the pid.
-LOCK_SPACE = 6  # Design note 0006.
+LOCK_SPACE = 6
 
 LATEST = """
     SELECT first_seen, last_seen, content_hash FROM pattern_version

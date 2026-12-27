@@ -2,8 +2,8 @@
 
 A pattern (`pid`) is one path a bus follows, including a detour. Its points (`pt`) are stops (`typ`
 "S") and waypoints ("W") in `seq` order; a detour pattern also has `dtrid` and the original path's
-points (`dtrpt`). The rules are in docs/design/0002-bus-tracker-client.md, and where CTA differs from
-the guide the parser follows what CTA sends (tests/fixtures/bus_tracker/README.md):
+points (`dtrpt`). Where CTA differs from
+the guide, the parser follows what CTA sends (tests/fixtures/bus_tracker/README.md):
 
 - One malformed point drops the whole pattern, so its `pid` is retried: a path with a point missing
   would place a vehicle's `pdist` on the wrong line.
