@@ -6,6 +6,9 @@ Create Date: 2026-12-26
 
 One row per complete Chicago day, from the day after the first request to yesterday. A request belongs to the day it
 started. A day with no requests still gets a row, so an outage shows as missed minutes, not as a missing day.
+
+The `ingest_latency` columns read all of `positions`, which has no index on time. A query that names none of them skips
+that read, so name the columns you want instead of `SELECT *`.
 """
 
 from alembic import op
@@ -50,6 +53,15 @@ def upgrade() -> None:
                    sum(stored_bytes) AS stored_body_bytes
             FROM request
             GROUP BY day
+        ),
+        latency AS (
+            SELECT (request_start_time AT TIME ZONE 'UTC' AT TIME ZONE 'America/Chicago')::date AS day,
+                   percentile_cont(ARRAY[0.5, 0.9, 0.99]) WITHIN GROUP (
+                       ORDER BY extract(epoch FROM positions.inserted_at - tmstmp)::double precision
+                   ) AS seconds
+            FROM positions
+            JOIN request_log USING (poll_id, request_number)
+            GROUP BY 1
         )
         SELECT day,
                to_char(day, 'Dy') AS weekday,
@@ -65,9 +77,15 @@ def upgrade() -> None:
                round(coalesce(stored_body_bytes, 0) / 1e9, 3) AS stored_body_gb,
                -- Outage headroom: days like this one that fit under Redis's 4 GiB cap. Only getvehicles goes through
                -- Redis, at 2.70 bytes of memory per byte of body (measured 2026-12-26). Null on a day with no bodies.
-               round(4 * 1024::numeric ^ 3 / nullif(positions_received_bytes * 2.70, 0), 2) AS redis_headroom_days
+               round(4 * 1024::numeric ^ 3 / nullif(positions_received_bytes * 2.70, 0), 2) AS redis_headroom_days,
+               -- Seconds from a bus's report (tmstmp, CTA's clock) to the start of the transaction that stored it.
+               -- Null on a day with no positions, which these can't show: read them with missed_minutes.
+               round(seconds[1]::numeric, 1) AS ingest_latency_p50,
+               round(seconds[2]::numeric, 1) AS ingest_latency_p90,
+               round(seconds[3]::numeric, 1) AS ingest_latency_p99
         FROM calendar
         LEFT JOIN daily USING (day)
+        LEFT JOIN latency USING (day)
     """)
 
 

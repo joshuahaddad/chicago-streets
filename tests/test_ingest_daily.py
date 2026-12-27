@@ -31,6 +31,20 @@ def request(conn, started_at, *, call="getvehicles", error=None, body=None):
     )
     if body is not None:
         conn.execute("INSERT INTO raw_body VALUES (%s, %s, %s)", (*key, body))
+    return key
+
+
+def position(conn, key, reported_at, *, latency):
+    """Store a position the request `key` brought, `latency` seconds after the bus reported it."""
+    conn.execute(
+        """
+        INSERT INTO positions (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, tatripid, tablockid,
+                               origtatripno, mode, poll_id, request_number, inserted_at)
+        VALUES ('8123', %s, 41.88, -87.63, 358, 5432, '22', 'Howard', 12400, false, '1001', '22 -701', '260001', 1,
+                %s, %s, %s)
+        """,
+        (reported_at, *key, reported_at + timedelta(seconds=latency)),
+    )
 
 
 def days(conn):
@@ -85,3 +99,23 @@ def test_sizes_count_every_call_and_redis_headroom_only_getvehicles(conn):
     sizes = [float(row[column]) for column in ("received_gb", "positions_received_gb", "stored_body_gb")]
     assert sizes == [0.006, 0.004, 0.002]
     assert float(row["redis_headroom_days"]) == pytest.approx(4 * 1024**3 / (4_000_000 * 2.70), abs=0.01)
+
+
+def test_ingest_latency_is_the_seconds_from_a_report_to_its_write_on_the_day_of_the_request(conn):
+    request(conn, "2026-12-01 18:00")
+    midnight = datetime(2026, 12, 4, 6)  # The end of the 3rd in Chicago.
+    before = request(conn, midnight - timedelta(seconds=1))
+    for age in (10, 20, 30):
+        position(conn, before, midnight - timedelta(seconds=age), latency=age + 1)  # Stored on the 4th.
+    found = days(conn)
+    columns = ("ingest_latency_p50", "ingest_latency_p90", "ingest_latency_p99")
+    assert [float(found["2026-12-03"][column]) for column in columns] == [21, 29, 30.8]
+    assert [found["2026-12-04"][column] for column in columns] == [None] * 3
+
+
+def test_a_query_without_ingest_latency_does_not_read_positions(conn):
+    def plan(columns):
+        return str(conn.execute(f"EXPLAIN SELECT {columns} FROM ingest_daily").fetchall())  # noqa: S608
+
+    assert "on positions" in plan("*")
+    assert "on positions" not in plan("day, missed_minutes, redis_headroom_days")
