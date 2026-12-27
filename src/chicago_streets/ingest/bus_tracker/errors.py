@@ -1,7 +1,7 @@
 """Exceptions for the Bus Tracker API.
 
 Every exception that leaves a call is a `CallError`, carrying a `RequestRecord` for every request the
-call sent, so the caller can log, store and count them (docs/design/0002-bus-tracker-client.md).
+call sent, so the caller can log, store and count them.
 `MalformedResponse` and the client's `Transient` are retried inside a call and never leave it.
 """
 

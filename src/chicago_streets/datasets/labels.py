@@ -1,10 +1,10 @@
 """The labels of one service day, and any predictor's predictions joined to them, as polars DataFrames.
 
 A label is one visit of a run (`stsd`, `vid`, `stst`) to stop `stpid`: the visit's newest row in `departure_seen`
-(`labels.departure_seen`), unless that row withdraws it (note 0008). The bus departed at `departed_at`, and
+(`labels.departure_seen`), unless that row withdraws it. The bus departed at `departed_at`, and
 arrived at `arrived_at` when its pings show it. `bracket_s` is the seconds between the two pings its departure
-was interpolated from, and `pattern_gap_s` the seconds between the pattern fetches around it, null when unknown
-(note 0005). Times are naive UTC.
+was interpolated from, and `pattern_gap_s` the seconds between the pattern fetches around it, null when
+unknown. Times are naive UTC.
 
 `load` reads a day's labels, through ADBC, typed as the table's columns. `with_labels` joins predictions to
 them in polars, the same way whichever predictor made them: CTA's (`datasets.cta_predictions`) or a model's.

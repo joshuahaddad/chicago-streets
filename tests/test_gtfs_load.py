@@ -1,4 +1,4 @@
-"""The GTFS load: a feed's ID, the conversions from CTA's text, and one transaction per feed (note 0003)."""
+"""The GTFS load: a feed's ID, the conversions from CTA's text, and one transaction per feed."""
 
 import zipfile
 from datetime import date, datetime

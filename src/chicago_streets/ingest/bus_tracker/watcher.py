@@ -1,6 +1,6 @@
 """The pattern watcher: the one process that fetches Bus Tracker's patterns and stores them, versioned.
 
-The rules are in docs/design/0006-pattern-versions.md. Every `NEW_PID_EVERY` the watcher makes a pass:
+Every `NEW_PID_EVERY` the watcher makes a pass:
 
 - A new-pid pass fetches the pids in `positions` that have no stored version, looking back `NEW_PID_LOOKBACK`
   by `tmstmp`, so the query reads the newest positions through the key's index rather than the whole table.

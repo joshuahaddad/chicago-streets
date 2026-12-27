@@ -1,4 +1,4 @@
-# The ingest services of note 0004: Postgres, Redis, a migration, the writer and the poller; note 0006's
+# The ingest services: Postgres, Redis, a migration, the writer and the poller; the
 # pattern watcher; the predictions poller (#54); and the GTFS fetch, which runs only when asked (`docker compose run --rm gtfs-fetch`).
 # Then Dagster, which fetches the GTFS schedule each day and builds what is derived from the ingested tables
 # (docs/orchestration.md).
@@ -50,7 +50,7 @@ services:
 
   redis:
     image: redis:8@sha256:b80ef1faddf9f0770ea4ee3da03b9d826dc3e566d541a5ae6c833acf80307212
-    # Every XADD is on disk before Redis confirms it (note 0004). At the cap (#50), Redis refuses XADD
+    # Every XADD is on disk before Redis confirms it. At the cap (#50), Redis refuses XADD
     # instead of running the host out of memory; the poller's buffer then fills and polling stops until the
     # writer drains the stream. How long an outage the cap holds is `redis_headroom_days` in the
     # `ingest_daily` view, whose migration repeats the cap: change both together.
@@ -109,7 +109,7 @@ services:
     # A stop lets polls in flight finish (a call's deadline is 25 s) and drains the buffer (30 s).
     stop_grace_period: 60s
 
-  # The only writer of patterns (note 0006): new pids every 5 minutes, every stored pid every hour. It
+  # The only writer of patterns: new pids every 5 minutes, every stored pid every hour. It
   # writes its requests and patterns to Postgres itself, and counts its requests in Redis.
   watcher:
     <<: *ingest

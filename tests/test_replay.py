@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.labels.replay: departures as they became known (note 0008).
+"""Tests for chicago_streets.labels.replay: departures as they became known.
 
 Every pattern and ping here is made up.
 """

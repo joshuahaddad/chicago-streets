@@ -1,4 +1,4 @@
-"""Tests for ingest.bus_tracker.watcher: which pids each pass fetches, and what a pass stores (note 0006)."""
+"""Tests for ingest.bus_tracker.watcher: which pids each pass fetches, and what a pass stores."""
 
 import json
 import logging

@@ -33,7 +33,7 @@ class ContractError(ChicagoStreetsError):
 
 @dataclass(frozen=True, kw_only=True)
 class Contract:
-    """A table of rows known over time (note 0008).
+    """A table of rows known over time.
 
     `key` says what a row describes: of two rows with the same key, the one with the later `known_at` replaces the
     other.

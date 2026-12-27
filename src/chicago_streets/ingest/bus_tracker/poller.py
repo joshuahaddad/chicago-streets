@@ -1,6 +1,6 @@
 """The poller: Bus Tracker's vehicles for each group of routes, handed to the writer through a buffer.
 
-The rules are in docs/design/0004-vehicle-positions.md. `groups` splits the schedule's bus routes,
+`groups` splits the schedule's bus routes,
 busiest first, into groups of up to 10. `poll` makes one poll of one group: one `get_vehicles` call
 under one `poll_id`. It hands every request the call sent to the buffer as a `PolledRequest`, a
 request whose call raised included, and returns when the group is due again.

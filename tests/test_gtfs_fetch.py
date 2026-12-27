@@ -1,4 +1,4 @@
-"""The daily fetch: a conditional GET for CTA's feed, the zip kept by feed ID, then the load (note 0003)."""
+"""The daily fetch: a conditional GET for CTA's feed, the zip kept by feed ID, then the load."""
 
 import logging
 import zipfile

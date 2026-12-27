@@ -1,1 +1,1 @@
-"""Point-in-time features for arrival prediction (note 0007): functions with a contract (`contracts`)."""
+"""Point-in-time features for arrival prediction: functions with a contract (`contracts`)."""

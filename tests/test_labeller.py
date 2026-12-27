@@ -1,4 +1,4 @@
-"""Tests for chicago_streets.labels.labeller: stop departures from positions (note 0005), and the labels a
+"""Tests for chicago_streets.labels.labeller: stop departures from positions, and the labels a
 rebuilt day gives.
 
 Every pattern and ping here is made up. The tests on a recorded day are in test_labeller_recorded.py.

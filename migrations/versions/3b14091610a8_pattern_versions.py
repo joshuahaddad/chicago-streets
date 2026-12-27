@@ -4,7 +4,7 @@ Revision ID: 3b14091610a8
 Revises: 7677fbfcbe61
 Create Date: 2026-12-13
 
-The rules are design note 0006's. A version is a run of identical content for one `pid`, keyed by when it was first
+A version is a run of identical content for one `pid`, keyed by when it was first
 seen, and its points are a second table under the same key. Times are timezone-naive UTC. A pid's versions may not
 overlap in time (an exclusion constraint, which needs btree_gist), so a position falls in at most one of them.
 

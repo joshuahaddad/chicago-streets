@@ -1,7 +1,7 @@
 """The schema the migrations in migrations/versions build.
 
-Design note 0004's request log, raw bodies and positions, note 0003's GTFS feeds, note 0006's pattern versions and
-note 0005's arrivals and note 0008's departures as they became known.
+The request log, raw bodies and positions, the GTFS feeds, the pattern versions, the arrivals, and the departures as
+they became known.
 """
 
 import dataclasses

@@ -1,6 +1,6 @@
 """The Bus Tracker client: the HTTP calls, and the retry loop every call shares.
 
-The rules are in docs/design/0002-bus-tracker-client.md. Every call asks by one ID parameter, up to 10
+Every call asks by one ID parameter, up to 10
 IDs at a time: `get_vehicles` by route (`rt`), `get_predictions_by_stop` by stop (`stpid`),
 `get_predictions_by_vehicle` by vehicle (`vid`) and `get_patterns` by pattern (`pid`). For predictions
 the caller picks whichever needs fewer calls. What
@@ -210,8 +210,8 @@ class CTABusAPI:
 
         Args:
             extra: query parameters this call adds to the ones every call sends.
-            parse: one body into records, read against `polled_at`, the request's end time (design note
-                0002). Raises MalformedResponse for a body that isn't a response.
+            parse: one body into records, read against `polled_at`, the request's end time. Raises
+                MalformedResponse for a body that isn't a response.
 
         Raises:
             ValueError: no IDs, or more than 10.

@@ -1,6 +1,6 @@
 """The daily fetch: download CTA's feed when it is newer than the newest loaded, keep it, and load it.
 
-The rules are in docs/design/0003-gtfs-schedule.md. `fetch_and_load` sends a GET with
+`fetch_and_load` sends a GET with
 If-Modified-Since set to the newest `published_at` in `gtfs_feed` and `gtfs_feed_refused`, so an
 unchanged feed, or one already refused, costs one small request (a 304). A new zip is streamed to a
 temporary file in the archive directory, renamed `<feed_id>.zip`, and loaded with `load_feed`, which

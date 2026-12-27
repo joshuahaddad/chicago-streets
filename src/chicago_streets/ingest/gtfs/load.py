@@ -1,6 +1,6 @@
 """Loading one GTFS feed into Postgres as a full copy, tagged with its feed ID.
 
-The rules are in docs/design/0003-gtfs-schedule.md. `feed_id` hashes the files inside a zip, so the
+`feed_id` hashes the files inside a zip, so the
 same files zipped again get the same ID. `load_feed` loads a feed in one transaction: the `gtfs_feed`
 row first, then every `.txt` file into its `gtfs_` table through `COPY`. A feed already loaded is
 skipped before any file is read. A load that fails rolls back, its `gtfs_feed` row with it, so the

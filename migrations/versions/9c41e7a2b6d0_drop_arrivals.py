@@ -4,7 +4,7 @@ Revision ID: 9c41e7a2b6d0
 Revises: 507d1063d3d4
 Create Date: 2026-12-20
 
-Design note 0008: a departure's label is its newest row in `departure_seen`, unless that row withdraws it.
+A departure's label is its newest row in `departure_seen`, unless that row withdraws it.
 `datasets.labels` reads it there, so one builder makes both the label and what features read of a departure.
 
 The table's rows aren't copied: `departure_seen` is rebuilt from positions. The upgrade refuses while the table

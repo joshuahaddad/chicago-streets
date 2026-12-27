@@ -21,7 +21,7 @@ from chicago_streets.ingest.bus_tracker.writer import PolledRequest
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests" / "fixtures" / "bus_tracker"
 
-# The Postgres the design names (note 0004). Tests run against a real one, never a mock (#4).
+# The versions compose.yaml runs. Tests run against a real one, never a mock (#4).
 POSTGRES_IMAGE = "postgres:18"
 REDIS_IMAGE = "redis:8"
 

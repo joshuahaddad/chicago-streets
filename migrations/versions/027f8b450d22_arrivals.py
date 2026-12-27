@@ -4,7 +4,7 @@ Revision ID: 027f8b450d22
 Revises: 3b14091610a8
 Create Date: 2026-12-15
 
-The rules are design note 0005's. One row is one bus departing one stop on one run: a run is (`vid`, `stsd`,
+One row is one bus departing one stop on one run: a run is (`vid`, `stsd`,
 `stst`), and `visit` counts that stop's visits within the run, so a pattern that passes a stop twice (route 43)
 gives two rows. The key leads with `stsd` because a rebuild deletes and inserts one service day. Times are
 timezone-naive UTC.

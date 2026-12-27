@@ -1,10 +1,10 @@
 """Stop departures from positions: the labeller.
 
-The rules, and the measurements behind each threshold, are in docs/design/0005-stop-departures.md. A run is
+A run is
 (`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't where their `pdist` says (`placed`), starts the
 trip at the later of `trip_start` and `first_stop_start`, cleans the rest (`clean`), and interpolates each stop's
 times on distance. `PatternFetches` says how well a departure's pattern was known. `labels.departure_seen` runs
-both for a service day; a label is each departure's newest row there (note 0008, `datasets.labels`).
+both for a service day; a label is each departure's newest row there (`datasets.labels`).
 """
 
 import bisect
@@ -26,7 +26,7 @@ MAX_SPEED = 70 * 5280 / 3600
 FEET_PER_DEGREE = 364_000
 # A ping at or before a pattern's first stop and farther than this from it, in feet, isn't at the trip's start.
 START_RADIUS = 1500
-# What makes a ping stale (see `stale`). Measured on 2026-12-10 and 12-14 (note 0005).
+# What makes a ping stale (see `stale`). Measured on 2026-12-10 and 12-14.
 STALE_GAP = timedelta(seconds=120)
 STALE_PDIST = 50
 STALE_DISTANCE = 1500
