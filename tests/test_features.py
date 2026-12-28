@@ -1,4 +1,5 @@
-"""Tests for chicago_streets.features and the join to them: each feature's rows, and that none knows the future."""
+"""Tests for the batch and streaming features and the join to them: each feature's rows, and that none knows
+the future."""
 
 import pkgutil
 import re
@@ -14,7 +15,7 @@ import pytest
 from conftest import polled, vehicle
 from polars.testing import assert_frame_equal
 
-from chicago_streets import datasets, features
+from chicago_streets import datasets
 from chicago_streets.asks import run_asks
 from chicago_streets.contracts import (
     TIME,
@@ -29,6 +30,7 @@ from chicago_streets.contracts import (
     pick,
 )
 from chicago_streets.datasets.pings import SCHEMA, pings
+from chicago_streets.features import batch, streaming
 from chicago_streets.features.batch import table
 from chicago_streets.features.batch.route_speed import route_speed, route_speed_day
 from chicago_streets.features.batch.table import REACH, add_day, build_of, newest_day, simulate, span, stored
@@ -93,14 +95,15 @@ INPUTS = {
     "pings": PINGS,
     "stsd": DAY,
 }
-FEATURES = contracted(features)
+# On-demand features need asks, and have their own tests (`test_on_demand`).
+FEATURES = [*contracted(batch), *contracted(streaming)]
 STORED = [feature for feature in FEATURES if build_of(feature)]
 WORKED_OUT = [step for step in FEATURES if step not in STORED]
 
 
 def test_the_features_are_found_one_a_module():
     assert {recent_speed, route_speed_day, route_speed} <= set(FEATURES)
-    found = pkgutil.walk_packages(features.__path__, f"{features.__name__}.")
+    found = [info for kind in (batch, streaming) for info in pkgutil.walk_packages(kind.__path__, f"{kind.__name__}.")]
     modules = [info.name for info in found if not info.ispkg and info.name != table.__name__]
     assert sorted(step.__module__ for step in FEATURES if isinstance(contract_of(step), Feature)) == sorted(modules)
 
@@ -163,7 +166,7 @@ def test_the_rows_known_at_a_time_are_the_same_without_the_inputs_known_after_it
 
 
 def positions(*pings):
-    return last_ping(pl.LazyFrame(pings, schema=SCHEMA)).sort("known_at").collect()["bus_ft"].to_list()
+    return last_ping(pl.LazyFrame(pings, schema=SCHEMA)).sort("known_at").collect()["bus_pdist"].to_list()
 
 
 def test_a_ping_that_lands_after_a_newer_one_does_not_move_the_bus_back():
