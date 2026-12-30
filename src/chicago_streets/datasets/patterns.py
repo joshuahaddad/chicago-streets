@@ -1,6 +1,6 @@
 """Patterns define the path the bus takes. They are defined by a pattern id (pid), include stops/seq steps (stpid, seq)
-and define pdist for a stop. known_at is when we first ingested. The pattern in force is returned including the newest
-before start."""
+and define pdist for a stop. known_at is when we stored the version (inserted_at), not its first_seen, which can be
+backdated to before we had it. The pattern in force is returned including the newest before start."""
 
 from datetime import datetime
 
@@ -20,16 +20,16 @@ SCHEMA = pl.Schema(
 
 QUERY = """
 WITH boundary AS (
-    SELECT DISTINCT ON (pid) pid, first_seen FROM pattern_version
-    WHERE first_seen < $1
-    ORDER BY pid, first_seen DESC
+    SELECT DISTINCT ON (pid) pid, first_seen, inserted_at FROM pattern_version
+    WHERE inserted_at < $1
+    ORDER BY pid, inserted_at DESC
 ), interior AS (
-    SELECT pid, first_seen FROM pattern_version
-    WHERE first_seen >= $1 AND first_seen <= $2
+    SELECT pid, first_seen, inserted_at FROM pattern_version
+    WHERE inserted_at >= $1 AND inserted_at <= $2
 ), versions AS (
     SELECT * FROM boundary UNION ALL SELECT * FROM interior
 )
-SELECT pid, stpid, seq, pdist, first_seen AS known_at
+SELECT pid, stpid, seq, pdist, inserted_at AS known_at
 FROM versions JOIN pattern_point USING (pid, first_seen)
 WHERE typ = 'S'
 """

@@ -177,7 +177,42 @@ def test_a_pattern_version_keeps_its_times_hash_direction_detour_and_length(data
         "rtdir": "text",
         "dtrid": "text",
         "ln": "double precision",
+        "inserted_at": "timestamp without time zone",
     }
+
+
+def test_a_stored_pattern_version_gets_the_time_its_request_was_stored(postgres, database):
+    config = Config(toml_file=str(REPO / "pyproject.toml"))
+    config.set_main_option("sqlalchemy.url", postgres.get_connection_url())
+    command.downgrade(config, "d8f1b6c3a940")
+    # By when it was sent and stored: one before the versions, a failed one, one for another pid, then the two that
+    # stored a version each, with a repeat between them.
+    requests = [
+        ("2026-12-05 07:00:00", "2026-12-05 07:00:01", "5432", None),
+        ("2026-12-05 13:00:00", "2026-12-05 13:00:01", "5432", "Transient"),
+        ("2026-12-05 13:30:00", "2026-12-05 13:30:01", "54321", None),
+        ("2026-12-05 14:00:00", "2026-12-05 14:00:02", "17,5432", None),
+        ("2026-12-05 15:00:00", "2026-12-05 15:00:02", "5432,17", None),
+        ("2026-12-05 16:00:00", "2026-12-05 16:00:03", "5432", None),
+    ]
+    with psycopg.connect(database) as conn:
+        for number, (sent, stored, pids, error) in enumerate(requests):
+            conn.execute(
+                """
+                INSERT INTO request_log (poll_id, request_number, call, params, error, request_start_time,
+                                         request_end_time, inserted_at)
+                VALUES (gen_random_uuid(), %s, 'getpatterns', jsonb_build_object('pid', %s::text), %s, %s, %s, %s)
+                """,
+                (number, pids, error, sent, stored, stored),
+            )
+        insert_version(conn, "2026-12-05 08:00:00", "2026-12-05 15:00:00")  # Backdated.
+        insert_version(conn, "2026-12-05 16:00:00", "2026-12-05 16:00:00")
+
+    command.upgrade(config, "head")
+
+    with psycopg.connect(database) as conn:
+        times = conn.execute("SELECT inserted_at::text FROM pattern_version ORDER BY first_seen").fetchall()
+    assert times == [("2026-12-05 14:00:02",), ("2026-12-05 16:00:03",)]
 
 
 def test_a_pattern_point_has_the_fields_of_a_point(database):
