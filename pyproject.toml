@@ -40,6 +40,13 @@ orchestration = [
     "dagster-webserver>=1.12",
 ]
 
+# What chicago_streets_explorer needs besides (explorer/README.md): never in an image.
+explorer = [
+    "fastapi>=0.120",
+    "numpy>=2.3",
+    "uvicorn>=0.38",
+]
+
 [build-system]
 requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
@@ -49,7 +56,7 @@ package-dir = {"" = "src"}
 
 [tool.uv]
 package = true
-default-groups = ["dev", "orchestration"]
+default-groups = ["dev", "orchestration", "explorer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

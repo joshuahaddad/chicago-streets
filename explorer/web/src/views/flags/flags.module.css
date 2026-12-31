@@ -1,0 +1,63 @@
+.flags {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.flags th {
+  padding: 0 12px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-weight: 500;
+  text-align: left;
+}
+
+.flags td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  vertical-align: top;
+}
+
+.flags tbody tr:hover {
+  background: var(--bg-subtle);
+}
+
+.when,
+.kind {
+  white-space: nowrap;
+}
+
+.when {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.kind {
+  font-weight: 500;
+}
+
+.note {
+  width: 50%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.target {
+  min-width: 220px;
+}
+
+.flags td.actions {
+  width: 170px;
+  padding-block: 3px;
+  text-align: right;
+}
+
+.confirm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.delete {
+  color: var(--bad);
+}
