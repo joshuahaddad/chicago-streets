@@ -1,0 +1,56 @@
+namespace cs.pipeline
+
+@derive(Table)
+struct Speeds {
+    @Table(key: true) vid: Vec<u32>
+    fps: cs.frame.Nullable<f64>
+    known_at: Times<Known>
+}
+
+priv fn speeds(vids: Vec<u32>, at: Vec<i64>) -> Speeds {
+    let fps = cs.frame.Nullable.with_capacity<f64>(vids.len())
+    for _ in vids { fps.push(.Some(1.0)) }
+    Speeds { vid: vids.clone(), fps: move fps, known_at: Times<Known> { us: at.clone() } }
+}
+
+test "a table whose rows repeat a key at one time is refused, and one at another time isn't" {
+    assert checked(speeds([1, 1, 2], [5, 6, 5]))?.vid.len() == 3
+    let broken = try checked(speeds([1, 1, 2], [5, 5, 5]))
+    assert broken.err() == .Some(Broken { table: "cs.pipeline.Speeds", reason: "1 rows repeat another's key" })
+}
+
+test "a table whose columns aren't of one height is refused" {
+    let broken = try checked(speeds([1, 1, 2], [5, 6]))
+    assert broken.err() == .Some(Broken { table: "cs.pipeline.Speeds", reason: "its columns have 3 and 2 rows" })
+}
+
+impl Feature for Speeds {
+    fn max_age() -> i64 { 10 }
+    fn reach() -> i64 { 3 }
+    fn known_at(t: Self) -> view Times<Known> { t.known_at }
+}
+impl Keyed<u32> for Speeds { fn key(t: Self, row: u64) -> u32 { t.vid[row] } }
+
+test "an ask gets the newest row known by then, and none when there is none or it is too old" {
+    let feature = speeds([1, 1, 2], [5, 1, 1])
+    let made_at = Times<Asked> { us: [16, 5, 4, 0, 15] }
+    assert as_of(feature, [1u32, 1, 1, 1, 1], made_at) == [cs.frame.NONE, 0, 1, cs.frame.NONE, 0]
+}
+
+test "a feature's inputs start its max_age and its reach before the first ask" {
+    let asked = Span.of(Times<Asked> { us: [50, 40, 60] })?
+    assert asked == Span { start: 40, end: 60 }
+    assert rows_for<Speeds>(asked) == Span { start: 30, end: 60 }
+    assert inputs_for<Speeds>(rows_for<Speeds>(asked)) == Span { start: 27, end: 60 }
+}
+
+test "no asks is an error" {
+    assert (try Span.of(Times<Asked> { us: [] })).err() == .Some(NoAsks {})
+}
+
+test "the widest of the spans wanted covers each" (seed: u64, mut t: std.Tape) {
+    let (a, b) = (t.pick(50).to_i64(), t.pick(50).to_i64())
+    let one = Span { start: a, end: a + t.pick(50).to_i64() }
+    let two = Span { start: b, end: b + t.pick(50).to_i64() }
+    assert one.with(two).covers(one) && one.with(two).covers(two)
+}

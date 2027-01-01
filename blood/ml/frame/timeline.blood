@@ -1,0 +1,97 @@
+namespace cs.frame
+
+/// Rows by key, each key's in time order: what an as-of join looks up.
+pub struct Timeline<K> {
+    pub index: Index<K>
+    /// Where each key's rows start in `rows` and `at`, and one more, the end.
+    priv starts: Vec<u32>
+    priv rows: Vec<u32>
+    priv at: Vec<i64>
+}
+
+/// Rows at one time keep their order.
+pub fn Timeline.build<K: std.Copy + Eq + Hash>(rows: u64, key: |u64| -> K from {}, at: (u64) -> i64) -> Timeline<K> {
+    let index = Index.build(rows, key)
+    let groups = index.keys.len()
+    let starts: Vec<u32> = Vec.filled(groups + 1, 0)
+    for g in index.of { starts[g.to_u64() + 1] += 1 }
+    for g in 0..groups { starts[g + 1] += starts[g] }
+    let next = starts.clone()
+    let order: Vec<u32> = Vec.filled(rows, 0)
+    let times: Vec<i64> = Vec.filled(rows, 0)
+    for row in 0..rows {
+        let g = index.of[row].to_u64()
+        let to = next[g].to_u64()
+        order[to] = row.to_u32()
+        times[to] = at(row)
+        next[g] += 1
+    }
+    for g in 0..groups { sort_span(mut order, mut times, starts[g].to_u64(), starts[g + 1].to_u64()) }
+    Timeline<K> { index: move index, starts: move starts, rows: move order, at: move times }
+}
+
+/// Sort `at[from..to]`, and `rows` with it. Stable.
+priv fn sort_span(mut rows: Vec<u32>, mut at: Vec<i64>, from: u64, to: u64) {
+    let sorted = true
+    for i in from + 1..to { if at[i - 1] > at[i] { sorted = false } }
+    if sorted { return }
+    let pairs: Vec<(i64, u32)> = Vec.with_capacity<(i64, u32)>(to - from)
+    for i in from..to { pairs.push((at[i], rows[i])) }
+    // A row's number breaks a tie, so the order is the one a stable sort gives.
+    pairs.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in from..to {
+        at[i] = pairs[i - from].0
+        rows[i] = pairs[i - from].1
+    }
+}
+
+/// How many rows a key has, by its number: 0 for `NONE`.
+@inline
+pub fn Timeline.count<K>(t: Timeline<K>, g: u32) -> u32 {
+    if g == NONE { 0 } else { t.starts[g.to_u64() + 1] - t.starts[g.to_u64()] }
+}
+
+/// How many keys there are, and a key's rows in time order.
+pub fn Timeline.groups<K>(t: Timeline<K>) -> u64 { t.index.keys.len() }
+pub fn Timeline.rows_of<K>(t: Timeline<K>, group: u64) -> [u32] from { t } {
+    t.rows.view_of()[t.starts[group].to_u64()..t.starts[group + 1].to_u64()]
+}
+
+/// The key's newest row at or before `when`, not over `tolerance` older; `NONE` when it has none.
+@inline
+pub fn Timeline.before<K: std.Copy + Eq + Hash>(t: Timeline<K>, k: K, when: i64, tolerance: i64) -> u32 {
+    let g = t.index.find(k)
+    if g == NONE { return NONE }
+    let from = t.starts[g.to_u64()].to_u64()
+    // The first row after `when`.
+    let past = t.bound(from, t.starts[g.to_u64() + 1].to_u64(), when, true)
+    if past == from || when - t.at[past - 1] > tolerance { NONE } else { t.rows[past - 1] }
+}
+
+/// The key's first row at or after `when`, not over `tolerance` newer; `NONE` when it has none.
+@inline
+pub fn Timeline.after<K: std.Copy + Eq + Hash>(t: Timeline<K>, k: K, when: i64, tolerance: i64) -> u32 {
+    t.after_in(t.index.find(k), when, tolerance)
+}
+
+/// `after`, for a key whose number is known.
+@inline
+pub fn Timeline.after_in<K>(t: Timeline<K>, g: u32, when: i64, tolerance: i64) -> u32 {
+    if g == NONE { return NONE }
+    let to = t.starts[g.to_u64() + 1].to_u64()
+    let first = t.bound(t.starts[g.to_u64()].to_u64(), to, when, false)
+    if first == to || t.at[first] - when > tolerance { NONE } else { t.rows[first] }
+}
+
+/// The first place in `from..to` whose time is at least `when`, or over it when `over`.
+@inline
+priv fn Timeline.bound<K>(t: Timeline<K>, from: u64, to: u64, when: i64, over: bool) -> u64 {
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = t.at[mid]
+        if at < when || (over && at == when) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

@@ -1,0 +1,10 @@
+/// `cs.datasets`: the tables features, labels and metrics are made from, each behind a service.
+Package {
+    name: "cs.datasets"
+    caps: []
+    deps: [
+        Dep { name: "cs.core" },
+        Dep { name: "cs.frame" },
+        Dep { name: "cs.pipeline" },
+    ]
+}

@@ -1,0 +1,128 @@
+namespace cs.pipeline
+
+/// When a bus was somewhere, when we knew it, and when a prediction is asked for. They are all microseconds since the
+/// epoch, UTC, and a column of one can't be passed for another: joining on `Happened` in place of `Known` is how a
+/// model learns the future, and it doesn't compile.
+@derive(Copy)
+pub struct Happened {}
+@derive(Copy)
+pub struct Known {}
+@derive(Copy)
+pub struct Asked {}
+
+/// A column of times of one kind.
+pub struct Times<Kind> { pub us: Vec<i64> }
+
+/// A step broke its table's contract.
+@derive(Eq, Show)
+pub struct Broken {
+    pub table: str
+    pub reason: str
+}
+
+/// A column: what `Table` needs of each of its fields.
+pub trait Column {
+    fn rows(c: Self) -> u64;
+    /// `seed` mixed with the value at `row`.
+    fn mix(c: Self, row: u64, seed: u64) -> u64;
+    fn same(c: Self, a: u64, b: u64) -> bool;
+}
+
+impl<T: Eq + Hash> Column for Vec<T> {
+    fn rows(c: Self) -> u64 { c.len() }
+    @inline fn mix(c: Self, row: u64, seed: u64) -> u64 { std.hash.wymix(c[row].hash() ^ seed, 0xe7037ed1a0b428db) }
+    @inline fn same(c: Self, a: u64, b: u64) -> bool { c[a] == c[b] }
+}
+
+impl<Kind> Column for Times<Kind> {
+    fn rows(c: Self) -> u64 { c.us.len() }
+    @inline fn mix(c: Self, row: u64, seed: u64) -> u64 { std.hash.wymix(c.us[row].to_u64() ^ seed, 0xe7037ed1a0b428db) }
+    @inline fn same(c: Self, a: u64, b: u64) -> bool { c.us[a] == c.us[b] }
+}
+
+impl<T: std.Copy + Eq + Hash> Column for cs.frame.Nullable<T> {
+    fn rows(c: Self) -> u64 { c.len() }
+    fn mix(c: Self, row: u64, seed: u64) -> u64 {
+        if c.at(row) is .Some(x) { std.hash.wymix(x.hash() ^ seed, 0xe7037ed1a0b428db) } else { seed }
+    }
+    fn same(c: Self, a: u64, b: u64) -> bool { c.at(a) == c.at(b) }
+}
+
+/// A struct of columns, a row of each saying one thing. Mark what a row describes with `@cs.pipeline.Table(key: true)`:
+/// of two rows with one key, the one known later replaces the other. So no two may have one key and one `known_at`.
+///
+/// Deriving it is refused for a table with no key, or with a key that says nothing but when.
+@deriver(derive_table, attrs: TableAttrs, uses: [cs.pipeline.Column])
+pub trait Table {
+    fn name() -> str from {};
+    /// Each column's rows, in order.
+    fn heights(t: Self) -> Vec<u64>;
+    fn row_hash(t: Self, row: u64) -> u64;
+    fn same_row(t: Self, a: u64, b: u64) -> bool;
+}
+
+@derive(Copy)
+pub struct TableAttrs { pub key: bool = false }
+
+/// The table, once its columns are seen to be of one height and no row repeats another's key and `known_at`.
+pub fn checked<T: Table>(move t: T) -> T fails { Broken } {
+    let heights = Table.heights(t)
+    let rows = heights[0]
+    for height in heights {
+        if height != rows { fail Broken { table: Table.name<T>(), reason: "its columns have $rows and $height rows" } }
+    }
+    let repeated = repeated_rows(t, rows)
+    if repeated > 0 { fail Broken { table: Table.name<T>(), reason: "$repeated rows repeat another's key" } }
+    move t
+}
+
+priv fn repeated_rows<T: Table>(t: T, rows: u64) -> u64 {
+    let size: u64 = 16
+    while size < rows * 2 { size *= 2 }
+    // A row's number plus 1, or 0.
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let repeated: u64 = 0
+    for row in 0..rows {
+        let at = t.row_hash(row) & (size - 1)
+        while slots[at] != 0 && !t.same_row((slots[at] - 1).to_u64(), row) { at = (at + 1) & (size - 1) }
+        if slots[at] == 0 { slots[at] = row.to_u32() + 1 } else { repeated += 1 }
+    }
+    repeated
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_table(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let column = std.meta.declared_use(s, "cs.pipeline.Column")?
+        let info = std.meta.def_info(s, s.target)
+        let b = std.meta.builder(s)
+        let t = std.meta.param(mut b, 0)
+        let row = std.meta.param(mut b, 1)
+        let other = std.meta.param(mut b, 2)
+        let heights: Vec<std.meta.Expr> = []
+        let hash = quote { 0u64 }
+        let same = quote { true }
+        let keys: u64 = 0
+        for f in s.fields() {
+            let c = quote { $t.$(f.name) }
+            heights.push(quote { $column.rows($c) })
+            let key = std.meta.attr_bool(f.attrs, "key")?
+            if key { keys += 1 }
+            if key || f.name == "known_at" {
+                hash = quote { $column.mix($c, $row, $hash) }
+                same = quote { $same && $column.same($c, $row, $other) }
+            }
+        }
+        if keys == 0 {
+            fail std.meta.Refused { field: "", reason: "mark what a row describes with `@cs.pipeline.Table(key: true)`" }
+        }
+        let name = info.path
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "name", overflow: .Default, body: quote { $name } },
+            std.meta.ImplFn { name: "heights", overflow: .Default, body: quote { [..$heights] } },
+            std.meta.ImplFn { name: "row_hash", overflow: .Default, body: hash },
+            std.meta.ImplFn { name: "same_row", overflow: .Default, body: same },
+        ])
+    } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}

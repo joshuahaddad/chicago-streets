@@ -1,0 +1,57 @@
+namespace cs.datasets
+
+priv fn stop(text: str, day: i32) -> RunStop {
+    RunStop {
+        stsd: day, stst: 40001, vid: cs.frame.Id.of("9001") ?? cs.frame.Id.none(),
+        stpid: cs.frame.Id.of(text) ?? cs.frame.Id.none(),
+    }
+}
+
+/// Labels of one run on service day 1, as a stop and when the bus left it.
+priv fn visits(rows: [(str, i64)], day: i32) -> Labels {
+    let out = Labels {
+        stop: [], departed_at: .{ us: [] }, arrived_at: cs.frame.Nullable.with_capacity<i64>(0),
+        bracket_s: cs.frame.Nullable.with_capacity<f64>(0), pattern_gap_s: cs.frame.Nullable.with_capacity<f64>(0),
+    }
+    for (stpid, departed) in rows {
+        out.stop.push(stop(stpid, day))
+        out.departed_at.us.push(departed)
+        out.arrived_at.push(.Some(departed - 1))
+        out.bracket_s.push(.Some(30.0))
+        out.pattern_gap_s.push(.None)
+    }
+    out
+}
+
+/// Each row's departure (-1 for none) and visits, for predictions as when they were made and their stop.
+priv fn matches(made: [(i64, str)], labels: Labels) -> Vec<(i64, u32)> {
+    let (stops, made_at): (Vec<RunStop>, Vec<i64>) = ([], [])
+    for (at, stpid) in made {
+        stops.push(stop(stpid, 1))
+        made_at.push(at)
+    }
+    let m = with_labels(stops, .{ us: move made_at }, labels)
+    assert m.predictions == made.len()
+    let departed = m.departed_at(labels)
+    let out: Vec<(i64, u32)> = []
+    for row in 0..m.label.len() { out.push((departed.at(row) ?? -1, m.visits[row])) }
+    out
+}
+
+test "a prediction gets the next visit to depart, and a visit no prediction matched shows alone" {
+    assert matches([(0, "B")], visits([("B", 5), ("A", 1)], 1)) == [(5, 1), (1, 1)]
+    // B's only visit left before, and the run never serves C.
+    assert matches([(10, "B"), (0, "C")], visits([("B", 5)], 1)) == [(-1, 1), (-1, 0), (5, 1)]
+    // Made as it departs.
+    assert matches([(5, "B")], visits([("B", 5)], 1)) == [(5, 1)]
+}
+
+test "a stop passed twice gives each prediction the visit to come, in the predictions' order" {
+    let twice = visits([("A", 5), ("A", 30)], 1)
+    assert matches([(10, "A"), (0, "A"), (0, "A")], twice) == [(30, 2), (5, 2), (5, 2)]
+    assert matches([(0, "A")], twice) == [(5, 2), (30, 2)]
+}
+
+test "a label of another service day matches no prediction" {
+    assert matches([(0, "B")], visits([("B", 5)], 2)) == [(-1, 0), (5, 1)]
+}

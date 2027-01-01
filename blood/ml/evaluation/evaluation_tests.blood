@@ -1,0 +1,82 @@
+namespace cs.evaluation
+
+/// Times in seconds as microseconds, and -1 for one that is unknown.
+priv fn at(seconds: [i64], row: u64) -> Option<i64> {
+    if seconds[row] == -1 { .None } else { .Some(seconds[row] * 1_000_000) }
+}
+
+priv fn scored(predicted: [i64], actual: [i64]) -> Metrics {
+    evaluate(predicted.len(), { i => at(predicted, i) }, { i => at(actual, i) })
+}
+
+test "the four metrics on a case worked by hand" {
+    // Errors -30, 10, 20, 40, 60 s. P90 is at rank 0.9 * 4 = 3.6 of their sizes: 40 + 0.6 * (60 - 40).
+    let want = Metrics { n: 5, mae_s: .Some(32.0), p90_s: .Some(52.0), bias_s: .Some(20.0) }
+    assert scored([70, 210, 320, 440, 560], [100, 200, 300, 400, 500]) == want
+    // A row without one of its times isn't scored.
+    assert scored([70, 210, 320, 440, 560, 100, -1], [100, 200, 300, 400, 500, -1, 100]) == want
+}
+
+test "a late prediction is a positive error, and a fraction of a second is kept" {
+    assert scored([160], [100]).bias_s == .Some(60.0)
+    assert evaluate(1, { _ => .Some(1_500_000) }, { _ => .Some(0) }).mae_s == .Some(1.5)
+}
+
+test "nothing to score gives no metrics" {
+    assert scored([100], [-1]) == Metrics { n: 0, mae_s: .None, p90_s: .None, bias_s: .None }
+}
+
+test "by a pair of columns there is a row for each pair, in order" {
+    let (route, hour) = ([9u32, 9, 9, 66], [8u32, 7, 8, 7])
+    let pred = [10i64, 20, 30, 40]
+    let out = evaluate_by(4, { i => (route[i], hour[i]) }, { i => at(pred, i) }, { _ => .Some(0) })
+    assert out.map({ r => (r.0, r.1.n, r.1.mae_s) }) == [
+        ((9u32, 7u32), 1u64, Option.Some(20.0)), ((9, 8), 2, .Some(20.0)), ((66, 7), 1, .Some(40.0)),
+    ]
+}
+
+test "groups score as they would alone, whatever the rows" (seed: u64, mut t: std.Tape) {
+    let rows = t.pick(60)
+    let (group, pred, target): (Vec<u32>, Vec<i64>, Vec<i64>) = ([], [], [])
+    for _ in 0..rows {
+        group.push(t.pick(4).to_u32())
+        pred.push(t.pick(100).to_i64() - 1)
+        target.push(t.pick(100).to_i64() - 1)
+    }
+    let out = evaluate_by(rows, { i => group[i] }, { i => at(pred, i) }, { i => at(target, i) })
+    for g in 0u32..4 {
+        let alone = evaluate(rows, { i => if group[i] == g { at(pred, i) } else { .None } }, { i => at(target, i) })
+        let found: Option<Metrics> = .None
+        for (key, m) in out { if key == g { found = .Some(m) } }
+        assert found == if alone.n == 0 { .None } else { .Some(alone) }
+    }
+}
+
+test "a horizon band holds its start and not its end" {
+    let want: [(i64, str); 10] = [
+        (-1, "-"), (0, "0-2 min"), (119, "0-2 min"), (120, "2-5 min"), (299, "2-5 min"), (300, "5-10 min"),
+        (600, "10-20 min"), (1200, "20-30 min"), (1799, "20-30 min"), (1800, "-"),
+    ]
+    for (ahead, band) in want {
+        let text = if horizon(ahead * cs.core.SECOND, 0) is .Some(b) { "$b" } else { "-" }
+        assert text == band
+    }
+}
+
+test "banded by the predicted time, a late bus stays in the band its prediction gave" {
+    // Predicted 25 minutes ahead, and left 35 minutes ahead: by the outcome it is in no band.
+    let (predicted, departed) = ([1500i64], [2100i64])
+    assert horizon(departed[0] * cs.core.SECOND, 0).is_none()
+    let out = evaluate_by(
+        1, { i => horizon(predicted[i] * cs.core.SECOND, 0) }, { i => at(predicted, i) }, { i => at(departed, i) })
+    assert out.len() == 1 && out[0].0 == .Some(.From20To30) && out[0].1.bias_s == .Some(-600.0)
+}
+
+test "the bands are in band order, not in their names'" {
+    let departed = [700i64, 1300, 30, 200, 400]
+    let out = evaluate_by(
+        5, { i => horizon(departed[i] * cs.core.SECOND, 0) }, { i => at(departed, i) }, { i => at(departed, i) })
+    assert out.map({ r => r.0 }) == [
+        .Some(.From0To2), .Some(.From2To5), .Some(.From5To10), .Some(.From10To20), .Some(.From20To30),
+    ]
+}

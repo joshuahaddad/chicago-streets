@@ -1,0 +1,76 @@
+namespace cs.evaluation
+
+/// How wrong a predictor is, in seconds, over the `n` rows with both a prediction and a target.
+@derive(Copy, Eq, Show)
+pub struct Metrics {
+    pub n: u64
+    /// Mean absolute error. None when nothing was scored, like the two below.
+    pub mae_s: Option<f64>
+    /// The 90th percentile of the absolute error.
+    pub p90_s: Option<f64>
+    /// Mean signed error: positive is a prediction late.
+    pub bias_s: Option<f64>
+}
+
+/// The metrics of these errors, in microseconds. Reorders them, and leaves them absolute.
+fn of_errors(mut errors: [i64]) -> Metrics {
+    if errors.len() == 0 { return Metrics { n: 0, mae_s: .None, p90_s: .None, bias_s: .None } }
+    let (signed, absolute): (i64, i64) = (0, 0)
+    for i in 0..errors.len() {
+        signed += errors[i]
+        errors[i] = if errors[i] < 0 { -errors[i] } else { errors[i] }
+        absolute += errors[i]
+    }
+    let scale = errors.len().to_f64() * 1e6
+    Metrics {
+        n: errors.len(),
+        mae_s: .Some(absolute.to_f64() / scale),
+        p90_s: cs.frame.quantile(mut errors, 0.9).map({ move us => us / 1e6 }),
+        bias_s: .Some(signed.to_f64() / scale),
+    }
+}
+
+/// The error of a prediction against a target, two times in microseconds, over `rows` rows. One where either is
+/// unknown is not scored.
+///
+/// Scoring against departure or arrival, or another predictor, is another pair of closures.
+pub fn evaluate(rows: u64, pred: (u64) -> Option<i64>, target: (u64) -> Option<i64>) -> Metrics {
+    let errors: Vec<i64> = Vec.with_capacity<i64>(rows)
+    for row in 0..rows {
+        if pred(row) is .Some(p) && target(row) is .Some(t) { errors.push(p - t) }
+    }
+    of_errors(mut errors)
+}
+
+/// `evaluate` for each group that has a row scored, in the groups' order.
+pub fn evaluate_by<G: std.Copy + Eq + Hash + Ord>(
+    rows: u64, by: |u64| -> G from {}, pred: (u64) -> Option<i64>, target: (u64) -> Option<i64>,
+) -> Vec<(G, Metrics)> {
+    let errors: Vec<i64> = Vec.with_capacity<i64>(rows)
+    let scored: Vec<u32> = Vec.with_capacity<u32>(rows)
+    for row in 0..rows {
+        if pred(row) is .Some(p) && target(row) is .Some(t) {
+            errors.push(p - t)
+            scored.push(row.to_u32())
+        }
+    }
+    let groups = cs.frame.Index.build(scored.len(), { i => by(scored[i].to_u64()) })
+    // Each group's errors, one group after another.
+    let starts: Vec<u64> = Vec.filled(groups.keys.len() + 1, 0)
+    for g in groups.of { starts[g.to_u64() + 1] += 1 }
+    for g in 0..groups.keys.len() { starts[g + 1] += starts[g] }
+    let next = starts.clone()
+    let grouped: Vec<i64> = Vec.filled(errors.len(), 0)
+    for i in 0..errors.len() {
+        let g = groups.of[i].to_u64()
+        grouped[next[g]] = errors[i]
+        next[g] += 1
+    }
+    let out: Vec<(G, Metrics)> = []
+    for g in 0..groups.keys.len() {
+        let .Some(key) = groups.keys.get_cloned(g) else { continue }
+        out.push((key, of_errors(mut grouped[starts[g]..starts[g + 1]])))
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}

@@ -1,0 +1,65 @@
+namespace cs.frame
+
+/// The distinct keys of some rows, numbered in the order they first appear.
+pub struct Index<K> {
+    /// The number of each row's key.
+    pub of: Vec<u32>
+    pub keys: Vec<K>
+    /// Open addressing, at most half full: a key's number plus 1, or 0.
+    priv slots: Vec<u32>
+}
+
+pub fn Index.build<K: std.Copy + Eq + Hash>(rows: u64, key: |u64| -> K from {}) -> Index<K> {
+    let ix = Index<K> { of: Vec.with_capacity<u32>(rows), keys: [], slots: Vec.filled(1024, 0) }
+    for row in 0..rows {
+        let k = key(row)
+        let mask = ix.slots.len() - 1
+        let at = k.hash() & mask
+        while ix.slots[at] != 0 && ix.keys[(ix.slots[at] - 1).to_u64()] != k { at = (at + 1) & mask }
+        if ix.slots[at] == 0 {
+            ix.keys.push(k)
+            ix.slots[at] = ix.keys.len().to_u32()
+            ix.of.push(ix.keys.len().to_u32() - 1)
+            if ix.keys.len() * 2 > ix.slots.len() { ix.grow() }
+        } else {
+            ix.of.push(ix.slots[at] - 1)
+        }
+    }
+    ix
+}
+
+priv fn Index.grow<K: std.Copy + Eq + Hash>(mut ix: Index<K>) {
+    let slots: Vec<u32> = Vec.filled(ix.slots.len() * 4, 0)
+    let mask = slots.len() - 1
+    for i in 0..ix.keys.len() {
+        let at = ix.keys[i].hash() & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = i.to_u32() + 1
+    }
+    ix.slots = move slots
+}
+
+/// The number of a key, or `NONE`.
+@inline
+pub fn Index.find<K: std.Copy + Eq + Hash>(ix: Index<K>, k: K) -> u32 {
+    let mask = ix.slots.len() - 1
+    let at = k.hash() & mask
+    while ix.slots[at] != 0 {
+        let n = ix.slots[at] - 1
+        if ix.keys[n.to_u64()] == k { return n }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+/// How many rows repeat another's key.
+pub fn repeats<K: std.Copy + Eq + Hash>(rows: u64, key: |u64| -> K from {}) -> u64 {
+    rows - Index.build(rows, key).keys.len()
+}
+
+/// Sums of `value` by group number.
+pub fn sum_by(of: [u32], groups: u64, value: (u64) -> i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(groups, 0)
+    for row in 0..of.len() { out[of[row].to_u64()] += value(row) }
+    out
+}

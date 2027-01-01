@@ -1,0 +1,33 @@
+namespace cs.frame
+
+/// A run of rows in time order, as far back as a period: its first and last are what a rolling sum or speed needs.
+pub struct Window {
+    priv at: Vec<i64>
+    priv rows: Vec<u32>
+    priv first: u64
+}
+
+pub fn Window.new() -> Window { Window { at: [], rows: [], first: 0 } }
+
+/// Rows must be added in time order.
+pub fn Window.push(mut w: Window, at: i64, row: u32) requires w.at.len() == 0 || w.at[w.at.len() - 1] <= at {
+    w.at.push(at)
+    w.rows.push(row)
+}
+
+/// The first and last rows not over `period` before `now`, both ends included.
+pub fn Window.ends(mut w: Window, now: i64, period: i64) -> Option<(u32, u32)> {
+    while w.first < w.at.len() && now - w.at[w.first] > period { w.first += 1 }
+    if w.first == w.at.len() { .None } else { .Some((w.rows[w.first], w.rows[w.rows.len() - 1])) }
+}
+
+/// The quantile of some integers, between the two nearest ranks. Reorders `xs`. None when it is empty.
+pub fn quantile(mut xs: [i64], q: f64) -> Option<f64> requires q >= 0.0 && q <= 1.0 {
+    if xs.len() == 0 { return .None }
+    let rank = q * (xs.len() - 1).to_f64()
+    let low = rank.to_u64()
+    let high = if rank > low.to_f64() { low + 1 } else { low }
+    std.slice.sort_i64(mut xs)
+    let (a, b) = (xs[low].to_f64(), xs[high].to_f64())
+    .Some(a + (b - a) * (rank - low.to_f64()))
+}
