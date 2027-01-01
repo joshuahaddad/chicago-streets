@@ -1,0 +1,12 @@
+/// The daily jobs as a command: `blood run cs.jobs.main -- departure_seen 2026-12-15`, with the database's URL in
+/// `DATABASE_URL`. It logs to stderr, and exits 0 when the day is stored, 1 when trying again may help and 2 when it
+/// won't (`cs.daily.run`).
+///
+/// It is a package of its own for the reason `cs.gtfs_fetch` is.
+namespace cs.jobs
+
+pub fn main() -> u8 {
+    provide {
+        cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}),
+    } { cs.daily.run(std.os.args()) }
+}

@@ -14,8 +14,8 @@ priv struct Ids { bad: Option<BadId> = .None }
 @inline
 priv fn Ids.of<K>(mut ids: Ids, column: str, text: [u8]) -> cs.frame.Id<K> fails { cs.database.Error } {
     cs.frame.Id.of<K>(text) catch {
-        cs.frame.NotAnId { text } => {
-            ids.bad = .Some(BadId { column: column.clone(), text })
+        cs.frame.NotAnId { text: long } => {
+            ids.bad = .Some(BadId { column: column.clone(), text: long })
             fail cs.database.Error.Mistyped
         }
     }

@@ -1,0 +1,172 @@
+namespace cs.sources
+
+/// 2026-11-28, in CST: the service day starts at 06:00 UTC.
+const DAY: i64 = 20785
+const MINUTE: i64 = cs.core.MINUTE
+const SECOND: i64 = cs.core.SECOND
+const DAY_START: i64 = DAY * cs.core.DAY + 6 * cs.core.HOUR
+const NOON: i64 = DAY * cs.core.DAY + 18 * cs.core.HOUR
+
+fn run_sql(mut c: cs.database.Conn, sql: str, values: [cs.database.Value]) needs { cs.database.Live } fails { cs.database.Error } {
+    let _ = c.query(sql, values)?
+}
+
+/// One entry of a getpredictions body: bus 9001's, on run 40001 of `DAY`, with `fields` in place of its own.
+fn prediction(stpid: str, fields: [(str, str)] = []) -> str {
+    let entry: Vec<(str, str)> = [
+        ("vid", "\"9001\""), ("rt", "\"22\""), ("stst", "40001"), ("stsd", "\"2026-11-28\""), ("stpid", "\"$stpid\""),
+        ("prdtm", "\"${(NOON + 6 * MINUTE) / 1000}\""),
+    ]
+    let parts: Vec<str> = []
+    for (name, value) in entry {
+        let chosen = value.clone()
+        for (other, instead) in fields { if other == name { chosen = instead.clone() } }
+        parts.push("\"$name\": $chosen")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+fn body(entries: Vec<str>) -> str { "{\"bustime-response\": {\"prd\": [${std.text.join(entries, ", ")}]}}" }
+
+fn store(
+    mut c: cs.database.Conn, started: i64, raw: str, error: Option<str> = .None, call: str = "getpredictions",
+) needs { cs.database.Live } fails { cs.database.Error } {
+    run_sql(
+        mut c,
+        "WITH r AS (INSERT INTO request_log (poll_id, request_number, call, params, error, request_start_time, request_end_time)
+                    VALUES (gen_random_uuid(), 1, $$1, '{}', $$2, $$3, $$3) RETURNING poll_id)
+         INSERT INTO raw_body SELECT poll_id, 1, convert_to($$4, 'UTF8') FROM r",
+        [.Text(call.clone()), if error is .Some(e) { .Text(e.clone()) } else { .Null }, .Time(started), .Text(raw.clone())],
+    )?
+}
+
+/// The stops predicted, in order.
+fn stops(t: cs.datasets.Predictions) -> Vec<str> {
+    let out = [s.stpid.text() for s in t.stop]
+    out.sort()
+    out
+}
+
+@tag("postgres")
+test "a prediction is held at its request's start and read from the body" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            store(mut c, NOON + 1_500_000, body([prediction("9101")]))?
+            let t = cta_predictions(mut c, DAY)?
+            assert t.made_at.us == [NOON + 1_500_000] && t.predicted_at == [NOON + 6 * MINUTE]
+            let s = t.stop[0]
+            assert s.stsd == DAY.to_i32() && s.stst == 40001 && s.vid.text() == "9001" && s.stpid.text() == "9101" && t.rt[0].text() == "22"
+        }?
+    }
+}
+
+@tag("postgres")
+test "a request with an error is left out whatever its body, and so is a prediction with a field missing or mistyped" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            store(mut c, NOON, body([prediction("A")]), .Some("RequestRejected"))?
+            store(mut c, NOON, "<html>502 Bad Gateway</html>", .Some("Transient"))?
+            store(mut c, NOON, "{\"bustime-response\": ", .Some("MalformedResponse"))?
+            store(mut c, NOON, body([
+                prediction("B"), prediction("C", [("stst", "null")]), prediction("C", [("stst", "\"forty\"")]),
+                prediction("C", [("stsd", "null")]), prediction("C", [("stsd", "\"11/28/2026\"")]),
+                prediction("C", [("prdtm", "null")]), prediction("C", [("prdtm", "\"99999999999999999999\"")]),
+                prediction("C", [("stpid", "null")]), prediction("C", [("vid", "null")]),
+            ]))?
+            assert stops(cta_predictions(mut c, DAY)?) == ["B"]
+        }?
+    }
+}
+
+@tag("postgres")
+test "only the predictions of the day's runs in its window are read" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            assert cta_predictions(mut c, DAY)?.stop.len() == 0
+            store(mut c, DAY_START + 60 * MINUTE, body([prediction("1", [("stsd", "\"2026-11-27\"")]), prediction("2")]))?
+            store(mut c, DAY_START - SECOND, body([prediction("3")]))?
+            store(mut c, DAY_START + 30 * 60 * MINUTE, body([prediction("4")]))?
+            store(mut c, DAY_START + 120 * MINUTE, body([prediction("5")]), .None, "getvehicles")?
+            store(mut c, DAY_START, "{\"bustime-response\": {\"error\": [{\"vid\": \"1\", \"msg\": \"No data found for parameter\"}]}}")?
+            assert stops(cta_predictions(mut c, DAY)?) == ["2"]
+        }?
+    }
+}
+
+@tag("postgres")
+test "the day's labels are read with their nulls, and no other day's" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            assert labels(mut c, DAY)?.stop.len() == 0
+            c.run("SET session_replication_role = replica")? // The labels' pattern isn't there.
+            for (day, stpid, arrived, gap) in [
+                (DAY, "A", cs.database.Value.Time(NOON - 30_500_000), cs.database.Value.Int(3600)),
+                (DAY, "B", cs.database.Value.Null, cs.database.Value.Null),
+                (DAY + 1, "B", cs.database.Value.Null, cs.database.Value.Null),
+            ] {
+                run_sql(
+                    mut c,
+                    "INSERT INTO departure_seen VALUES ($$1, '9001', 40001, $$2, 1, $$3, 5, $$3, 1, $$4, $$3, 20.5, $$5, false)",
+                    [.Date(day), .Text(stpid.clone()), .Time(NOON), arrived.clone(), gap.clone()],
+                )?
+            }
+            let t = labels(mut c, DAY)?
+            assert t.stop.len() == 2 && t.departed_at.us == [NOON, NOON]
+            let (a, b) = if t.stop[0].stpid.text() == "A" { (0u64, 1u64) } else { (1u64, 0u64) }
+            assert t.arrived_at.at(a) == .Some(NOON - 30_500_000) && t.arrived_at.at(b) == .None
+            assert t.bracket_s.at(a) == .Some(20.5) && t.bracket_s.at(b) == .Some(20.5)
+            assert t.pattern_gap_s.at(a) == .Some(3600.0) && t.pattern_gap_s.at(b) == .None
+        }?
+    }
+}
+
+/// A position of `vid` made at `made` and committed at `known_at`.
+fn position(mut c: cs.database.Conn, vid: str, made: i64, known_at: i64) needs { cs.database.Live } fails { cs.database.Error } {
+    run_sql(
+        mut c,
+        "INSERT INTO positions (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, tatripid, tablockid, origtatripno,
+                                mode, stst, stsd, poll_id, request_number, inserted_at)
+         VALUES ($$1, $$2, 41.9, -87.6, 0, 5, '22', '', 70, false, '', '', '', 1, 40001, $$4, gen_random_uuid(), 1, $$3)",
+        [.Text(vid.clone()), .Time(made), .Time(known_at), .Date(DAY)],
+    )?
+}
+
+@tag("postgres")
+test "pings are those on a run known in the span and not over 10 minutes late" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            c.run("SET session_replication_role = replica")? // The positions' requests aren't there.
+            let end = NOON + 60 * MINUTE
+            position(mut c, "early", NOON - 2 * SECOND, NOON - SECOND)?
+            position(mut c, "first", NOON - SECOND, NOON)?
+            position(mut c, "last", NOON, end)?
+            position(mut c, "after", NOON, end + SECOND)?
+            position(mut c, "late", NOON - cs.datasets.MAX_LAG - SECOND, NOON)?
+            position(mut c, "no run", NOON, NOON)?
+            c.run("UPDATE positions SET stst = NULL WHERE vid = 'no run'")?
+            let found = [vid.text() for vid in pings(mut c, .{ start: NOON, end })?.vid]
+            found.sort()
+            assert found == ["first", "last"]
+        }?
+    }
+}
+
+@tag("postgres")
+test "an id over 8 bytes fails the read and is named, in each source" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, url =>
+            c.run("SET session_replication_role = replica")?
+            position(mut c, "123456789", NOON, NOON)?
+            store(mut c, NOON, body([prediction("123456789")]))?
+            c.run("INSERT INTO route_speed VALUES ('2026-11-28', '123456789', 30.5, '2026-11-29')")?
+            provide { Pings(url), DayPredictions(url), RouteSpeedTable(url) } {
+                let read = try cs.datasets.Pings.known(.{ start: NOON, end: NOON })
+                assert read.err() == .Some(cs.datasets.Unread { source: "positions", reason: "vid: '123456789' doesn't fit an id" })
+                let predicted = try cs.datasets.DayPredictions.of_day(DAY)
+                assert predicted.err() == .Some(cs.datasets.Unread { source: "raw_body", reason: "stpid: '123456789' doesn't fit an id" })
+                let stored = try cs.features.RouteSpeedTable.known(.{ start: NOON, end: NOON + cs.core.DAY })
+                assert stored.err() == .Some(cs.datasets.Unread { source: "route_speed", reason: "rt: '123456789' doesn't fit an id" })
+            }
+        }?
+    }
+}
