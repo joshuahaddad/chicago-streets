@@ -1,0 +1,24 @@
+/// `blood build cs.ingest.rehearsal.main`: any of the services, named by its argument, against a Bus Tracker at
+/// `CTA_BUS_TRACKER_URL`, which may be a plain HTTP server on this machine. The services themselves only speak TLS
+/// to a public address.
+namespace cs.ingest.rehearsal
+
+pub fn main() -> u8 {
+    provide { cs.ingest.Machine } {
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+            let (settings, key) = try { (cs.ingest.read_settings()?, cs.ingest.read_key()?) } catch {
+                cs.ingest.NotConfigured { what } => return cs.ingest.stop_line("configuration: $what", 1, .None),
+            }
+            let url = std.sys.Env.var("CTA_BUS_TRACKER_URL") ?? return 1
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), cs.bus_tracker.Cta.Http(url, key.clone()) } {
+                match std.sys.Env.arg(0) ?? "" {
+                    "poller" => cs.ingest.poller(settings, key),
+                    "writer" => cs.ingest.writer(settings),
+                    "watcher" => cs.ingest.watcher(settings),
+                    "predictions" => cs.ingest.predictions(settings),
+                    _ => 2,
+                }
+            }
+        }
+    }
+}

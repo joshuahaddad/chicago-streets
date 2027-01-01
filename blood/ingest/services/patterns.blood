@@ -1,0 +1,206 @@
+/// Patterns into Postgres, versioned: a version is a run of identical content, timed by when it was seen.
+///
+/// A fetched pattern is compared with the latest stored version of its `pid`, by `content_hash`:
+///
+/// - No version yet: the first version, backdated to the pid's first position when there is one.
+/// - The same hash: only that version's `last_seen` moves, never backwards.
+/// - A different hash, an older version's included: a new version from the fetch time. A, B, A is three versions.
+/// - A different hash fetched no later than the latest version's `last_seen`: nothing is stored, since nothing says
+///   where in the stored run it belongs.
+///
+/// The fetch time is when the request was sent.
+namespace cs.ingest
+
+/// What storing one fetched pattern did.
+@derive(Copy, Eq, Show)
+pub enum Versioned { Changed, First, Seen, Stale }
+
+/// Where patterns are kept, and which pids the positions name.
+pub service PatternStore {
+    /// The pids in positions with no stored version, each with its earliest position's time. With `since`, only
+    /// those with a position at or after it.
+    fn unknown(since: Option<i64>) -> Vec<(i64, i64)> fails { DatabaseError };
+    /// Every pid with a stored version.
+    fn stored() -> Vec<i64> fails { DatabaseError };
+    /// Commits one request's log row, raw body and patterns together, or none of them, and says what each pattern
+    /// did. `first_positions` has the earliest position of a pid that may have no version yet.
+    fn write(poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Pattern>, first_positions: [(i64, i64)]) -> Vec<Versioned> fails { DatabaseError };
+    /// Closes the connection until the next call.
+    fn release();
+}
+
+/// Every unknown pid, over all of positions: one full read of the table.
+const UNKNOWN_ALL: str = "SELECT p.pid, min(p.tmstmp) FROM positions p WHERE NOT EXISTS (SELECT 1 FROM pattern_version v WHERE v.pid = p.pid) GROUP BY p.pid ORDER BY p.pid"
+/// Those among positions since a time, through the key's index.
+const UNKNOWN_SINCE: str = "SELECT DISTINCT p.pid FROM positions p WHERE p.tmstmp >= $1::timestamp AND NOT EXISTS (SELECT 1 FROM pattern_version v WHERE v.pid = p.pid) ORDER BY p.pid"
+const EARLIEST_POSITIONS: str = "SELECT pid, min(tmstmp) FROM positions WHERE pid = ANY(string_to_array($1, ',')::int[]) GROUP BY pid ORDER BY pid"
+const STORED_PIDS: str = "SELECT DISTINCT pid FROM pattern_version ORDER BY pid"
+/// The lock's first key marks it as this table's; the second is the pid. Two writers of one pid take turns.
+const LOCK: str = "SELECT pg_advisory_xact_lock(6, $1::int)"
+const LATEST: str = "SELECT first_seen, last_seen, content_hash FROM pattern_version WHERE pid = $1 ORDER BY first_seen DESC LIMIT 1"
+const INSERT_VERSION: str = "INSERT INTO pattern_version (pid, first_seen, last_seen, content_hash, rtdir, dtrid, ln) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+const INSERT_POINT: str = "INSERT INTO pattern_point (pid, first_seen, seq, typ, stpid, stpnm, lat, lon, pdist) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+const MOVE_LAST_SEEN: str = "UPDATE pattern_version SET last_seen = greatest(last_seen, $1::timestamp) WHERE pid = $2 AND first_seen = $3"
+
+fn push_number(mut out: std.bytes.Bytes, x: f64) {
+    let text = ""
+    cs.bus_tracker.text.push_float(mut text, x)
+    out.push_bytes(text)
+}
+
+/// A SHA-256, in hex, of what a version and its points store: everything but the pid and the detour's `dtrpt`. It is
+/// taken over the same compact JSON as Python's, so the two agree on what has changed.
+pub fn content_hash(pattern: cs.bus_tracker.Pattern) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("{\"rtdir\":")
+    cs.bus_tracker.text.push_json(mut out, pattern.rtdir)
+    out.push_bytes(",\"dtrid\":")
+    match pattern.dtrid {
+        .Some(id) => cs.bus_tracker.text.push_json(mut out, id),
+        .None => out.push_bytes("null"),
+    }
+    out.push_bytes(",\"ln\":")
+    push_number(mut out, pattern.ln)
+    out.push_bytes(",\"points\":[")
+    for i in 0..pattern.points.len() {
+        let point = pattern.points[i].clone()
+        if i > 0 { out.push_bytes(",") }
+        out.push_bytes("[${point.seq},\"${point.typ()}\",")
+        match point.stop {
+            .Some(stop) => {
+                cs.bus_tracker.text.push_json(mut out, stop.stpid)
+                out.push_bytes(",")
+                cs.bus_tracker.text.push_json(mut out, stop.stpnm)
+            },
+            .None => out.push_bytes("null,null"),
+        }
+        out.push_bytes(",")
+        push_number(mut out, point.lat)
+        out.push_bytes(",")
+        push_number(mut out, point.lon)
+        out.push_bytes(",")
+        match point.stop {
+            .Some(stop) => push_number(mut out, stop.pdist),
+            .None => out.push_bytes("null"),
+        }
+        out.push_bytes("]")
+    }
+    out.push_bytes("]}")
+    std.enc.hex_32(std.crypto.sha256(out.view_of()))
+}
+
+/// The latest stored version of a pid.
+struct Latest { first_seen: i64, last_seen: i64, hash: str }
+
+/// What a pattern fetched at `fetched_at` does to its pid's latest version.
+fn versioned(latest: Option<Latest>, hash: str, fetched_at: i64) -> Versioned {
+    match latest {
+        .None => .First,
+        .Some(stored) => if stored.hash == hash { .Seen } else if fetched_at <= stored.last_seen { .Stale } else { .Changed },
+    }
+}
+
+fn add_version(mut batch: pg.Pipeline, pattern: cs.bus_tracker.Pattern, first_seen: i64, last_seen: i64, hash: str) {
+    batch.add_exec_stmt(INSERT_VERSION, [
+        int_param(pattern.pid), time_param(first_seen), time_param(last_seen), text_param(hash), text_param(pattern.rtdir),
+        maybe_text_param(pattern.dtrid), float_param(pattern.ln),
+    ], VERSION_STATEMENT, .Auto)
+    for point in pattern.points {
+        let (stpid, stpnm, pdist) = match point.stop {
+            .Some(stop) => (text_param(stop.stpid), text_param(stop.stpnm), float_param(stop.pdist)),
+            .None => (pg.Param.null(), pg.Param.null(), pg.Param.null()),
+        }
+        batch.add_exec_stmt(INSERT_POINT, [
+            int_param(pattern.pid), time_param(first_seen), int_param(point.seq), text_param(point.typ()), stpid, stpnm,
+            float_param(point.lat), float_param(point.lon), pdist,
+        ], POINT_STATEMENT, .Auto)
+    }
+}
+
+/// Stores one pattern in the caller's transaction, whose end releases the pid's lock.
+fn store_pattern(mut conn: pg.Conn, pattern: cs.bus_tracker.Pattern, fetched_at: i64, first_position: Option<i64>) -> Versioned
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let _ = conn.query(LOCK, [int_param(pattern.pid)], 0, .None)?
+    let found = conn.query(LATEST, [int_param(pattern.pid)], 0, .None)?
+    let latest: Option<Latest> = if found.rows.len() == 0 { .None } else {
+        .Some(Latest { first_seen: cell_time(found, 0, 0)?, last_seen: cell_time(found, 0, 1)?, hash: cell(found, 0, 2) ?? "" })
+    }
+    let hash = content_hash(pattern)
+    let done = versioned(latest, hash, fetched_at)
+    let batch = pg.Pipeline.new()
+    match done {
+        .First => {
+            let first_seen = std.num.min<i64>(first_position ?? fetched_at, fetched_at)
+            add_version(mut batch, pattern, first_seen, fetched_at, hash)
+        },
+        .Changed => add_version(mut batch, pattern, fetched_at, fetched_at, hash),
+        .Seen => if latest is .Some(stored) {
+            batch.add_exec(MOVE_LAST_SEEN, [time_param(fetched_at), int_param(pattern.pid), time_param(stored.first_seen)])
+        },
+        .Stale => {},
+    }
+    send_batch(mut conn, move batch)?
+    done
+}
+
+fn store_request(mut conn: pg.Conn, poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Pattern>, first_positions: [(i64, i64)]) -> Vec<Versioned>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    conn.tx({ mut c: pg.Conn =>
+        let batch = pg.Pipeline.new()
+        add_request(mut batch, poll_id.text(), number, record)
+        send_batch(mut c, move batch)?
+        let done: Vec<Versioned> = []
+        for pattern in record.parsed {
+            let first: Option<i64> = .None
+            for (pid, at) in first_positions { if pid == pattern.pid { first = .Some(at) } }
+            done.push(store_pattern(mut c, pattern, record.started_at, first)?)
+        }
+        done
+    })?
+}
+
+fn read_unknown(mut conn: pg.Conn, since: Option<i64>) -> Vec<(i64, i64)> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = match since {
+        .None => conn.query(UNKNOWN_ALL, [], 0, .None)?,
+        .Some(at) => {
+            let pids: Vec<str> = []
+            let recent = conn.query(UNKNOWN_SINCE, [time_param(at)], 0, .None)?
+            for i in 0..recent.rows.len() { pids.push("${cell_int(recent, i, 0)?}") }
+            if pids.len() == 0 { return [] }
+            conn.query(EARLIEST_POSITIONS, [text_param(cs.bus_tracker.text.join(pids, ","))], 0, .None)?
+        },
+    }
+    let unknown: Vec<(i64, i64)> = []
+    for i in 0..found.rows.len() { unknown.push((cell_int(found, i, 0)?, cell_time(found, i, 1)?)) }
+    unknown
+}
+
+fn read_stored(mut conn: pg.Conn) -> Vec<i64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = conn.query(STORED_PIDS, [], 0, .None)?
+    let pids: Vec<i64> = []
+    for i in 0..found.rows.len() { pids.push(cell_int(found, i, 0)?) }
+    pids
+}
+
+pub layer PatternStore.Postgres(move config: pg.Config): PatternStore
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let held: Mutex<Option<pg.Conn>> = Mutex.new(.None)
+    defer close_held(move held)
+    fn unknown(since: Option<i64>) -> Vec<(i64, i64)> fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> => on_connection(mut conn, config, { mut c: pg.Conn => try read_unknown(mut c, since) })? })
+    }
+    fn stored() -> Vec<i64> fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> => on_connection(mut conn, config, { mut c: pg.Conn => try read_stored(mut c) })? })
+    }
+    fn write(poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Pattern>, first_positions: [(i64, i64)]) -> Vec<Versioned> fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> =>
+            on_connection(mut conn, config, { mut c: pg.Conn => try store_request(mut c, poll_id, number, record, first_positions) })?
+        })
+    }
+    fn release() { held.with({ mut conn: Option<pg.Conn> => close_connection(conn.take()) }) }
+}

@@ -1,0 +1,59 @@
+/// The IDs of polls, and the hash they come from: the same poll replayed has the same ID.
+namespace cs.ingest
+
+/// A version 5 UUID: a SHA-1 of a namespace and a name.
+pub fn uuid5(namespace_id: std.Uuid, name: str) -> std.Uuid {
+    let input: Vec<u8> = []
+    for half in [namespace_id.hi, namespace_id.lo] {
+        for i in 0..8u64 { input.push((half >> (56 - 8 * i) & 0xff).to_u8()) }
+    }
+    let text: [u8] = name
+    for b in text { input.push(b) }
+    let digest: [u8; 20] = [0; 20]
+    std.crypto.sha1_into(input, mut digest)
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8u64 {
+        hi = hi << 8 | digest[i].to_u64()
+        lo = lo << 8 | digest[i + 8].to_u64()
+    }
+    std.Uuid { hi: hi & 0xffff_ffff_ffff_0fff | 0x5000, lo: lo & 0x3fff_ffff_ffff_ffff | 0x8000_0000_0000_0000 }
+}
+
+/// What a service polls: its own namespace for IDs, the call, and the parameter that holds the polled IDs.
+/// The namespaces are fixed: a new one would give a replayed poll a new ID.
+pub struct Polls {
+    pub namespace_id: str,
+    pub call: str,
+    pub by: str,
+}
+
+pub const VEHICLE_POLLS: Polls = Polls { namespace_id: "677c2b4d-2778-4412-9202-1539b35357b1", call: "getvehicles", by: "rt" }
+pub const PATTERN_POLLS: Polls = Polls { namespace_id: "a254ba68-4d64-4b64-9894-93a13bb23da8", call: "getpatterns", by: "pid" }
+pub const PREDICTION_POLLS: Polls = Polls { namespace_id: "0b8f7f0e-5d0c-4c43-9a43-6d2b1c1f5e54", call: "getpredictions", by: "vid" }
+
+/// The ID of the poll of `ids` dispatched at `dispatched_at`: a hash of the two, and of the call.
+pub fn poll_id(polls: Polls, ids: [str], dispatched_at: i64) -> std.Uuid {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes("{\"call\": ")
+    cs.bus_tracker.text.push_json(mut name, polls.call)
+    name.push_bytes(", \"dispatched_at\": \"${cs.bus_tracker.text.iso(dispatched_at)}\", \"params\": {\"${polls.by}\": ")
+    cs.bus_tracker.text.push_json(mut name, cs.bus_tracker.text.join(ids, ","))
+    name.push_bytes("}}")
+    uuid5(std.Uuid.parse(polls.namespace_id) ?? std.Uuid.nil(), name.to_str() ?? "")
+}
+
+/// `ids` in groups of up to `size`, in order.
+pub fn groups_of(ids: [str], size: u64) -> Vec<Vec<str>> requires size > 0 {
+    let groups: Vec<Vec<str>> = []
+    let group: Vec<str> = []
+    for id in ids {
+        group.push(id.clone())
+        if group.len() == size {
+            groups.push(group)
+            group = []
+        }
+    }
+    if group.len() > 0 { groups.push(group) }
+    groups
+}

@@ -1,0 +1,10 @@
+/// CTA's Bus Tracker API: the calls, what each answer means, and the retry loop every call shares.
+Package {
+    name: "cs.bus_tracker"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "cs.core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,43 @@
+/// Being asked to stop: every wait in a service's loop is a wait for it.
+namespace cs.ingest
+
+pub service Stop {
+    /// Waits up to `timeout_ns`, and says whether a stop has been asked for.
+    fn wait(timeout_ns: u64) -> bool;
+    /// What asked for it, for a log.
+    fn cause() -> str;
+}
+
+pub fn stopping() -> bool needs { Stop } { Stop.wait(0) }
+
+fn begin_watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Term, .Int])?
+}
+
+fn end_watch(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move watcher) ?? {}
+}
+
+/// Stops on SIGTERM or SIGINT. Opened before any worker thread, so that no thread takes the signal's default.
+pub layer Stop.OnSignals: Stop needs { std.sys.Signals } fails { std.sys.IoError } {
+    let watcher: std.sys.SignalWatcher = begin_watch()?
+    defer end_watch(move watcher)
+    let received: Mutex<Option<str>> = Mutex.new(.None)
+    fn wait(timeout_ns: u64) -> bool {
+        if received.with({ mut name: Option<str> => name is .Some(_) }) { return true }
+        let heard = if timeout_ns == 0 {
+            try std.sys.Signals.try_recv(watcher)
+        } else {
+            try std.sys.Signals.wait(watcher, .Some(timeout_ns))
+        }
+        let .Ok(signal) = heard else { return false }
+        let name = match signal {
+            .Some(.Term) => "SIGTERM",
+            .Some(_) => "SIGINT",
+            .None => return false,
+        }
+        received.with({ mut first: Option<str> => first = .Some(name) })
+        true
+    }
+    fn cause() -> str { received.with({ mut name: Option<str> => name.clone() }) ?? "stop requested" }
+}
