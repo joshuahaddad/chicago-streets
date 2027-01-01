@@ -23,7 +23,7 @@ pub fn poller(settings: Settings, key: std.Redacted<str>) -> u8
     needs { cs.bus_tracker.Cta, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, crypto.Crypto, tls.Tls, std.Log }
 {
     try {
-        provide { Redis.Live(settings.redis.clone()), Timetable.Postgres(settings.postgres.clone()), Stop.OnSignals } { serve(key) }
+        provide { Redis.Live(settings.redis.clone()), Timetable.Postgres(settings.schedule.clone()), Stop.OnSignals } { serve(key) }
     } catch {
         std.sys.IoError { .. } => no_signals(),
     }
