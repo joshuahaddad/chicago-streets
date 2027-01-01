@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "ml/frame", "ml/pipeline", "ml/datasets", "ml/features", "ml/evaluation"]
+    members: ["core", "ml/frame", "ml/pipeline", "ml/datasets", "ml/features", "ml/evaluation", "ml/parity"]
     toolchain: "0.0.30"
 }

@@ -1,0 +1,192 @@
+namespace cs.mlparity
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The table in a file, which is read in place and then let go.
+priv fn load<T>(path: str, read: |str, [u8]| -> T from {} fails E) -> T
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, E }
+{
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try std.ReadMap.close(move map) }
+    read(path, map.view_of())?
+}
+
+/// Columns that the Python code wrote.
+priv fn expected<T>(path: str, read: |cs.frame.Columns| -> T from {} fails E) -> T
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, cs.frame.BadColumn, E }
+{
+    load(path, { _, file => read(cs.frame.Columns.open(file)?)? })?
+}
+
+/// A timed step's milliseconds.
+priv fn ms(since: u64) -> str needs { std.sys.Clock } {
+    let us = (std.sys.Clock.now() - since) / 1000
+    "${us / 1000}.${(us % 1000) / 100}"
+}
+
+priv fn report(what: str, d: Diff) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("$what: ${d.rows} rows, ${d.differ} differ, largest relative difference ${d.largest}")?
+}
+
+/// The rows of `vid` and `known_at` in order, as the Python file has them.
+priv fn in_order(t: cs.features.RecentSpeed) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity<u32>(t.vid.len())
+    for row in 0..t.vid.len() { order.push(row.to_u32()) }
+    order.sort_by({ a, b =>
+        let (x, y) = (a.to_u64(), b.to_u64())
+        t.vid[x].cmp(t.vid[y]).then(t.known_at.us[x].cmp(t.known_at.us[y]))
+    })
+    order
+}
+
+/// Compare the speeds of a service day's buses and routes with Python's.
+priv fn compare_day(dir: str, day: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { cs.datasets.Unread, std.sys.IoError, cs.pipeline.Broken, cs.frame.BadColumn }
+{
+    let pings = load("$dir/$day/pings.arrow", { p, b => cs.datasets.PingTable.from_arrow(p, b)? })?
+    let bus = cs.pipeline.checked(cs.features.recent_speed(cs.features.RecentSpeed.Reads.of(pings)))?
+    let order = in_order(bus)
+    let (vid, fps, known_at) = expected("$dir/$day/recent_speed.arrow", { c =>
+        let vid: Vec<cs.frame.Id<cs.datasets.Bus>> = c.ids("vid")?
+        (move vid, c.nullable_f64s("recent_fps")?, c.times("known_at")?)
+    })?
+    report("$day recent_speed keys", compare_by(order.len(), vid.len(), { i =>
+        let row = order[i].to_u64()
+        bus.vid[row] == vid[i] && bus.known_at.us[row] == known_at[i]
+    }))?
+    report("$day recent_speed recent_fps", compare_f64(bus.recent_fps.take(order), fps))?
+    let route = cs.pipeline.checked(cs.features.route_speed_day(pings, pings.stsd[0].to_i64()))?
+    let (rt, route_fps, built_at) = expected("$dir/$day/route_speed.arrow", { c =>
+        let rt: Vec<cs.frame.Id<cs.datasets.Route>> = c.ids("rt")?
+        (move rt, c.nullable_f64s("route_fps")?, c.times("known_at")?)
+    })?
+    let by_rt: Vec<(cs.frame.Id<cs.datasets.Route>, u32)> = []
+    for row in 0..route.rt.len() { by_rt.push((route.rt[row], row.to_u32())) }
+    by_rt.sort_by({ a, b => a.0.cmp(b.0) })
+    report("$day route_speed keys", compare_by(by_rt.len(), rt.len(), { i =>
+        by_rt[i].0 == rt[i] && route.known_at.us[by_rt[i].1.to_u64()] == built_at[i]
+    }))?
+    let ours = cs.frame.Nullable.with_capacity<f64>(0)
+    for r in by_rt { ours.push(.Some(route.route_fps[r.1.to_u64()])) }
+    report("$day route_speed route_fps", compare_f64(ours, route_fps))?
+}
+
+/// Everything the day's predictions are joined to and scored against, timed `runs` times and then compared.
+priv fn study(dir: str, day: str, before: str, runs: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { cs.datasets.Unread, std.sys.IoError, cs.pipeline.Broken, cs.frame.BadColumn }
+{
+    let start = std.sys.Clock.now()
+    let pings = load("$dir/$day/pings.arrow", { p, b => cs.datasets.PingTable.from_arrow(p, b)? })?
+    let asks = load("$dir/predictions.arrow", { p, b => cs.datasets.Predictions.from_arrow(p, b)? })?
+    let labels = load("$dir/labels.arrow", { p, b => cs.datasets.Labels.from_arrow(p, b)? })?
+    say("load: ${ms(start)} ms for ${pings.len()} pings, ${asks.stop.len()} predictions, ${labels.stop.len()} labels")?
+    let stsd = pings.stsd[0].to_i64()
+    let vid: Vec<cs.frame.Id<cs.datasets.Bus>> = Vec.with_capacity(asks.stop.len())
+    for stop in asks.stop { vid.push(stop.vid) }
+
+    for _ in 0..runs {
+        let t0 = std.sys.Clock.now()
+        let bus = cs.features.recent_speed(cs.features.RecentSpeed.Reads.of(pings))
+        let (recent, t1) = (ms(t0), std.sys.Clock.now())
+        let route = cs.features.route_speed_day(pings, stsd)
+        let (routes, t2) = (ms(t1), std.sys.Clock.now())
+        let fps = bus.recent_fps.take(cs.pipeline.as_of(bus, vid, asks.made_at))
+        let (joined, t3) = (ms(t2), std.sys.Clock.now())
+        // The copies of the labels' columns are made too, as Python's join makes them.
+        let m = cs.datasets.with_labels(asks.stop, asks.made_at, labels)
+        let departed = m.departed_at(labels)
+        let arrived = labels.arrived_at.take(m.label)
+        let (bracket, gap) = (labels.bracket_s.take(m.label), labels.pattern_gap_s.take(m.label))
+        let (labelled, t4) = (ms(t3), std.sys.Clock.now())
+        let bands = banded(asks, departed)
+        let evaluated = ms(t4)
+        say("{\"recent_speed\": $recent, \"route_speed\": $routes, \"as_of\": $joined, \"with_labels\": $labelled, \"evaluate\": $evaluated}")?
+        // Use what was made, so none of it is optimised away.
+        let made = route.rt.len() + fps.len() + arrived.len() + bracket.len() + gap.len() + bands.len()
+        if made == 0 { say("nothing was made")? }
+    }
+
+    let bus = cs.pipeline.checked(cs.features.recent_speed(cs.features.RecentSpeed.Reads.of(pings)))?
+    let (recent_fps, route_fps) = expected("$dir/joined.arrow", { c =>
+        (c.nullable_f64s("recent_fps")?, c.nullable_f64s("route_fps")?)
+    })?
+    report("as_of recent_fps", compare_f64(bus.recent_fps.take(cs.pipeline.as_of(bus, vid, asks.made_at)), recent_fps))?
+    let old = load("$dir/$before/pings.arrow", { p, b => cs.datasets.PingTable.from_arrow(p, b)? })?
+    let route = cs.features.newest_day(cs.features.route_speed_day(old, old.stsd[0].to_i64()))
+    report("as_of route_fps", compare_f64(route.route_fps.take(cs.pipeline.as_of(route, asks.rt, asks.made_at)), route_fps))?
+
+    let m = cs.datasets.with_labels(asks.stop, asks.made_at, labels)
+    let departed = m.departed_at(labels)
+    compare_labels("$dir/labelled.arrow", asks, labels, m, departed)?
+    compare_bands("$dir/bands.arrow", banded(asks, departed))?
+}
+
+/// The metrics in each horizon band of the predicted time.
+priv fn banded(asks: cs.datasets.Predictions, departed: cs.frame.Nullable<i64>) -> Vec<(cs.evaluation.Band, cs.evaluation.Metrics)> {
+    let all = cs.evaluation.evaluate_by(
+        asks.stop.len(),
+        { i => cs.evaluation.horizon(asks.predicted_at[i], asks.made_at.us[i]) },
+        { i => .Some(asks.predicted_at[i]) },
+        { i => departed.at(i) },
+    )
+    let out: Vec<(cs.evaluation.Band, cs.evaluation.Metrics)> = []
+    for (band, metrics) in all { if band is .Some(b) { out.push((b, metrics)) } }
+    out
+}
+
+priv fn compare_labels(
+    path: str, asks: cs.datasets.Predictions, labels: cs.datasets.Labels, m: cs.datasets.Matched,
+    departed: cs.frame.Nullable<i64>,
+) needs { std.sys.Fs, std.sys.Stdio } fails { cs.frame.BadColumn, std.sys.IoError } {
+    let stops = expected(path, { c => cs.datasets.run_stops(c)? })?
+    report("with_labels key", compare_by(m.label.len(), stops.len(), { i =>
+        stops[i] == (if i < m.predictions { asks.stop[i] } else { labels.stop[m.label[i].to_u64()] })
+    }))?
+    let (made_at, visits) = expected(path, { c => (c.nullable_i64s("made_at")?, c.i32s("visits")?) })?
+    report("with_labels made_at", compare_by(m.label.len(), made_at.len(), { i =>
+        made_at.at(i) == (if i < m.predictions { Option.Some(asks.made_at.us[i]) } else { .None })
+    }))?
+    report("with_labels visits", compare_by(m.visits.len(), visits.len(), { i => m.visits[i] == visits[i].to_u32() }))?
+    let (left, arrived) = expected(path, { c => (c.nullable_i64s("departed_at")?, c.nullable_i64s("arrived_at")?) })?
+    report("with_labels departed_at", compare_by(departed.len(), left.len(), { i => departed.at(i) == left.at(i) }))?
+    let ours = labels.arrived_at.take(m.label)
+    report("with_labels arrived_at", compare_by(ours.len(), arrived.len(), { i => ours.at(i) == arrived.at(i) }))?
+    let (bracket, gap) = expected(path, { c => (c.nullable_f64s("bracket_s")?, c.nullable_f64s("pattern_gap_s")?) })?
+    report("with_labels bracket_s", compare_f64(labels.bracket_s.take(m.label), bracket))?
+    report("with_labels pattern_gap_s", compare_f64(labels.pattern_gap_s.take(m.label), gap))?
+}
+
+priv fn compare_bands(path: str, ours: [(cs.evaluation.Band, cs.evaluation.Metrics)])
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { cs.frame.BadColumn, std.sys.IoError }
+{
+    let (n, mae, p90, bias) = expected(path, { c =>
+        (c.nullable_i64s("n")?, c.nullable_f64s("mae_s")?, c.nullable_f64s("p90_s")?, c.nullable_f64s("bias_s")?)
+    })?
+    let (our_mae, our_p90) = (cs.frame.Nullable.with_capacity<f64>(5), cs.frame.Nullable.with_capacity<f64>(5))
+    let our_bias = cs.frame.Nullable.with_capacity<f64>(5)
+    for (band, m) in ours {
+        say("  $band: n ${m.n}, MAE ${m.mae_s ?? 0.0} s, p90 ${m.p90_s ?? 0.0} s, bias ${m.bias_s ?? 0.0} s")?
+        our_mae.push(m.mae_s)
+        our_p90.push(m.p90_s)
+        our_bias.push(m.bias_s)
+    }
+    report("bands n", compare_by(ours.len(), n.len(), { i => n.at(i) == .Some(ours[i].1.n.to_i64()) }))?
+    report("bands mae_s", compare_f64(our_mae, mae))?
+    report("bands p90_s", compare_f64(our_p90, p90))?
+    report("bands bias_s", compare_f64(our_bias, bias))?
+}
+
+/// `DIR [RUNS]`. Times are in milliseconds, one line a run, then there is a line for each column compared.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, cs.datasets.Unread, cs.pipeline.Broken, cs.frame.BadColumn }
+{
+    let args = std.os.args()
+    let dir = args[0]
+    let runs = if args.len() > 1 { std.text.parse_u64(args[1]) ?? 1 } else { 1 }
+    study(dir, "2026-12-21", "2026-12-20", runs)?
+    if runs > 1 { return }
+    for day in ["2026-12-04", "2026-12-15", "2026-12-20", "2026-12-21", "2026-12-21-late"] { compare_day(dir, day)? }
+}

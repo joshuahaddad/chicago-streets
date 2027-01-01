@@ -1,0 +1,47 @@
+namespace cs.mlparity
+
+/// How many values of a column differ from Python's, and the largest relative difference of two numbers.
+@derive(Copy, Eq, Show)
+pub struct Diff {
+    pub rows: u64
+    pub differ: u64
+    pub largest: f64
+}
+
+/// Compare a column with what Python has, bit for bit. Two columns of other lengths differ in every row.
+pub fn compare_f64(ours: cs.frame.Nullable<f64>, theirs: cs.frame.Nullable<f64>) -> Diff {
+    let d = Diff { rows: theirs.len(), differ: 0, largest: 0.0 }
+    if ours.len() != theirs.len() { return Diff { rows: theirs.len(), differ: std.num.max(ours.len(), theirs.len()), largest: 0.0 } }
+    for row in 0..theirs.len() {
+        let (a, b) = (ours.at(row), theirs.at(row))
+        if a is .Some(x) && b is .Some(y) {
+            if x.to_bits() != y.to_bits() {
+                d.differ += 1
+                d.largest = std.num.max(d.largest, (x - y).abs() / std.num.max(y.abs(), 1e-300))
+            }
+        } else if a.is_some() != b.is_some() { d.differ += 1 }
+    }
+    d
+}
+
+/// Compare a column of integers, times or ids with Python's.
+pub fn compare_by(ours: u64, theirs: u64, same: (u64) -> bool) -> Diff {
+    if ours != theirs { return Diff { rows: theirs, differ: std.num.max(ours, theirs), largest: 0.0 } }
+    let differ: u64 = 0
+    for row in 0..theirs { if !same(row) { differ += 1 } }
+    Diff { rows: theirs, differ, largest: 0.0 }
+}
+
+priv fn of(xs: [Option<f64>]) -> cs.frame.Nullable<f64> {
+    let c = cs.frame.Nullable.with_capacity<f64>(0)
+    for x in xs { c.push(x) }
+    c
+}
+
+test "a changed bit, a null in place of a value and a missing row all count" {
+    let theirs = of([.Some(1.0), .None, .Some(4.0)])
+    assert compare_f64(theirs, theirs) == Diff { rows: 3, differ: 0, largest: 0.0 }
+    assert compare_f64(of([.Some(1.0), .None, .Some(5.0)]), theirs) == Diff { rows: 3, differ: 1, largest: 0.25 }
+    assert compare_f64(of([.None, .Some(0.0), .Some(4.0)]), theirs).differ == 2
+    assert compare_f64(of([.Some(1.0), .None]), theirs).differ == 3
+}
