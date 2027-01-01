@@ -1,0 +1,119 @@
+namespace cs.datasets
+
+/// The newest row of each visit in `departure_seen`, unless it withdraws the visit. `$1` is the service day.
+pub const LABELS_QUERY: str = """
+    SELECT stsd, vid, stst, stpid, departed_at, arrived_at, bracket_s, pattern_gap_s FROM (
+        SELECT DISTINCT ON (vid, stst, stpid, visit) * FROM departure_seen WHERE stsd = $$1
+        ORDER BY vid, stst, stpid, visit, known_at DESC
+    ) AS newest
+    WHERE departed_at IS NOT NULL
+    """
+
+/// A run's stop: what a prediction and its label share.
+@derive(Copy, Eq)
+pub struct RunStop {
+    pub stsd: i32
+    pub stst: i32
+    pub vid: cs.frame.Id<Bus>
+    pub stpid: cs.frame.Id<Stop>
+}
+
+impl Hash for RunStop {
+    @inline fn hash(v: Self) -> u64 {
+        let run = (v.stsd.to_u32().to_u64() << 32) | v.stst.to_u32().to_u64()
+        std.hash.wymix(std.hash.wymix(run ^ 0x9e3779b97f4a7c15, v.vid.word() ^ 0xe7037ed1a0b428db), v.stpid.word() ^ run)
+    }
+}
+
+/// The labels of a service day, a row a visit of a run to a stop. The bus left at `departed_at`, and arrived at
+/// `arrived_at` when its pings show it. `bracket_s` is the seconds between the two pings its departure is between,
+/// and `pattern_gap_s` those between the pattern fetches around it.
+@derive(cs.pipeline.Table)
+pub struct Labels {
+    @cs.pipeline.Table(key: true) pub stop: Vec<RunStop>
+    @cs.pipeline.Table(key: true) pub departed_at: cs.pipeline.Times<cs.pipeline.Happened>
+    pub arrived_at: cs.frame.Nullable<i64>
+    pub bracket_s: cs.frame.Nullable<f64>
+    pub pattern_gap_s: cs.frame.Nullable<f64>
+}
+
+pub service DayLabels {
+    /// The labels of service day `stsd`, in no order.
+    fn of_day(stsd: i64) -> Labels fails { Unread };
+}
+
+/// Predictions matched to labels, by row number. First a row for each prediction, in their order, then one for each
+/// label that no prediction matched: coverage both ways.
+pub struct Matched {
+    /// Each prediction's label, or `cs.frame.NONE`, then the labels that are left.
+    pub label: Vec<u32>
+    /// How many visits the row's run makes to its stop: 0 for a stop it never serves, 2 for one it passes twice.
+    pub visits: Vec<u32>
+    pub predictions: u64
+}
+
+/// Each prediction's label: the visit to its stop on its run that departs first at or after `made_at`.
+///
+/// The Python version copies the labels' columns beside the predictions'. Here a row number stands for them, and
+/// `Nullable.take` and `Matched.departed_at` copy the ones asked for.
+pub fn with_labels(stops: [RunStop], made_at: cs.pipeline.Times<cs.pipeline.Asked>, labels: Labels) -> Matched
+    requires stops.len() == made_at.us.len()
+{
+    let seen = labels.stop.len()
+    let line = cs.frame.Timeline.build(seen, { row => labels.stop[row] }, { row => labels.departed_at.us[row] })
+    let out = Matched {
+        label: Vec.with_capacity<u32>(stops.len() + seen),
+        visits: Vec.with_capacity<u32>(stops.len() + seen),
+        predictions: stops.len(),
+    }
+    let used: Vec<bool> = Vec.filled(seen, false)
+    for i in 0..stops.len() {
+        let group = line.index.find(stops[i])
+        let label = line.after_in(group, made_at.us[i], std.i64.MAX)
+        if label != cs.frame.NONE { used[label.to_u64()] = true }
+        out.label.push(label)
+        out.visits.push(line.count(group))
+    }
+    for row in 0..seen {
+        if used[row] { continue }
+        out.label.push(row.to_u32())
+        out.visits.push(line.count(line.index.of[row]))
+    }
+    out
+}
+
+/// When each row's bus departed; null for a prediction with no label.
+pub fn Matched.departed_at(m: Matched, labels: Labels) -> cs.frame.Nullable<i64> {
+    let out = cs.frame.Nullable.with_capacity<i64>(m.label.len())
+    for row in m.label {
+        out.push(if row == cs.frame.NONE { .None } else { .Some(labels.departed_at.us[row.to_u64()]) })
+    }
+    out
+}
+
+/// A service day's labels in an Arrow file, with the columns of `LABELS_QUERY`.
+pub fn Labels.from_arrow(source: str, file: [u8]) -> Labels fails { Unread } {
+    try {
+        let c = cs.frame.Columns.open(file)?
+        Labels {
+            stop: run_stops(c)?,
+            departed_at: .{ us: c.times("departed_at")? },
+            arrived_at: c.nullable_i64s("arrived_at")?,
+            bracket_s: c.nullable_f64s("bracket_s")?,
+            pattern_gap_s: c.nullable_f64s("pattern_gap_s")?,
+        }
+    } catch {
+        cs.frame.BadColumn { name, reason } => fail Unread { source: source.clone(), reason: "$name: $reason" }
+    }
+}
+
+/// The run and stop of each row.
+pub fn run_stops(c: cs.frame.Columns) -> Vec<RunStop> fails { cs.frame.BadColumn } {
+    let stsd = c.i32s("stsd")?
+    let stst = c.i32s("stst")?
+    let vid: Vec<cs.frame.Id<Bus>> = c.ids("vid")?
+    let stpid: Vec<cs.frame.Id<Stop>> = c.ids("stpid")?
+    let out: Vec<RunStop> = Vec.with_capacity<RunStop>(stsd.len())
+    for i in 0..stsd.len() { out.push(RunStop { stsd: stsd[i], stst: stst[i], vid: vid[i], stpid: stpid[i] }) }
+    out
+}

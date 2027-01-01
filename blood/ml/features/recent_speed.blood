@@ -1,0 +1,146 @@
+namespace cs.features
+
+pub const WINDOW: i64 = 10 * cs.core.MINUTE
+
+/// How fast a bus has been moving: feet a second over its last 10 minutes of pings. Each ping gives a row, known when
+/// the ping was committed, so a bus's newest row is its speed now.
+@derive(cs.pipeline.Table)
+pub struct RecentSpeed {
+    @cs.pipeline.Table(key: true) pub vid: Vec<cs.frame.Id<cs.datasets.Bus>>
+    pub recent_fps: cs.frame.Nullable<f64>
+    pub known_at: cs.pipeline.Times<cs.pipeline.Known>
+}
+
+impl cs.pipeline.Feature for RecentSpeed {
+    fn max_age() -> i64 { WINDOW }
+    fn reach() -> i64 { WINDOW + cs.datasets.MAX_LAG }
+    fn known_at(t: Self) -> view cs.pipeline.Times<cs.pipeline.Known> { t.known_at }
+}
+impl cs.pipeline.Keyed<cs.frame.Id<cs.datasets.Bus>> for RecentSpeed {
+    fn key(t: Self, row: u64) -> cs.frame.Id<cs.datasets.Bus> { t.vid[row] }
+}
+
+/// The columns of the pings that it reads. It is given no others, so reading one that isn't here doesn't compile.
+pub struct RecentSpeed.Reads {
+    pub vid: [cs.frame.Id<cs.datasets.Bus>]
+    pub stsd: [i32]
+    pub stst: [i32]
+    pub pid: [i32]
+    pub pdist: [i32]
+    pub tmstmp: view cs.pipeline.Times<cs.pipeline.Happened>
+    pub known_at: view cs.pipeline.Times<cs.pipeline.Known>
+}
+
+pub fn RecentSpeed.Reads.of(p: cs.datasets.PingTable) -> RecentSpeed.Reads {
+    RecentSpeed.Reads {
+        vid: p.vid, stsd: p.stsd, stst: p.stst, pid: p.pid, pdist: p.pdist, tmstmp: p.tmstmp, known_at: p.known_at,
+    }
+}
+
+/// A run of one bus, and its pings past the terminal in the last `WINDOW`.
+priv struct Run {
+    stsd: i32
+    stst: i32
+    pid: i32
+    driving: cs.frame.Window
+}
+
+/// One row a ping: the speed from the first to the last ping of the run in the 10 minutes up to it.
+///
+/// Pings at the terminal don't count. The speed is null until there are two, so a bus that starts a run doesn't keep
+/// the last run's speed. A ping committed after a newer one of its bus is dropped, so a row's window never gains a
+/// ping later.
+pub fn recent_speed(p: RecentSpeed.Reads) -> RecentSpeed {
+    let (tmstmp, known_at) = (p.tmstmp.us.view_of(), p.known_at.us.view_of())
+    let fresh: Vec<u32> = Vec.with_capacity<u32>(p.vid.len())
+    for row in 0..p.vid.len() {
+        if known_at[row] - tmstmp[row] <= cs.datasets.MAX_LAG { fresh.push(row.to_u32()) }
+    }
+    let buses = cs.frame.Timeline.build(
+        fresh.len(), { i => p.vid[fresh[i].to_u64()] }, { i => known_at[fresh[i].to_u64()] })
+    let out = RecentSpeed {
+        vid: Vec.with_capacity(fresh.len()),
+        recent_fps: cs.frame.Nullable.with_capacity<f64>(fresh.len()),
+        known_at: .{ us: Vec.with_capacity(fresh.len()) },
+    }
+    let order: Vec<u32> = []
+    for bus in 0..buses.groups() {
+        order.clear()
+        for i in buses.rows_of(bus) { order.push(fresh[i.to_u64()]) }
+        by_time_within_commit(mut order, tmstmp, known_at)
+        let runs: Vec<Run> = []
+        let newest = std.i64.MIN
+        // The row to add, once the next ping is seen to be known later.
+        let next: Option<(u64, Option<f64>)> = .None
+        for r in order {
+            let row = r.to_u64()
+            if tmstmp[row] < newest { continue }
+            newest = tmstmp[row]
+            let run = find_run(mut runs, p.stsd[row], p.stst[row], p.pid[row])
+            if p.pdist[row] > cs.datasets.TERMINAL_FT { runs[run].driving.push(tmstmp[row], r) }
+            let fps: Option<f64> = .None
+            if runs[run].driving.ends(tmstmp[row], WINDOW) is .Some((first, last)) {
+                let feet = p.pdist[last.to_u64()].to_i64() - p.pdist[first.to_u64()].to_i64()
+                let seconds = (tmstmp[last.to_u64()] - tmstmp[first.to_u64()]) / cs.core.SECOND
+                // `pdist` can go backward; a bus doesn't.
+                if seconds > 0 { fps = .Some(std.num.max(feet, 0).to_f64() / seconds.to_f64()) }
+            }
+            if next is .Some((held, held_fps)) {
+                if known_at[held] != known_at[row] { out.add(p.vid[held], held_fps, known_at[held]) }
+            }
+            next = .Some((row, fps))
+        }
+        if next is .Some((held, held_fps)) { out.add(p.vid[held], held_fps, known_at[held]) }
+    }
+    out
+}
+
+priv fn RecentSpeed.add(mut t: RecentSpeed, vid: cs.frame.Id<cs.datasets.Bus>, move fps: Option<f64>, known_at: i64) {
+    t.vid.push(vid)
+    t.recent_fps.push(move fps)
+    t.known_at.us.push(known_at)
+}
+
+/// The place of this run in `runs`, added when it is new. The newest are looked at first: a bus is on one at a time.
+priv fn find_run(mut runs: Vec<Run>, stsd: i32, stst: i32, pid: i32) -> u64 {
+    let i = runs.len()
+    while i > 0 {
+        i -= 1
+        if runs[i].stst == stst && runs[i].pid == pid && runs[i].stsd == stsd { return i }
+    }
+    runs.push(Run { stsd, stst, pid, driving: cs.frame.Window.new() })
+    runs.len() - 1
+}
+
+/// Put rows that are in order of commit, and were committed together, in order of when they happened.
+priv fn by_time_within_commit(mut order: Vec<u32>, tmstmp: [i64], known_at: [i64]) {
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 {
+            let (a, b) = (order[j - 1].to_u64(), order[j].to_u64())
+            if known_at[a] != known_at[b] || tmstmp[a] <= tmstmp[b] { break }
+            order[j - 1] = b.to_u32()
+            order[j] = a.to_u32()
+            j -= 1
+        }
+    }
+}
+
+/// The speeds of buses, as a step that a test or an experiment can replace.
+pub service RecentSpeeds {
+    fn known(span: cs.pipeline.Span) -> RecentSpeed fails { cs.datasets.Unread };
+    fn want(_span: cs.pipeline.Span) {}
+}
+
+pub layer RecentSpeeds.Live: RecentSpeeds needs { cs.datasets.Pings } {
+    fn want(span: cs.pipeline.Span) { cs.datasets.Pings.want(cs.pipeline.inputs_for<RecentSpeed>(span)) }
+    fn known(span: cs.pipeline.Span) -> RecentSpeed fails { cs.datasets.Unread } {
+        let pings = cs.datasets.Pings.known(cs.pipeline.inputs_for<RecentSpeed>(span))?
+        recent_speed(RecentSpeed.Reads.of(pings))
+    }
+}
+
+/// Speeds worked out before, used as they are. Ones that don't cover the asks give nulls.
+pub layer RecentSpeeds.Saved(move table: RecentSpeed): RecentSpeeds {
+    fn known(_span: cs.pipeline.Span) -> RecentSpeed { table.clone() }
+}
