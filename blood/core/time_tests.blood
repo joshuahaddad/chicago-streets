@@ -1,0 +1,29 @@
+namespace cs.core
+
+test "a civil date survives the round trip" (seed: u64, mut random: std.Tape) {
+    let days = random.pick(80000).to_i64() - 20000
+    let (y, m, d) = civil_from_days(days)
+    assert days_from_civil(y, m, d) == days
+}
+
+test "weekdays count from Monday" {
+    assert weekday(days_from_civil(2026, 12, 14)) == 0
+    assert weekday(days_from_civil(2026, 12, 20)) == 6
+}
+
+test "a service day starts at noon less 12 hours" {
+    // An ordinary winter day, the day clocks go back, and the day they go forward.
+    let winter = days_from_civil(2026, 12, 15)
+    assert stop_time_utc(winter, 0) == winter * DAY + 6 * HOUR
+    let back = days_from_civil(2026, 11, 1)
+    assert stop_time_utc(back, 0) == back * DAY + 6 * HOUR
+    let forward = days_from_civil(2027, 3, 14)
+    assert stop_time_utc(forward, 0) == forward * DAY + 5 * HOUR
+}
+
+test "a day is due at 07:30 the next morning" {
+    let winter = days_from_civil(2026, 12, 15)
+    assert due(winter) == (winter + 1) * DAY + 13 * HOUR + 30 * MINUTE
+    let before_forward = days_from_civil(2027, 3, 13)
+    assert due(before_forward) == (before_forward + 1) * DAY + 12 * HOUR + 30 * MINUTE
+}
