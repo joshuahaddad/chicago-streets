@@ -1,0 +1,36 @@
+namespace lab.types
+
+/// The size of one axis, as a type. Blood has no type-level numbers, so each axis of a model gets its own name,
+/// which also keeps apart two axes that happen to have the same size.
+pub trait Axis { fn size() -> u64; }
+
+/// A row-major matrix whose axes are part of its type.
+pub struct Mat<R: Axis, C: Axis> { priv data: Vec<f64> }
+
+/// Traps unless `data` has an element for every row and column: the one shape check made while running.
+pub fn Mat.of<R: Axis, C: Axis>(move data: Vec<f64>) -> Mat<R, C> {
+    assert data.len() == R.size() * C.size()
+    Mat { data: move data }
+}
+
+pub fn Mat.at<R: Axis, C: Axis>(m: Mat<R, C>, i: u64, j: u64) -> f64 requires j < C.size() { m.data[i * C.size() + j] }
+
+/// The inner axes must be the same type, so a mismatched product doesn't compile.
+pub fn matmul<R: Axis, K: Axis, C: Axis>(a: Mat<R, K>, b: Mat<K, C>) -> Mat<R, C> {
+    let out = Vec.filled(R.size() * C.size(), 0.0f64)
+    for i in 0..R.size() {
+        for p in 0..K.size() {
+            let x = a.data[i * K.size() + p]
+            for j in 0..C.size() { out[i * C.size() + j] += x * b.data[p * C.size() + j] }
+        }
+    }
+    Mat { data: move out }
+}
+
+pub fn flip<R: Axis, C: Axis>(a: Mat<R, C>) -> Mat<C, R> {
+    let out: Vec<f64> = Vec.with_capacity(a.data.len())
+    for j in 0..C.size() {
+        for i in 0..R.size() { out.push(a.at(i, j)) }
+    }
+    Mat { data: move out }
+}

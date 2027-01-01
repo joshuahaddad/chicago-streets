@@ -1,0 +1,84 @@
+namespace lab.types
+
+/// A loader thread that fills two slots in turn while a trainer empties them.
+@derive(Copy, Eq, Ord, Hash)
+priv enum Slot { Empty, Filling { batch: u8 }, Ready { batch: u8 } }
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct State {
+    priv slots: (Slot, Slot)
+    priv filled: u8
+    priv trained: u8
+    priv training: bool
+    /// The trainer read a slot that wasn't the next batch, or that changed under it.
+    priv torn: bool
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum Act { Fill, Publish, Take, Finish }
+
+@derive(Copy)
+priv struct Loader {
+    priv batches: u8
+    /// The bug: the trainer hands its slot back when it starts reading, not when it has finished.
+    priv frees_early: bool
+}
+
+priv fn slot(s: State, batch: u8) -> Slot { if batch % 2 == 0 { s.slots.0 } else { s.slots.1 } }
+
+priv fn with_slot(s: State, batch: u8, to: Slot) -> State {
+    let slots = if batch % 2 == 0 { (to, s.slots.1) } else { (s.slots.0, to) }
+    State { slots, ..s }
+}
+
+impl verify.Model<State, Act> for Loader {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State { slots: (.Empty, .Empty), filled: 0, trained: 0, training: false, torn: false })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for a in [Act.Fill, Act.Publish, Act.Take, Act.Finish] {
+            if Loader.after(m, s, a) is .Some(_) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { Loader.after(m, s, a) }
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.torn { broken.push(verify.FailureId.invariant("take", .Custom("torn batch"))) }
+    }
+}
+
+priv fn Loader.after(m: Loader, s: State, a: Act) -> Option<State> {
+    match a {
+        .Fill => {
+            if s.filled == m.batches || !(slot(s, s.filled) is .Empty) { return .None }
+            let next = with_slot(s, s.filled, .Filling { batch: s.filled })
+            // Writing where the trainer is reading tears its batch.
+            .Some(State { torn: s.torn || (s.training && s.filled % 2 == s.trained % 2), ..next })
+        }
+        .Publish => {
+            if !(slot(s, s.filled) is .Filling { .. }) { return .None }
+            let next = with_slot(s, s.filled, .Ready { batch: s.filled })
+            .Some(State { filled: s.filled + 1, ..next })
+        }
+        .Take => {
+            if s.training || s.trained == m.batches { return .None }
+            let .Ready { batch } = slot(s, s.trained) else { return .None }
+            let next = if m.frees_early { with_slot(s, s.trained, .Empty) } else { s }
+            .Some(State { training: true, torn: s.torn || batch != s.trained, ..next })
+        }
+        .Finish => {
+            if !s.training { return .None }
+            let next = if m.frees_early { s } else { with_slot(s, s.trained, .Empty) }
+            .Some(State { training: false, trained: s.trained + 1, ..next })
+        }
+    }
+}
+
+test "no interleaving of the loader and the trainer tears a batch" {
+    let explored = verify.spec<Loader, State, Act>(Loader { batches: 6, frees_early: false }).try_explore(.{})
+    explored.verdict.assert_proved()
+}
+
+test "freeing the slot before the step has finished does tear one" {
+    let explored = verify.spec<Loader, State, Act>(Loader { batches: 6, frees_early: true }).try_explore(.{})
+    explored.verdict.assert_violated()
+}

@@ -1,0 +1,6 @@
+/// What the type system can say about a training run: shapes, buffers, and the order of a loader.
+Package {
+    name: "lab.types"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

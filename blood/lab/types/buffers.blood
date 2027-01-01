@@ -1,0 +1,24 @@
+namespace lab.types
+
+/// A batch buffer lent out by a pool. It is linear: a path that neither gives it back nor passes it on is refused.
+pub linear struct Lent { priv data: Vec<f64> }
+
+pub struct Pool {
+    priv free: Vec<Vec<f64>>
+    priv size: u64
+}
+
+pub fn Pool.new(size: u64) -> Pool { Pool { free: [], size } }
+
+pub fn Pool.lend(mut p: Pool) -> Lent { Lent { data: p.free.pop() ?? Vec.filled(p.size, 0.0f64) } }
+
+pub fn Pool.take_back(mut p: Pool, move lent: Lent) {
+    let Lent { data } = move lent
+    p.free.push(move data)
+}
+
+pub fn Pool.idle(p: Pool) -> u64 { p.free.len() }
+
+pub fn Lent.values(l: Lent) -> [f64] { l.data }
+
+pub fn Lent.set(mut l: Lent, i: u64, x: f64) { l.data[i] = x }
