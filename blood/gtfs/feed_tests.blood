@@ -1,0 +1,71 @@
+namespace cs.gtfs
+
+fn reversed(move files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..files.len() { out.push(files[files.len() - 1 - i].clone()) }
+    out
+}
+
+test "a feed's ID is the same for the same files zipped again in another order" {
+    let again = Feed.read("again.zip", zipped(reversed(sample_files([])))?)?
+    assert again.id == sample([])?.id
+}
+
+// From Python: `feed_id(zipfile.ZipFile(gtfs_zip("a.zip")))` on the same files.
+test "a feed's ID is the one Python gives it" {
+    assert sample([])?.id == "898d699c52674a7a37356cfa21bb8905beb9e19643e13e45bdd91cee1d4870e0"
+}
+
+test "a feed's ID changes with a file's bytes or its name" {
+    let base = sample([])?.id
+    let edited = sample([("stops.txt", SAMPLE_STOPS.replace("Example", "Other"))])?.id
+    let files = sample_files([])
+    files[files.len() - 1].0 = "licence.htm"
+    let renamed = Feed.read("renamed.zip", zipped(files)?)?.id
+    assert base != edited && base != renamed && edited != renamed
+}
+
+/// Why reading every row of `file` in a feed fails.
+fn refusal(file: str, text: str) -> str fails { zip.Error, FeedError } {
+    let feed = sample([(file.clone(), text.clone())])?
+    let read: Result<(), FeedError> = try {
+        let r = feed.rows(file)?
+        while r.next()? { }
+    }
+    match read {
+        .Ok(_) => "read"
+        .Err(error) => "$error"
+    }
+}
+
+test "a file whose header or rows have another shape is refused, by its line" {
+    assert refusal("transfers.txt", SAMPLE_TRANSFERS)? == "read"
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}1002,1001\n")? == "transfers.txt line 3: 2 values for 3 columns"
+    // A quoted line break counts as a line, and the last line may have no end.
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}\"a\nb\",1001")? == "transfers.txt line 4: 2 values for 3 columns"
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}\"1002,1001,0\n")? == "transfers.txt line 3: a malformed quoted value"
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}\"1002\"x,1001,0\n")? == "transfers.txt line 3: a malformed quoted value"
+    assert refusal("transfers.txt", "from,to\n")?.starts_with("transfers.txt: columns [from, to] differ from")
+    assert refusal("transfers.txt", "")?.starts_with("transfers.txt: columns")
+}
+
+test "a byte order mark, quotes and Windows line ends are not part of a value" {
+    let text = "\u{feff}from_stop_id,to_stop_id,transfer_type\r\n\"10,01\",\"say \"\"hi\"\"\",\r\n"
+    let feed = sample([("transfers.txt", text)])?
+    let r = feed.rows("transfers.txt")?
+    assert r.next()?
+    assert std.text.from_utf8_lossy(r.field(0)) == "10,01"
+    assert std.text.from_utf8_lossy(r.field(1)) == "say \"hi\"" && r.field(2).len() == 0
+    assert !r.next()?
+}
+
+test "a body that isn't a zip is refused" {
+    let read: Result<Feed, FeedError> = try Feed.read("x.zip", "<html>Maintenance</html>")
+    assert read is .Err(error) && "$error" == "x.zip: not a zip, or one that can't be read"
+}
+
+test "no bytes make the zip reader trap" (seed: u64, mut t: std.Tape) {
+    let zip = sample_zip([])?
+    for _ in 0..1 + t.pick(8) { zip[t.pick(zip.len())] = t.pick(256).to_u8() }
+    let _: Option<Feed> = try Feed.read("x.zip", zip)
+}

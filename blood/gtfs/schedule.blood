@@ -1,0 +1,221 @@
+/// Reading the schedule in force: which loaded feed applies, and which trip a run is.
+///
+/// Dates are days since the epoch and times microseconds since it, in UTC. A feature rebuilt later sees the schedule the
+/// service had live, because `feed_in_force` takes when the schedule was known.
+///
+/// A vehicle's trip is found from the keys Bus Tracker sends: route, service date (`stsd`), scheduled start (`stst`, the
+/// departure at the trip's first stop) and pattern (`pid`). Route, date and start name one trip on most observations.
+/// When they name more, the tie breaks on `pid`, which is the last five digits of the trip's `shape_id`.
+namespace cs.gtfs
+
+/// GTFS's route_type for a bus.
+priv const BUS: i64 = 3
+/// How many service days `next_departure` looks ahead, today included.
+pub const HORIZON_DAYS: i64 = 7
+/// The seconds in a service day. A run's `stst` at or past this is a trip that starts after midnight.
+priv const DAY_SECONDS: i64 = 86400
+/// How long after a run's `stst` its trip's first departure can be, when the run's pattern starts before the trip's first
+/// stop. Measured on production days: 60 loses about a quarter of the trips, and 180 adds few.
+pub const NEAR_SECONDS: i64 = 120
+
+priv const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+/// A query for the services of feed `$1` that run on date `$2`: the calendar's range and weekday include the date or
+/// calendar_dates adds it, and calendar_dates doesn't remove it.
+priv fn active_services(service_date: i64) -> str {
+    "SELECT service_id FROM gtfs_calendar
+     WHERE feed_id = $$1 AND $$2::date BETWEEN start_date AND end_date
+       AND ${WEEKDAYS[cs.core.weekday(service_date).to_u64()]} = 1
+     UNION
+     SELECT service_id FROM gtfs_calendar_dates WHERE feed_id = $$1 AND date = $$2::date AND exception_type = 1
+     EXCEPT
+     SELECT service_id FROM gtfs_calendar_dates WHERE feed_id = $$1 AND date = $$2::date AND exception_type = 2"
+}
+
+/// The ID of the newest feed fetched at or before `observed_at` whose service dates cover `service_date`. Two fetched at
+/// the same moment tie-break on ID, so the answer doesn't change between calls.
+pub fn feed_in_force(
+    mut c: cs.database.Conn, observed_at: i64, service_date: i64,
+) -> Option<str> needs { cs.database.Live } fails { cs.database.Error } {
+    let rows = c.query(
+        "SELECT feed_id FROM gtfs_feed
+         WHERE fetched_at <= $$1 AND $$2::date BETWEEN first_service_date AND last_service_date
+         ORDER BY fetched_at DESC, feed_id LIMIT 1",
+        [.Time(observed_at), .Date(service_date)],
+    )?
+    if rows.len() == 0 { .None } else { .Some(rows.text(0, 0)?) }
+}
+
+/// A bus route and how many trips it is scheduled to run on a service date.
+@derive(Eq, Show)
+pub struct RouteTrips { pub route_id: str, pub trips: i64 }
+
+/// The bus routes of the feed in force, busiest first and ties by ID. Empty when no loaded feed covers the date.
+pub fn bus_routes(
+    mut c: cs.database.Conn, service_date: i64, observed_at: i64,
+) -> Vec<RouteTrips> needs { cs.database.Live } fails { cs.database.Error } {
+    let .Some(feed_id) = feed_in_force(mut c, observed_at, service_date)? else { return [] }
+    let rows = c.query(
+        "SELECT r.route_id, count(t.trip_id) FROM gtfs_routes r
+         LEFT JOIN gtfs_trips t ON t.feed_id = r.feed_id AND t.route_id = r.route_id
+           AND t.service_id IN (${active_services(service_date)})
+         WHERE r.feed_id = $$1 AND r.route_type = $$3::int
+         GROUP BY r.route_id ORDER BY count(t.trip_id) DESC, r.route_id",
+        [.Text(feed_id), .Date(service_date), .Int(BUS)],
+    )?
+    let routes: Vec<RouteTrips> = []
+    for i in 0..rows.len() { routes.push(RouteTrips { route_id: rows.text(i, 0)?, trips: rows.int(i, 1)? }) }
+    routes
+}
+
+/// The earliest trip start of any of `route_ids` at or after `after`, which is also when the schedule is known.
+///
+/// It looks at yesterday's service date (for trips past 24:00) and `HORIZON_DAYS` from today's, each in its own feed in
+/// force. `.None` when none of the routes has a trip in that span.
+pub fn next_departure(
+    mut c: cs.database.Conn, route_ids: [str], after: i64,
+) -> Option<i64> needs { cs.database.Live } fails { cs.database.Error } {
+    let today = cs.core.floor_div(after + cs.core.chicago_offset(after), cs.core.DAY)
+    let found: Option<i64> = .None
+    for service_date in today - 1..today + HORIZON_DAYS {
+        let .Some(feed_id) = feed_in_force(mut c, after, service_date)? else { continue }
+        // Rounded up to a second.
+        let from = -cs.core.floor_div(cs.core.stop_time_utc(service_date, 0) - after, cs.core.SECOND)
+        let routes: Vec<str> = []
+        for id in route_ids { routes.push(id.clone()) }
+        let rows = c.query(
+            "SELECT min(st.departure_time) FROM gtfs_trips t
+             JOIN gtfs_stop_times st ON st.feed_id = t.feed_id AND st.trip_id = t.trip_id
+             WHERE t.feed_id = $$1 AND t.route_id = ANY($$3::text[])
+               AND t.service_id IN (${active_services(service_date)})
+               AND st.stop_sequence = (
+                   SELECT min(stop_sequence) FROM gtfs_stop_times WHERE feed_id = t.feed_id AND trip_id = t.trip_id
+               )
+               AND st.departure_time >= $$4::bigint",
+            [.Text(feed_id), .Date(service_date), .Texts(routes), .Int(from)],
+        )?
+        if !rows.is_null(0, 0) {
+            let at = cs.core.stop_time_utc(service_date, rows.int(0, 0)?)
+            found = .Some(if found is .Some(best) { std.num.min(best, at) } else { at })
+        }
+    }
+    found
+}
+
+/// A run on one service day, as Bus Tracker names it.
+@derive(Eq, Show)
+pub struct Run {
+    pub rt: str
+    /// Seconds from the start of the service day.
+    pub stst: i64
+    pub pid: i64
+}
+
+/// A scheduled trip, by when it leaves its first stop.
+@derive(Eq, Show)
+pub struct Trip {
+    pub route_id: str
+    pub start: i64
+    pub trip_id: str
+    pub shape_id: Option<str>
+}
+
+/// A feed's trips on one date.
+pub struct Starts { priv trips: Vec<Trip> }
+
+priv fn order(a: Trip, rt: str, start: i64) -> std.Ordering {
+    match std.Ord.cmp(a.route_id, rt) {
+        .Equal => std.Ord.cmp(a.start, start)
+        other => other
+    }
+}
+
+pub fn Starts.new(move trips: Vec<Trip>) -> Starts {
+    trips.sort_by() { a, b => order(a, b.route_id, b.start) }
+    Starts { trips }
+}
+
+/// The trips of a route that start at `start`.
+pub fn Starts.at(s: Starts, rt: str, start: i64) -> [Trip] from { s } {
+    let trips = s.trips.view_of()
+    let from = std.slice.partition_point(trips) { t => order(t, rt, start) is .Less }
+    let to = std.slice.partition_point(trips) { t => !(order(t, rt, start) is .Greater) }
+    trips[from..to]
+}
+
+/// The trips among `candidates` whose shape ends in `pid`, padded to five digits.
+priv fn on_pid(candidates: [Trip], pid: i64, mut found: Vec<str>) {
+    // A pid of six digits names no shape's last five.
+    if pid < 0 || pid > 99999 { return }
+    let pattern = "${pid + 100000}"
+    for t in candidates {
+        if t.shape_id is .Some(shape) && shape.len() >= 5 && shape.ends_with(pattern[1..]) { found.push(t.trip_id.clone()) }
+    }
+}
+
+priv fn only(found: [str]) -> Option<str> { if found.len() == 1 { .Some(found[0].clone()) } else { .None } }
+
+/// The one trip among `candidates`: the only one, or the only one whose shape ends in `pid`.
+pub fn pick_trip(candidates: [Trip], pid: i64) -> Option<str> {
+    if candidates.len() == 1 { return .Some(candidates[0].trip_id.clone()) }
+    let found: Vec<str> = []
+    on_pid(candidates, pid, mut found)
+    only(found)
+}
+
+/// Each run's trip in one feed, or `.None`: `starts` is the feed's trips on the runs' day, `next_starts` the day after.
+///
+/// 1. A run's candidates are the trips of its route that start at its `stst` on its day.
+/// 2. When there are none, they are the trips that start at `stst` less a day on the next date: Bus Tracker keeps a trip
+///    that starts after midnight on the day before, and CTA's feed files it under the next date. `pick_trip` takes one of
+///    the candidates.
+/// 3. A run with no candidates gets the trip on its `pid` that starts up to `NEAR_SECONDS` after its `stst`, when that is
+///    the one such trip.
+///
+/// No pick depends on another run, so a run's trip is known once the feed is, before the day's later runs are seen.
+pub fn pick_trips(runs: [Run], starts: Starts, next_starts: Starts) -> Vec<Option<str>> {
+    let picked: Vec<Option<str>> = []
+    for run in runs { picked.push(pick(run, starts, next_starts)) }
+    picked
+}
+
+priv fn starting(rt: str, start: i64, starts: Starts, next_starts: Starts) -> [Trip] from { starts, next_starts } {
+    let own = starts.at(rt, start)
+    if own.len() > 0 { return own }
+    next_starts.at(rt, start - DAY_SECONDS)
+}
+
+priv fn pick(run: Run, starts: Starts, next_starts: Starts) -> Option<str> {
+    let candidates = starting(run.rt, run.stst, starts, next_starts)
+    if candidates.len() > 0 { return pick_trip(candidates, run.pid) }
+    let near: Vec<str> = []
+    for offset in 1..NEAR_SECONDS + 1 {
+        on_pid(starting(run.rt, run.stst + offset, starts, next_starts), run.pid, mut near)
+    }
+    only(near)
+}
+
+/// Every trip of a feed on a date, each with its first stop's departure.
+pub fn trip_starts(
+    mut c: cs.database.Conn, feed_id: str, service_date: i64,
+) -> Starts needs { cs.database.Live } fails { cs.database.Error } {
+    let rows = c.query(
+        "SELECT t.route_id, st.departure_time, t.trip_id, t.shape_id FROM gtfs_trips t
+         JOIN gtfs_stop_times st ON st.feed_id = t.feed_id AND st.trip_id = t.trip_id
+         WHERE t.feed_id = $$1 AND t.service_id IN (${active_services(service_date)})
+           AND st.stop_sequence = (
+               SELECT min(stop_sequence) FROM gtfs_stop_times WHERE feed_id = t.feed_id AND trip_id = t.trip_id
+           )",
+        [.Text(feed_id.clone()), .Date(service_date)],
+    )?
+    let trips: Vec<Trip> = []
+    for i in 0..rows.len() {
+        // A trip with no departure at its first stop has no start to match.
+        if rows.is_null(i, 1) { continue }
+        trips.push(Trip {
+            route_id: rows.text(i, 0)?, start: rows.int(i, 1)?, trip_id: rows.text(i, 2)?,
+            shape_id: if rows.is_null(i, 3) { .None } else { .Some(rows.text(i, 3)?) },
+        })
+    }
+    Starts.new(move trips)
+}

@@ -1,0 +1,51 @@
+namespace cs.gtfs
+
+test "a stop time is seconds from the start of the service day" {
+    let cases: [(str, i64); 5] = [("00:00:00", 0), ("8:15:00", 29700), ("08:15:30", 29730), ("25:30:00", 91800), (" 8:15:00", 29700)]
+    for (text, seconds) in cases { assert parse_time(text)? == seconds }
+}
+
+test "a stop time that isn't three numbers is refused" {
+    for text in ["08:15", "08:15:00:00", "26:xx:00", "::", "0815"] {
+        let refused: Result<i64, FieldError> = try parse_time(text)
+        assert refused == .Err(.NotATime { text: text.clone() })
+    }
+}
+
+test "a stop time reads back the time it was written from" (seed: u64, mut t: std.Tape) {
+    let (hours, minutes, seconds) = (t.int_span(0, 99), t.int_span(0, 59), t.int_span(0, 59))
+    assert parse_time("$hours:${minutes / 10}${minutes % 10}:${seconds / 10}${seconds % 10}")? == hours * 3600 + minutes * 60 + seconds
+}
+
+test "a service date is read from YYYYMMDD" {
+    assert parse_date("20261029")? == cs.core.days_from_civil(2026, 10, 29)
+    for text in ["2026-10-29", "20261301", "20260229", "20261000", "00001010", "2026102", "2026102x"] {
+        let refused: Result<i64, FieldError> = try parse_date(text)
+        assert refused == .Err(.NotADate { text: text.clone() })
+    }
+}
+
+test "a number its column can't hold is refused, not cut short" {
+    assert parse_smallint("-32768")? == -32768 && parse_integer("2147483647")? == 2147483647
+    let small: Result<i16, FieldError> = try parse_smallint("32768")
+    assert small == .Err(.TooLarge { text: "32768" })
+    let whole: Result<i32, FieldError> = try parse_integer("-2147483649")
+    assert whole == .Err(.TooLarge { text: "-2147483649" })
+    let time: Result<i32, FieldError> = try parse_stored_time("999999999:00:00")
+    assert time == .Err(.TooLarge { text: "999999999:00:00" })
+}
+
+test "no field makes a parser trap, and a number is the same in each type that holds it" (seed: u64, mut t: std.Tape) {
+    let field: Vec<u8> = []
+    for _ in 0..t.pick(24) { field.push("0123456789:-+. eExn\n".byte(t.pick(20))) }
+    let _: Option<i64> = try parse_time(field)
+    let _: Option<i64> = try parse_date(field)
+    let small: Option<i16> = try parse_smallint(field)
+    let whole: Option<i32> = try parse_integer(field)
+    let narrowed: Option<i16> = match whole {
+        .Some(n) => if n >= -32768 && n <= 32767 { .Some(n.to_i16()) } else { .None }
+        .None => .None
+    }
+    assert small == narrowed
+    let _: Option<f64> = try parse_double(field)
+}
