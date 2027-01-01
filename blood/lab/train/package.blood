@@ -5,5 +5,6 @@ Package {
     deps: [
         Dep { name: "arrow", source: .Blood }
         Dep { name: "blas", source: .Blood }
+        Dep { name: "lab.kernels" }
     ]
 }

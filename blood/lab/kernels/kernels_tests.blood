@@ -37,3 +37,21 @@ test "every matrix product agrees with BLAS's reference" (seed: u64, mut random:
         assert close(ikj[i], want[i], 1.0e-13)
     }
 }
+
+test "the fused product agrees with BLAS's reference, however the inputs are laid out" (seed: u64, mut random: std.Tape) {
+    let r = std.rand.seeded(random.pick(1000000))
+    let m = random.pick(20) + 1
+    let k = random.pick(300) + 1
+    let n = random.pick(20) + 1
+    let (ta, tb): (blas.Transpose, blas.Transpose) = (if random.bool() { .Trans } else { .NoTrans }, if random.bool() { .Trans } else { .NoTrans })
+    let lda = (if ta is .Trans { m } else { k }) + random.pick(3)
+    let ldb = (if tb is .Trans { k } else { n }) + random.pick(3)
+    let ldc = n + random.pick(3)
+    let a = uniform(mut r, lda * (if ta is .Trans { k } else { m }))
+    let b = uniform(mut r, ldb * (if tb is .Trans { n } else { k }))
+    let want = uniform(mut r, ldc * m)
+    let got = want.clone()
+    provide { blas.Ref } { blas.Blas.dgemm(ta, tb, m, n, k, 0.7, a, lda, b, ldb, 0.3, mut want, ldc)? }
+    provide { blas.Ref, Fused } { blas.Blas.dgemm(ta, tb, m, n, k, 0.7, a, lda, b, ldb, 0.3, mut got, ldc)? }
+    for i in 0..got.len() { assert close(got[i], want[i], 1.0e-12) }
+}

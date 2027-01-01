@@ -1,0 +1,119 @@
+namespace lab.kernels
+
+/// `blas.Ref` with a faster `dgemm`, the usual way: blocks of both inputs are copied next to each other, then
+/// multiplied six rows by eight columns at a time in twelve AVX2 registers, with fused multiply-adds. Those round
+/// once where `blas.Ref` rounds twice, so the last bits differ. The copies live on the stack.
+pub layer Fused: blas.Blas needs { blas.Blas } {
+    fn dgemm(
+        trans_a: blas.Transpose, trans_b: blas.Transpose, m: u64, n: u64, k: u64, alpha: f64, a: [f64], lda: u64,
+        b: [f64], ldb: u64, beta: f64, mut c: [f64], ldc: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        blas.scale_or_zero_matrix_f64(m, n, beta, mut c, ldc)?
+        if alpha != 0.0 { fused_gemm(View.of(a, lda, trans_a), View.of(b, ldb, trans_b), m, n, k, alpha, mut c, ldc) }
+    }
+    ..
+}
+
+priv const DEPTH: u64 = 128
+priv const ROWS: u64 = 48
+priv const TALL: u64 = 6
+priv const WIDE: u64 = 8
+
+/// A matrix read with a step down and a step along, so that a transpose is only a swap of the two.
+@derive(Copy)
+priv struct View {
+    data: [f64]
+    down: u64
+    along: u64
+}
+
+priv fn View.of(data: [f64], ld: u64, trans: blas.Transpose) -> View {
+    match trans {
+        .NoTrans => View { data, down: ld, along: 1 },
+        .Trans => View { data, down: 1, along: ld },
+    }
+}
+
+priv fn View.at(v: View, i: u64, j: u64) -> f64 { v.data[i * v.down + j * v.along] }
+
+priv fn fused_gemm(a: View, b: View, m: u64, n: u64, k: u64, alpha: f64, mut c: [f64], ldc: u64) {
+    let left = [0.0f64; 6144]
+    let right = [0.0f64; 1024]
+    let p0: u64 = 0
+    while p0 < k {
+        let depth = std.num.min(k - p0, DEPTH)
+        let i0: u64 = 0
+        while i0 < m {
+            let rows = std.num.min(m - i0, ROWS)
+            for i in 0..ROWS {
+                // Rows past the end are zero: they cost a little work and change nothing.
+                for p in 0..depth {
+                    left[i / TALL * TALL * DEPTH + p * TALL + i % TALL] = if i < rows { a.at(i0 + i, p0 + p) } else { 0.0 }
+                }
+            }
+            let j0: u64 = 0
+            while j0 < n {
+                let cols = std.num.min(n - j0, WIDE)
+                for p in 0..depth {
+                    for j in 0..WIDE { right[p * WIDE + j] = if j < cols { b.at(p0 + p, j0 + j) } else { 0.0 } }
+                }
+                let i: u64 = 0
+                while i < rows {
+                    let block = six_by_eight(depth, left[i * DEPTH..(i + TALL) * DEPTH], right)
+                    for r in 0..std.num.min(rows - i, TALL) {
+                        for j in 0..cols { c[(i0 + i + r) * ldc + j0 + j] += alpha * block[r * WIDE + j] }
+                    }
+                    i += TALL
+                }
+                j0 += WIDE
+            }
+            i0 += ROWS
+        }
+        p0 += depth
+    }
+}
+
+@inline(never)
+priv fn six_by_eight(depth: u64, left: [f64], right: [f64]) -> [f64; 48]
+    requires depth <= 128 && left.len() == 768 && right.len() == 1024 {
+    let zero = std.simd.f64x4.splat(0.0)
+    let (l0, l1, l2, l3, l4, l5) = (zero, zero, zero, zero, zero, zero)
+    let (r0, r1, r2, r3, r4, r5) = (zero, zero, zero, zero, zero, zero)
+    for p in 0..depth {
+        let bl = std.simd.f64x4.load_slice(right, p * 8)
+        let br = std.simd.f64x4.load_slice(right, p * 8 + 4)
+        let x0 = std.simd.f64x4.splat(left[p * 6])
+        l0 = x0.fma(bl, l0)
+        r0 = x0.fma(br, r0)
+        let x1 = std.simd.f64x4.splat(left[p * 6 + 1])
+        l1 = x1.fma(bl, l1)
+        r1 = x1.fma(br, r1)
+        let x2 = std.simd.f64x4.splat(left[p * 6 + 2])
+        l2 = x2.fma(bl, l2)
+        r2 = x2.fma(br, r2)
+        let x3 = std.simd.f64x4.splat(left[p * 6 + 3])
+        l3 = x3.fma(bl, l3)
+        r3 = x3.fma(br, r3)
+        let x4 = std.simd.f64x4.splat(left[p * 6 + 4])
+        l4 = x4.fma(bl, l4)
+        r4 = x4.fma(br, r4)
+        let x5 = std.simd.f64x4.splat(left[p * 6 + 5])
+        l5 = x5.fma(bl, l5)
+        r5 = x5.fma(br, r5)
+    }
+    let out = [0.0f64; 48]
+    std.simd.f64x4.store_slice(l0, mut out, 0)
+    std.simd.f64x4.store_slice(r0, mut out, 4)
+    std.simd.f64x4.store_slice(l1, mut out, 8)
+    std.simd.f64x4.store_slice(r1, mut out, 12)
+    std.simd.f64x4.store_slice(l2, mut out, 16)
+    std.simd.f64x4.store_slice(r2, mut out, 20)
+    std.simd.f64x4.store_slice(l3, mut out, 24)
+    std.simd.f64x4.store_slice(r3, mut out, 28)
+    std.simd.f64x4.store_slice(l4, mut out, 32)
+    std.simd.f64x4.store_slice(r4, mut out, 36)
+    std.simd.f64x4.store_slice(l5, mut out, 40)
+    std.simd.f64x4.store_slice(r5, mut out, 44)
+    out
+}

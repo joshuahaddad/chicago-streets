@@ -33,14 +33,14 @@ pub fn initial(c: Config) -> Vec<f64> {
 /// The output for each row, with the parameters' places on the tape left in `places` for their gradients.
 priv fn forward(mut t: Tape, c: Config, parameters: [f64], x: [f64], mut places: [Var; 6]) -> Var
     needs { blas.Blas } fails { blas.Error } {
-    let now = t.leaf(x, x.len() / WIDTH, WIDTH)
+    let now = t.constant(x, x.len() / WIDTH, WIDTH)
     let at: u64 = 0
     for layer in 0..3 {
         let inputs = if layer == 0 { WIDTH } else { c.hidden }
         let units = if layer == 2 { 1 } else { c.hidden }
-        let weights = t.leaf(parameters[at..at + inputs * units], inputs, units)
+        let weights = t.parameter(parameters[at..at + inputs * units], inputs, units)
         at += inputs * units
-        let bias = t.leaf(parameters[at..at + units], 1, units)
+        let bias = t.parameter(parameters[at..at + units], 1, units)
         at += units
         places[layer * 2] = weights
         places[layer * 2 + 1] = bias
@@ -62,7 +62,7 @@ pub fn loss_and_gradient(mut t: Tape, c: Config, parameters: [f64], x: [f64], y:
     t.clear()
     let places = [Var { id: 0 }; 6]
     let out = forward(mut t, c, parameters, x, mut places)?
-    let target = t.leaf(y, y.len(), 1)
+    let target = t.constant(y, y.len(), 1)
     let loss = t.mean_square(out, target)
     t.backward(loss)?
     let at: u64 = 0

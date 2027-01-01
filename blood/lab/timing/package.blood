@@ -1,0 +1,9 @@
+/// Times the kernels of `lab.kernels`.
+Package {
+    name: "lab.timing"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "blas", source: .Blood }
+        Dep { name: "lab.kernels" }
+    ]
+}

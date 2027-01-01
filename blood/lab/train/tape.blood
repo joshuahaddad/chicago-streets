@@ -19,6 +19,8 @@ priv struct Node {
     op: Op
     rows: u64
     cols: u64
+    /// Whether anything it depends on is a parameter: if not, nobody reads its gradient.
+    wanted: bool
 }
 
 /// Reverse-mode automatic differentiation over row-major matrices. `clear` keeps every buffer, so the second pass
@@ -27,6 +29,7 @@ pub struct Tape {
     priv nodes: Vec<Node> = []
     priv values: Vec<Vec<f64>> = []
     priv grads: Vec<Vec<f64>> = []
+    priv flipped: Vec<f64> = []
 }
 
 pub fn Tape.new() -> Tape { Tape {} }
@@ -38,9 +41,9 @@ pub fn Tape.value(t: Tape, v: Var) -> [f64] { t.values[v.id] }
 pub fn Tape.grad(t: Tape, v: Var) -> [f64] { t.grads[v.id] }
 
 /// Adds a node and makes sure its buffers are the right size; what they hold is left over.
-priv fn Tape.push(mut t: Tape, op: Op, rows: u64, cols: u64) -> Var {
+priv fn Tape.push(mut t: Tape, op: Op, rows: u64, cols: u64, wanted: bool) -> Var {
     let id = t.nodes.len()
-    t.nodes.push(Node { op, rows, cols })
+    t.nodes.push(Node { op, rows, cols, wanted })
     if id == t.values.len() {
         t.values.push(Vec.filled(rows * cols, 0.0f64))
         t.grads.push(Vec.filled(rows * cols, 0.0f64))
@@ -51,8 +54,15 @@ priv fn Tape.push(mut t: Tape, op: Op, rows: u64, cols: u64) -> Var {
     Var { id }
 }
 
-pub fn Tape.leaf(mut t: Tape, data: [f64], rows: u64, cols: u64) -> Var requires data.len() == rows * cols {
-    let v = t.push(.Leaf, rows, cols)
+/// A matrix whose gradient is wanted.
+pub fn Tape.parameter(mut t: Tape, data: [f64], rows: u64, cols: u64) -> Var { t.leaf(data, rows, cols, true) }
+
+/// A matrix held fixed: its gradient stays zero.
+pub fn Tape.constant(mut t: Tape, data: [f64], rows: u64, cols: u64) -> Var { t.leaf(data, rows, cols, false) }
+
+priv fn Tape.leaf(mut t: Tape, data: [f64], rows: u64, cols: u64, wanted: bool) -> Var
+    requires data.len() == rows * cols {
+    let v = t.push(.Leaf, rows, cols, wanted)
     std.slice.copy_from(mut t.values[v.id], data)
     v
 }
@@ -61,7 +71,7 @@ pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var needs { blas.Blas } fails
     let (m, k) = t.shape(a)
     let (inner, n) = t.shape(b)
     assert k == inner
-    let v = t.push(.MatMul { a: a.id, b: b.id }, m, n)
+    let v = t.push(.MatMul { a: a.id, b: b.id }, m, n, t.nodes[a.id].wanted || t.nodes[b.id].wanted)
     let out = std.mem.take(mut t.values[v.id])
     blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, t.values[a.id], k, t.values[b.id], n, 0.0, mut out, n)?
     t.values[v.id] = move out
@@ -72,7 +82,7 @@ pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var needs { blas.Blas } fails
 pub fn Tape.add_row(mut t: Tape, a: Var, row: Var) -> Var {
     let (m, n) = t.shape(a)
     assert t.shape(row) == (1, n)
-    let v = t.push(.AddRow { a: a.id, row: row.id }, m, n)
+    let v = t.push(.AddRow { a: a.id, row: row.id }, m, n, t.nodes[a.id].wanted || t.nodes[row.id].wanted)
     let out = std.mem.take(mut t.values[v.id])
     add_row_into(t.values[a.id], t.values[row.id], mut out)
     t.values[v.id] = move out
@@ -81,7 +91,7 @@ pub fn Tape.add_row(mut t: Tape, a: Var, row: Var) -> Var {
 
 pub fn Tape.tanh(mut t: Tape, a: Var) -> Var {
     let (m, n) = t.shape(a)
-    let v = t.push(.Tanh { a: a.id }, m, n)
+    let v = t.push(.Tanh { a: a.id }, m, n, t.nodes[a.id].wanted)
     let out = std.mem.take(mut t.values[v.id])
     map_into(t.values[a.id], mut out, { x => x.tanh() })
     t.values[v.id] = move out
@@ -90,7 +100,7 @@ pub fn Tape.tanh(mut t: Tape, a: Var) -> Var {
 
 pub fn Tape.relu(mut t: Tape, a: Var) -> Var {
     let (m, n) = t.shape(a)
-    let v = t.push(.Relu { a: a.id }, m, n)
+    let v = t.push(.Relu { a: a.id }, m, n, t.nodes[a.id].wanted)
     let out = std.mem.take(mut t.values[v.id])
     map_into(t.values[a.id], mut out, { x => if x > 0.0 { x } else { 0.0 } })
     t.values[v.id] = move out
@@ -100,7 +110,7 @@ pub fn Tape.relu(mut t: Tape, a: Var) -> Var {
 /// The mean squared difference, as a 1 by 1 matrix.
 pub fn Tape.mean_square(mut t: Tape, a: Var, target: Var) -> Var {
     assert t.shape(a) == t.shape(target)
-    let v = t.push(.MeanSquare { a: a.id, target: target.id }, 1, 1)
+    let v = t.push(.MeanSquare { a: a.id, target: target.id }, 1, 1, t.nodes[a.id].wanted || t.nodes[target.id].wanted)
     let sum: f64 = 0.0
     let n = t.values[a.id].len()
     for i in 0..n {
@@ -121,7 +131,7 @@ pub fn Tape.backward(mut t: Tape, loss: Var) needs { blas.Blas } fails { blas.Er
     let id = loss.id + 1
     while id > 0 {
         id -= 1
-        t.pull_back(id)?
+        if t.nodes[id].wanted { t.pull_back(id)? }
     }
 }
 
@@ -134,9 +144,15 @@ priv fn Tape.pull_back(mut t: Tape, id: u64) needs { blas.Blas } fails { blas.Er
         .MatMul { a, b } => {
             let (m, n) = (node.rows, node.cols)
             let k = t.nodes[a].cols
-            let into_a = std.mem.take(mut t.grads[a])
-            blas.Blas.dgemm(.NoTrans, .Trans, m, k, n, 1.0, t.grads[id], n, t.values[b], n, 1.0, mut into_a, k)?
-            t.grads[a] = move into_a
+            if t.nodes[a].wanted {
+                // `blas.Ref` has no vector kernel for a transposed second factor.
+                let b_flipped = std.mem.take(mut t.flipped)
+                flip_into(t.values[b], k, n, mut b_flipped)
+                let into_a = std.mem.take(mut t.grads[a])
+                blas.Blas.dgemm(.NoTrans, .NoTrans, m, k, n, 1.0, t.grads[id], n, b_flipped, k, 1.0, mut into_a, k)?
+                t.grads[a] = move into_a
+                t.flipped = move b_flipped
+            }
             let into_b = std.mem.take(mut t.grads[b])
             blas.Blas.dgemm(.Trans, .NoTrans, k, n, m, 1.0, t.values[a], k, t.grads[id], n, 1.0, mut into_b, n)?
             t.grads[b] = move into_b
@@ -163,10 +179,18 @@ priv fn Tape.pull_back(mut t: Tape, id: u64) needs { blas.Blas } fails { blas.Er
             let scale = 2.0 * t.grads[id][0] / t.values[a].len().to_f64()
             for i in 0..t.values[a].len() {
                 let g = scale * (t.values[a][i] - t.values[target][i])
-                t.grads[a][i] += g
-                t.grads[target][i] -= g
+                if t.nodes[a].wanted { t.grads[a][i] += g }
+                if t.nodes[target].wanted { t.grads[target][i] -= g }
             }
         }
+    }
+}
+
+/// The transpose of an `m` by `n` matrix, in a buffer that only grows.
+priv fn flip_into(a: [f64], m: u64, n: u64, mut out: Vec<f64>) requires a.len() == m * n {
+    out.clear()
+    for j in 0..n {
+        for i in 0..m { out.push(a[i * n + j]) }
     }
 }
 
