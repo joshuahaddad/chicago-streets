@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "database", "gtfs"]
+    members: ["core", "database", "gtfs", "gtfs_fetch"]
     toolchain: "0.0.30"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

@@ -143,6 +143,9 @@ pub fn Starts.at(s: Starts, rt: str, start: i64) -> [Trip] from { s } {
     trips[from..to]
 }
 
+/// Every trip, by route and then start.
+pub fn Starts.all(s: Starts) -> [Trip] { s.trips.view_of() }
+
 /// The trips among `candidates` whose shape ends in `pid`, padded to five digits.
 priv fn on_pid(candidates: [Trip], pid: i64, mut found: Vec<str>) {
     // A pid of six digits names no shape's last five.

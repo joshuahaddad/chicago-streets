@@ -1,0 +1,12 @@
+/// The daily fetch as a command, `blood run cs.gtfs_fetch.main`, for a run by hand or a schedule.
+///
+/// It is a package of its own because only a program's root may provide the whole machine, and a package that others
+/// depend on isn't one.
+namespace cs.gtfs_fetch
+
+pub fn main() -> u8 {
+    provide {
+        cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}),
+        http.Client.Redirects(http.RedirectConfig {}), std.Log.Null, log.Stderr(log.Stderr.Config {}),
+    } { cs.gtfs.run_fetch() }
+}

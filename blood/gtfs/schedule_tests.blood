@@ -147,7 +147,7 @@ test "trip starts hold every trip of the date by route and first departure" {
         cs.database.testing.with_database() { mut c, _ =>
             let feed = load(mut c, tied())?.feed_id
             let starts = trip_starts(mut c, feed, FRIDAY)?
-            assert starts.trips.len() == 3
+            assert starts.all().len() == 3
             let first = starts.at("22", 29700)
             assert first.len() == 2
             let second: u64 = if first[0].trip_id == "6820000001" { 1 } else { 0 }
@@ -155,7 +155,7 @@ test "trip starts hold every trip of the date by route and first departure" {
             assert first[second] == trip("22", 29700, "6820000003", "68205433")
             assert starts.at("22", 91200).len() == 1 && starts.at("22", 91200)[0].trip_id == "6820000002"
             // calendar_dates removes service 68201 on Thursday 26 November.
-            assert trip_starts(mut c, feed, cs.core.days_from_civil(2026, 11, 26))?.trips.len() == 0
+            assert trip_starts(mut c, feed, cs.core.days_from_civil(2026, 11, 26))?.all().len() == 0
         }?
     }
 }

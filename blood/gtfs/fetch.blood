@@ -140,11 +140,3 @@ priv fn fetch_to(
     defer c.close()
     fetch_and_load(mut c, archive_dir, std.sys.Clock.wall().ns / 1000)?
 }
-
-/// The fetch as a command: `blood run cs.gtfs.main`.
-pub fn main() -> u8 {
-    provide {
-        cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}),
-        http.Client.Redirects(http.RedirectConfig {}), std.Log.Null, log.Stderr(log.Stderr.Config {}),
-    } { run_fetch() }
-}
