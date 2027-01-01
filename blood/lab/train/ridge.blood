@@ -1,0 +1,45 @@
+namespace lab.train
+
+/// The matrix isn't positive definite: a column is a combination of the others and nothing penalises it.
+@derive(Copy)
+pub struct Singular { pub column: u64 }
+
+/// Weights that minimise `|x w - y|^2 + penalty |w|^2`, for centred inputs and answers.
+pub fn ridge(rows: Rows, penalty: f64) -> Vec<f64> needs { blas.Blas } fails { blas.Error, Singular } {
+    let gram = Vec.filled(WIDTH * WIDTH, 0.0f64)
+    let n = rows.len()
+    blas.Blas.dgemm(.Trans, .NoTrans, WIDTH, WIDTH, n, 1.0, rows.x, WIDTH, rows.x, WIDTH, 0.0, mut gram, WIDTH)?
+    for j in 0..WIDTH { gram[j * WIDTH + j] += penalty }
+    let weights = Vec.filled(WIDTH, 0.0f64)
+    blas.Blas.dgemv(.Trans, n, WIDTH, 1.0, rows.x, WIDTH, rows.y, 1, 0.0, mut weights, 1)?
+    solve_spd(mut gram, mut weights)?
+    weights
+}
+
+/// Solves `a x = b` in place by Cholesky, for a symmetric positive definite `a`.
+pub fn solve_spd(mut a: [f64], mut b: [f64]) fails { Singular } requires a.len() == b.len() * b.len() {
+    let n = b.len()
+    for j in 0..n {
+        for p in 0..j {
+            for i in j..n { a[i * n + j] -= a[i * n + p] * a[j * n + p] }
+        }
+        if a[j * n + j] <= 0.0 { fail Singular { column: j } }
+        let root = a[j * n + j].sqrt()
+        for i in j..n { a[i * n + j] /= root }
+    }
+    for i in 0..n {
+        for p in 0..i { b[i] -= a[i * n + p] * b[p] }
+        b[i] /= a[i * n + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for p in i + 1..n { b[i] -= a[p * n + i] * b[p] }
+        b[i] /= a[i * n + i]
+    }
+}
+
+pub fn linear(rows: Rows, weights: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let out = Vec.filled(rows.len(), 0.0f64)
+    blas.Blas.dgemv(.NoTrans, rows.len(), WIDTH, 1.0, rows.x, WIDTH, weights, 1, 0.0, mut out, 1)?
+    out
+}

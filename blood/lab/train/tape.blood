@@ -1,0 +1,196 @@
+namespace lab.train
+
+/// A matrix on a tape: an index, so it is free to copy and never borrows the tape.
+@derive(Copy)
+pub struct Var { priv id: u64 }
+
+@derive(Copy)
+priv enum Op {
+    Leaf
+    MatMul { a: u64, b: u64 }
+    AddRow { a: u64, row: u64 }
+    Tanh { a: u64 }
+    Relu { a: u64 }
+    MeanSquare { a: u64, target: u64 }
+}
+
+@derive(Copy)
+priv struct Node {
+    op: Op
+    rows: u64
+    cols: u64
+}
+
+/// Reverse-mode automatic differentiation over row-major matrices. `clear` keeps every buffer, so the second pass
+/// over a graph of the same shapes allocates nothing.
+pub struct Tape {
+    priv nodes: Vec<Node> = []
+    priv values: Vec<Vec<f64>> = []
+    priv grads: Vec<Vec<f64>> = []
+}
+
+pub fn Tape.new() -> Tape { Tape {} }
+
+pub fn Tape.clear(mut t: Tape) { t.nodes.clear() }
+
+pub fn Tape.value(t: Tape, v: Var) -> [f64] { t.values[v.id] }
+
+pub fn Tape.grad(t: Tape, v: Var) -> [f64] { t.grads[v.id] }
+
+/// Adds a node and makes sure its buffers are the right size; what they hold is left over.
+priv fn Tape.push(mut t: Tape, op: Op, rows: u64, cols: u64) -> Var {
+    let id = t.nodes.len()
+    t.nodes.push(Node { op, rows, cols })
+    if id == t.values.len() {
+        t.values.push(Vec.filled(rows * cols, 0.0f64))
+        t.grads.push(Vec.filled(rows * cols, 0.0f64))
+    } else if t.values[id].len() != rows * cols {
+        t.values[id] = Vec.filled(rows * cols, 0.0f64)
+        t.grads[id] = Vec.filled(rows * cols, 0.0f64)
+    }
+    Var { id }
+}
+
+pub fn Tape.leaf(mut t: Tape, data: [f64], rows: u64, cols: u64) -> Var requires data.len() == rows * cols {
+    let v = t.push(.Leaf, rows, cols)
+    std.slice.copy_from(mut t.values[v.id], data)
+    v
+}
+
+pub fn Tape.matmul(mut t: Tape, a: Var, b: Var) -> Var needs { blas.Blas } fails { blas.Error } {
+    let (m, k) = t.shape(a)
+    let (inner, n) = t.shape(b)
+    assert k == inner
+    let v = t.push(.MatMul { a: a.id, b: b.id }, m, n)
+    let out = std.mem.take(mut t.values[v.id])
+    blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, t.values[a.id], k, t.values[b.id], n, 0.0, mut out, n)?
+    t.values[v.id] = move out
+    v
+}
+
+/// Adds one row to every row of `a`.
+pub fn Tape.add_row(mut t: Tape, a: Var, row: Var) -> Var {
+    let (m, n) = t.shape(a)
+    assert t.shape(row) == (1, n)
+    let v = t.push(.AddRow { a: a.id, row: row.id }, m, n)
+    let out = std.mem.take(mut t.values[v.id])
+    add_row_into(t.values[a.id], t.values[row.id], mut out)
+    t.values[v.id] = move out
+    v
+}
+
+pub fn Tape.tanh(mut t: Tape, a: Var) -> Var {
+    let (m, n) = t.shape(a)
+    let v = t.push(.Tanh { a: a.id }, m, n)
+    let out = std.mem.take(mut t.values[v.id])
+    map_into(t.values[a.id], mut out, { x => x.tanh() })
+    t.values[v.id] = move out
+    v
+}
+
+pub fn Tape.relu(mut t: Tape, a: Var) -> Var {
+    let (m, n) = t.shape(a)
+    let v = t.push(.Relu { a: a.id }, m, n)
+    let out = std.mem.take(mut t.values[v.id])
+    map_into(t.values[a.id], mut out, { x => if x > 0.0 { x } else { 0.0 } })
+    t.values[v.id] = move out
+    v
+}
+
+/// The mean squared difference, as a 1 by 1 matrix.
+pub fn Tape.mean_square(mut t: Tape, a: Var, target: Var) -> Var {
+    assert t.shape(a) == t.shape(target)
+    let v = t.push(.MeanSquare { a: a.id, target: target.id }, 1, 1)
+    let sum: f64 = 0.0
+    let n = t.values[a.id].len()
+    for i in 0..n {
+        let gap = t.values[a.id][i] - t.values[target.id][i]
+        sum += gap * gap
+    }
+    t.values[v.id][0] = sum / n.to_f64()
+    v
+}
+
+pub fn Tape.shape(t: Tape, v: Var) -> (u64, u64) { (t.nodes[v.id].rows, t.nodes[v.id].cols) }
+
+/// Fills in the gradient of `loss`, a 1 by 1 matrix, with respect to everything before it.
+pub fn Tape.backward(mut t: Tape, loss: Var) needs { blas.Blas } fails { blas.Error } {
+    assert t.shape(loss) == (1, 1)
+    for i in 0..t.nodes.len() { std.slice.fill(mut t.grads[i], 0.0) }
+    t.grads[loss.id][0] = 1.0
+    let id = loss.id + 1
+    while id > 0 {
+        id -= 1
+        t.pull_back(id)?
+    }
+}
+
+/// Adds node `id`'s share to the gradients of its inputs. An input's buffer is taken out while it is written,
+/// since it and the others read here live in the same `Vec`.
+priv fn Tape.pull_back(mut t: Tape, id: u64) needs { blas.Blas } fails { blas.Error } {
+    let node = t.nodes[id]
+    match node.op {
+        .Leaf => {}
+        .MatMul { a, b } => {
+            let (m, n) = (node.rows, node.cols)
+            let k = t.nodes[a].cols
+            let into_a = std.mem.take(mut t.grads[a])
+            blas.Blas.dgemm(.NoTrans, .Trans, m, k, n, 1.0, t.grads[id], n, t.values[b], n, 1.0, mut into_a, k)?
+            t.grads[a] = move into_a
+            let into_b = std.mem.take(mut t.grads[b])
+            blas.Blas.dgemm(.Trans, .NoTrans, k, n, m, 1.0, t.values[a], k, t.grads[id], n, 1.0, mut into_b, n)?
+            t.grads[b] = move into_b
+        }
+        .AddRow { a, row } => {
+            let into_a = std.mem.take(mut t.grads[a])
+            add_into(t.grads[id], mut into_a)
+            t.grads[a] = move into_a
+            let into_row = std.mem.take(mut t.grads[row])
+            for i in 0..node.rows { add_into(t.grads[id][i * node.cols..(i + 1) * node.cols], mut into_row) }
+            t.grads[row] = move into_row
+        }
+        .Tanh { a } => {
+            let into = std.mem.take(mut t.grads[a])
+            add_scaled_by(t.grads[id], t.values[id], mut into, { y => 1.0 - y * y })
+            t.grads[a] = move into
+        }
+        .Relu { a } => {
+            let into = std.mem.take(mut t.grads[a])
+            add_scaled_by(t.grads[id], t.values[id], mut into, { y => if y > 0.0 { 1.0 } else { 0.0 } })
+            t.grads[a] = move into
+        }
+        .MeanSquare { a, target } => {
+            let scale = 2.0 * t.grads[id][0] / t.values[a].len().to_f64()
+            for i in 0..t.values[a].len() {
+                let g = scale * (t.values[a][i] - t.values[target][i])
+                t.grads[a][i] += g
+                t.grads[target][i] -= g
+            }
+        }
+    }
+}
+
+priv fn add_into(from: [f64], mut into: [f64]) requires from.len() == into.len() {
+    for i in 0..from.len() { into[i] += from[i] }
+}
+
+priv fn add_row_into(a: [f64], row: [f64], mut out: [f64]) requires a.len() == out.len() && row.len() > 0 {
+    let n = row.len()
+    for i in 0..a.len() / n { sum_into(a[i * n..(i + 1) * n], row, mut out[i * n..(i + 1) * n]) }
+}
+
+priv fn sum_into(a: [f64], b: [f64], mut out: [f64]) requires a.len() == out.len() && b.len() == out.len() {
+    for i in 0..out.len() { out[i] = a[i] + b[i] }
+}
+
+@inline(always)
+priv fn map_into(a: [f64], mut out: [f64], f: f64 -> f64) requires a.len() == out.len() {
+    for i in 0..a.len() { out[i] = f(a[i]) }
+}
+
+/// `into += g * slope(y)`, element by element.
+@inline(always)
+priv fn add_scaled_by(g: [f64], y: [f64], mut into: [f64], slope: f64 -> f64)
+    requires g.len() == into.len() && y.len() == into.len() {
+    for i in 0..into.len() { into[i] += g[i] * slope(y[i]) }
+}
