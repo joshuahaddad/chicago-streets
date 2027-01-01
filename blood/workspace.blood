@@ -9,6 +9,7 @@ Workspace {
         "ml/features",
         "ml/evaluation",
         "ml/parity",
+        "ml/sources",
         "lab/kernels",
         "lab/timing",
         "lab/train",

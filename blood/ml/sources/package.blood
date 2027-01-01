@@ -1,0 +1,15 @@
+/// `cs.sources`: the tables of `cs.datasets` and `cs.features` read from Postgres. Those packages only say what they
+/// need; this one holds their live layers, so that they stay free of I/O.
+Package {
+    name: "cs.sources"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "cs.core" }
+        Dep { name: "cs.database", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "cs.datasets" }
+        Dep { name: "cs.features", caps: [.Clock] }
+        Dep { name: "cs.frame" }
+        Dep { name: "cs.pipeline" }
+    ]
+}

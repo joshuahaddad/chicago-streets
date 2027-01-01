@@ -29,6 +29,8 @@ pub enum Error {
     Refused(SqlState)
     /// A result isn't the type it was read as.
     Mistyped
+    /// A result is null where a value is read.
+    Null
     /// The transaction can't commit, because a statement in it failed.
     Undone
 }
@@ -41,6 +43,7 @@ impl std.Show for Error {
             .Lost => s.push("the connection was lost")
             .Refused(state) => s.push("it refused a statement with SQLSTATE $state")
             .Mistyped => s.push("a result has another type than it was read as")
+            .Null => s.push("a result is null that can't be")
             .Undone => s.push("a transaction was undone by a statement that failed in it")
         }
     }

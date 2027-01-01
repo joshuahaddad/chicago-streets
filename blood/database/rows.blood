@@ -1,0 +1,198 @@
+/// Reading many rows through COPY, in its binary format: each value comes as the bytes Postgres stores it in, and no row
+/// is kept. `Conn.query` gives a small result as text.
+namespace cs.database
+
+/// The type of a result's column.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    Smallint
+    Integer
+    Double
+    Boolean
+    /// Read as days since the epoch.
+    Date
+    /// A timestamp without time zone, read as microseconds since the epoch, UTC.
+    Time
+    Bytes
+}
+
+priv fn Kind.oid(k: Kind) -> u32 {
+    match k {
+        .Text => pg.TEXT
+        .Smallint => pg.INT2
+        .Integer => pg.INT4
+        .Double => pg.FLOAT8
+        .Boolean => pg.BOOL
+        .Date => pg.DATE
+        .Time => pg.TIMESTAMP
+        .Bytes => pg.BYTEA
+    }
+}
+
+/// One row. Its values are read in the columns' order, each with the function of its column's `Kind`.
+pub struct Row {
+    priv bytes: Vec<u8>
+    priv at: u64
+}
+
+/// The next value's bytes, or `.None` for a null.
+@inline
+priv fn Row.next(mut r: Row) -> Option<[u8]> from { r } fails { Error } {
+    if r.at + 4 > r.bytes.len() { fail .Mistyped }
+    let size = std.bytes.load_u32_be(r.bytes, r.at).to_i32()
+    r.at += 4
+    if size < 0 { return .None }
+    let start = r.at
+    let end = start + size.to_u64()
+    if end > r.bytes.len() { fail .Mistyped }
+    r.at = end
+    .Some(r.bytes[start..end])
+}
+
+@inline
+priv fn Row.sized(mut r: Row, size: u64) -> [u8] from { r } fails { Error } {
+    let .Some(value) = r.next()? else { fail .Null }
+    if value.len() != size { fail .Mistyped }
+    value
+}
+
+pub fn Row.text(mut r: Row) -> [u8] from { r } fails { Error } {
+    let .Some(value) = r.next()? else { fail .Null }
+    value
+}
+
+pub fn Row.smallint(mut r: Row) -> i16 fails { Error } { std.bytes.load_u16_be(r.sized(2)?, 0).to_i16() }
+
+pub fn Row.integer(mut r: Row) -> i32 fails { Error } { std.bytes.load_u32_be(r.sized(4)?, 0).to_i32() }
+
+pub fn Row.double(mut r: Row) -> f64 fails { Error } { std.f64.from_bits(std.bytes.load_u64_be(r.sized(8)?, 0)) }
+
+pub fn Row.boolean(mut r: Row) -> bool fails { Error } { r.sized(1)?[0] != 0 }
+
+pub fn Row.date(mut r: Row) -> i64 fails { Error } { r.integer()?.to_i64() + POSTGRES_EPOCH }
+
+pub fn Row.time(mut r: Row) -> i64 fails { Error } {
+    std.bytes.load_u64_be(r.sized(8)?, 0).to_i64() + POSTGRES_EPOCH * MICROSECONDS_A_DAY
+}
+
+/// A `.Bytes` value.
+pub fn Row.bytes(mut r: Row) -> [u8] from { r } fails { Error } { r.text()? }
+
+/// True when the next value is null, which it then passes.
+priv fn Row.skip_null(mut r: Row) -> bool fails { Error } {
+    if r.at + 4 > r.bytes.len() { fail .Mistyped }
+    if std.bytes.load_u32_be(r.bytes, r.at) != 0xffff_ffff { return false }
+    r.at += 4
+    true
+}
+
+pub fn Row.maybe_integer(mut r: Row) -> Option<i32> fails { Error } {
+    if r.skip_null()? { .None } else { .Some(r.integer()?) }
+}
+
+pub fn Row.maybe_double(mut r: Row) -> Option<f64> fails { Error } {
+    if r.skip_null()? { .None } else { .Some(r.double()?) }
+}
+
+pub fn Row.maybe_time(mut r: Row) -> Option<i64> fails { Error } {
+    if r.skip_null()? { .None } else { .Some(r.time()?) }
+}
+
+/// `sql` with each `$1` and on as a literal: COPY takes no parameters. A literal has no type of its own, so Postgres
+/// gives it the one it would have given the parameter.
+priv fn with_literals(sql: str, values: [Value]) -> str fails { Error } {
+    let bytes: [u8] = sql
+    let out = ""
+    let (kept, at): (u64, u64) = (0, 0)
+    while at < bytes.len() {
+        let end = at + 1
+        if bytes[at] == '$' {
+            let n: u64 = 0
+            while end < bytes.len() && bytes[end] >= '0' && bytes[end] <= '9' {
+                n = n * 10 + (bytes[end] - '0').to_u64()
+                end += 1
+            }
+            if end > at + 1 {
+                assert n >= 1 && n <= values.len()
+                out.push(sql[kept..at])
+                out.push(values[n - 1].to_literal()?)
+                kept = end
+            }
+        }
+        at = end
+    }
+    out.push(sql[kept..])
+    out
+}
+
+priv fn Value.to_literal(v: Value) -> str fails { Error } {
+    let text = match v {
+        .Null => return "NULL"
+        .Text(text) => text.clone()
+        .Texts(texts) => {
+            let items: Vec<Option<str>> = []
+            for text in texts { items.push(.Some(text.clone())) }
+            pg.encode_text_array(items)
+        }
+        .Int(n) => "$n"
+        .Date(days) => pg.Date.from_days(days.to_i32()).to_text()
+        .Time(at) => pg.Timestamptz.from_micros(at).to_text()
+    }
+    pg.quote_literal(text) catch { e => fail sealed(e) }
+}
+
+/// The header of COPY's binary format: a signature, flags and the length of an extension that no version has.
+priv const HEADER: u64 = 19
+
+/// Gives `each` every row of a SELECT, whose columns are of `kinds`, and returns how many there were. Another type or
+/// number of columns fails before the first row. An error from `each` ends the read, and the connection still works.
+///
+/// `each` gives its error as a value, not with `fails`, because one that raises can't be called from `copy_out`'s closure.
+@inline
+pub fn Conn.read(
+    mut c: Conn, sql: str, values: [Value], kinds: [Kind], each: |mut Row| -> Result<(), Error> from { each },
+) -> u64 needs { Live } fails { Error } {
+    let select = with_literals(sql, values)?
+    c.expect_columns(select, kinds)?
+    let inner = lend(mut c)?
+    defer give_back(mut c, move inner)
+    let first = true
+    let row = Row { bytes: [], at: 0 }
+    inner.copy_out("COPY ($select) TO STDOUT (FORMAT binary)") { chunk =>
+        // Postgres sends a row a chunk, the header before the first and two bytes of -1 after the last.
+        let start: u64 = if first { HEADER } else { 0 }
+        first = false
+        if chunk.len() < start + 2 { fail Error.Mistyped }
+        let columns = std.bytes.load_u16_be(chunk, start)
+        if columns != 0xffff {
+            if columns.to_u64() != kinds.len() { fail Error.Mistyped }
+            row.bytes.clear()
+            row.bytes.push_bytes(chunk)
+            row.at = start + 2
+            each(mut row)?
+        }
+    } catch {
+        pg.Error.Server(e) => fail sealed(pg.Error.Server(e))
+        pg.Error.Codec(_) => fail Error.Mistyped
+        pg.Error.Io(_) | pg.Error.Closed | pg.Error.Protocol(_) | pg.Error.Auth(_) | pg.Error.Tls(_)
+            | pg.Error.Config(_) | pg.Error.Unsupported(_) => fail Error.Lost
+        _ => ?
+    }
+}
+
+priv fn Conn.expect_columns(mut c: Conn, select: str, kinds: [Kind]) needs { Live } fails { Error } {
+    let inner = lend(mut c)?
+    let result: Result<Vec<pg.QueryResult>, pg.Error> = try inner.simple_query("SELECT * FROM ($select) AS r LIMIT 0")
+    give_back(mut c, move inner)
+    match move result {
+        .Ok(results) => {
+            let fields = results[0].fields.view_of()
+            if fields.len() != kinds.len() { fail .Mistyped }
+            for i in 0..kinds.len() {
+                if fields[i].type_oid != kinds[i].oid() { fail .Mistyped }
+            }
+        }
+        .Err(error) => fail sealed(error)
+    }
+}
