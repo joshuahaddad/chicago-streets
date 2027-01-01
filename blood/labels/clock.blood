@@ -1,0 +1,23 @@
+namespace cs.labels
+
+/// Microseconds as seconds, as Python's `timedelta.total_seconds()`.
+pub fn seconds(us: i64) -> f64 { us.to_f64() / 1000000.0 }
+
+/// `share * us` in whole microseconds, as Python's `float * timedelta`: the exact product, rounded half to even.
+///
+/// The double nearest the exact product can land on a half that the product itself misses, so at a half the
+/// product's rounding error, which `fma` gives exactly, says which way to go.
+pub fn scale(share: f64, us: i64) -> i64 {
+    let whole = us.to_f64()
+    let product = share * whole
+    let down = product.floor()
+    if product - down != 0.5 { return product.round_ties_even().to_i64() }
+    let error = share.fma(whole, -product)
+    if error > 0.0 {
+        down.to_i64() + 1
+    } else if error < 0.0 {
+        down.to_i64()
+    } else {
+        product.round_ties_even().to_i64()
+    }
+}

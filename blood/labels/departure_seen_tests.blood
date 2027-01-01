@@ -1,0 +1,104 @@
+namespace cs.labels
+
+const PID: i64 = 1
+
+priv fn request(n: i64) -> Request { Request { poll_id: "poll", number: n } }
+
+/// When each request started and the pids its body held; each asked for `PID`.
+priv struct Fetched {
+    fetches: PatternFetches
+    held: Map<Request, Vec<i64>>
+}
+
+priv fn fetched(history: [(i64, Vec<i64>)]) -> Fetched {
+    let fetches = PatternFetches.new()
+    let held: Map<Request, Vec<i64>> = Map.new()
+    for i in 0..history.len() {
+        let asked: Set<i64> = Set.new()
+        asked.insert(PID)
+        let number = i.to_i64()
+        fetches.add(history[i].0, request(number), asked)
+        held.insert(request(number), history[i].1.clone())
+    }
+    Fetched { fetches, held }
+}
+
+test "the gap around a time is between successful fetches only" {
+    // The second request's body lacks the pid.
+    let f = fetched([(at(0), [PID]), (at(50), [2]), (at(100), [PID])])
+    provide { Bodies.Memory(f.held) } {
+        assert f.fetches.last_at_or_before(PID, at(70))? == .Some(at(0))
+        assert f.fetches.first_after(PID, at(20))? == .Some(at(100))
+        assert f.fetches.pattern_gap(PID, at(70))? == .Some(100 * cs.core.SECOND)
+        // A fetch at the time itself is the one before it.
+        assert f.fetches.last_at_or_before(PID, at(100))? == .Some(at(100))
+        assert f.fetches.first_after(PID, at(100))? == .None
+        assert f.fetches.pattern_gap(PID, at(100))? == .None
+        assert f.fetches.pattern_gap(PID, at(-1))? == .None
+        assert f.fetches.pattern_gap(2, at(70))? == .None
+    }
+}
+
+test "a time before the pid's first successful fetch is backfilled" {
+    let f = fetched([(at(0), [2]), (at(50), [PID])])
+    provide { Bodies.Memory(f.held) } {
+        assert f.fetches.backfilled(PID, at(49))?
+        assert !f.fetches.backfilled(PID, at(50))?
+        assert f.fetches.backfilled(2, at(50))?
+    }
+}
+
+test "a time before the watcher's first sweep is backfilled, whenever the pid was first fetched" {
+    let f = fetched([(WATCHER_FIRST_SWEEP - cs.core.DAY, [PID])])
+    provide { Bodies.Memory(f.held) } {
+        assert f.fetches.backfilled(PID, WATCHER_FIRST_SWEEP - 1)?
+        assert !f.fetches.backfilled(PID, WATCHER_FIRST_SWEEP)?
+    }
+}
+
+test "the gap is the one between the neighbours a scan of every fetch finds" (seed: u64, mut t: std.Tape) {
+    let history: Vec<(i64, Vec<i64>)> = []
+    let time: i64 = 0
+    for _ in 0..t.uint_span(0, 12) {
+        time += t.int_span(0, 3)
+        history.push((time, if t.bool() { [PID] } else { [] }))
+    }
+    let f = fetched(history)
+    let when = t.int_span(-2, 30)
+    let before: Option<i64> = .None
+    let after: Option<i64> = .None
+    for (start, held) in history {
+        if held.len() == 0 { continue }
+        if start <= when { before = .Some(start) } else if after is .None { after = .Some(start) }
+    }
+    provide { Bodies.Memory(f.held) } {
+        assert f.fetches.last_at_or_before(PID, when)? == before
+        assert f.fetches.first_after(PID, when)? == after
+    }
+}
+
+test "a day's rows carry their run, their pattern gap and the withdrawals" {
+    let versions = Versions.new()
+    versions.add(PID, Version { first_seen: V1.version, last_seen: at(50) })
+    versions.add(PID, Version { first_seen: at(200), last_seen: at(900) })
+    let patterns = only(stops([("1000", 1000.0)]))
+    patterns.add(PatternKey { pid: PID, version: at(200) }, stops([("1000", 1000.0)]))
+    let runs = [
+        Run { vid: "8001", stst: 25200, pings: [heard(0, 800.0), heard(100, 1150.0)] },
+        Run { vid: "8002", stst: 32400, pings: [heard(0, 900.0), heard(40, 1100.0)] },
+        Run { vid: "8003", stst: 32400, pings: [] },
+    ]
+    let f = fetched([(at(-60), [PID]), (at(50), [PID]), (at(200), [PID])])
+    provide { Bodies.Memory(f.held), std.tasks.PoolTasks } {
+        let rows = day_rows(20803, runs, versions, patterns, f.fetches)?
+        assert rows.len() == 3
+        let told: Vec<(str, i64, i64)> = [(r.vid.clone(), r.stst, r.known_at - T0) for r in rows]
+        assert told == [("8001", 25200, 114000000), ("8001", 25200, 200000000), ("8002", 32400, 54000000)]
+        let gaps: Vec<Option<i64>> = []
+        for r in rows {
+            if r.values is .Some(d) { gaps.push(d.pattern_gap) } else { gaps.push(.None) }
+        }
+        // Departed at 57 s, withdrawn, departed at 20 s.
+        assert gaps == [.Some(150 * cs.core.SECOND), .None, .Some(110 * cs.core.SECOND)]
+    }
+}

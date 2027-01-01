@@ -1,0 +1,105 @@
+/// A run's departures as each new piece of data revealed them.
+///
+/// `label_run` gives a run's departures from all of its pings. Here it is given only what was known at a time:
+/// the pings committed by then, each on the pattern version known by then. `known_events` is that for one time.
+/// `replay` steps through every time an input of the run changed, so reading the newest `Seen` of each departure
+/// with `known_at` at or before t gives `known_events` at t.
+namespace cs.labels
+
+/// One position of a run, and when its row was committed: when we first knew it.
+@derive(Copy, Eq, Show)
+pub struct Committed {
+    pub known_at: i64
+    pub tmstmp: i64
+    pub pid: i64
+    pub pdist: f64
+    pub lat: f64
+    pub lon: f64
+}
+
+/// Which of a run's departures: from `stpid`, on its `visit`.
+@derive(Eq, Ord, Hash, Show)
+pub struct DepartureKey {
+    pub stpid: str
+    pub visit: u64
+}
+
+/// What became known at `known_at` about a run's departure: the departure, new or changed, or `.None` when the
+/// run no longer has it.
+@derive(Eq, Show)
+pub struct Seen {
+    pub known_at: i64
+    pub departure: DepartureKey
+    pub event: Option<StopEvent>
+}
+
+fn StopEvent.departure(e: StopEvent) -> DepartureKey { DepartureKey { stpid: e.stpid.clone(), visit: e.visit } }
+
+fn in_time_order(pings: [Committed]) -> Vec<Committed> {
+    let ordered = pings.to_vec()
+    ordered.sort_by_key { p => p.tmstmp }
+    ordered
+}
+
+/// One run's stop events as `label_run` gives them from what was known at `at`. `pings` are in any order.
+pub fn known_events(pings: [Committed], versions: Versions, patterns: Patterns, at: i64) -> Vec<StopEvent> {
+    events_at(in_time_order(pings), versions, patterns, at)
+}
+
+fn events_at(ordered: [Committed], versions: Versions, patterns: Patterns, at: i64) -> Vec<StopEvent> {
+    let known: Vec<Ping> = Vec.with_capacity(ordered.len())
+    for p in ordered {
+        if p.known_at > at { continue }
+        if versions.of(p.pid) is .Some(own) && version_at(p.tmstmp, own, at) is .Some(version) {
+            let key = PatternKey { pid: p.pid, version }
+            known.push(Ping { tmstmp: p.tmstmp, key, pdist: p.pdist, lat: p.lat, lon: p.lon })
+        }
+    }
+    label_run(known, patterns)
+}
+
+/// The times one of a run's inputs changed, in order: a ping's commit, or a later fetch of a new version of a pid
+/// it reported.
+fn change_times(pings: [Committed], versions: Versions) -> Vec<i64> {
+    let times: Vec<i64> = [p.known_at for p in pings]
+    let first = std.i64.MAX
+    for at in times { first = std.num.min(first, at) }
+    let pids: Set<i64> = Set.new()
+    for p in pings {
+        if !pids.insert(p.pid) { continue }
+        if versions.of(p.pid) is .Some(own) {
+            for v in own {
+                if v.first_seen > first { times.push(v.first_seen) }
+            }
+        }
+    }
+    times.sort()
+    times.dedup()
+    times
+}
+
+/// Every change to one run's departures, in the order it became known.
+///
+/// The run is labelled at each time one of its inputs changed. A departure that is new or differs from the step
+/// before is a `Seen` at that time, one that is gone a `Seen` with no event, and one that is unchanged is nothing.
+pub fn replay(pings: [Committed], versions: Versions, patterns: Patterns) -> Vec<Seen> {
+    let ordered = in_time_order(pings)
+    let seen: Vec<Seen> = []
+    let previous: Map<DepartureKey, StopEvent> = Map.new()
+    for at in change_times(pings, versions) {
+        let current: Map<DepartureKey, StopEvent> = Map.new()
+        for event in move events_at(ordered, versions, patterns, at) {
+            let departure = event.departure()
+            let same = if previous.get_view(departure) is .Some(before) { before == event } else { false }
+            if !same {
+                seen.push(Seen { known_at: at, departure: departure.clone(), event: .Some(event.clone()) })
+            }
+            current.insert(move departure, move event)
+        }
+        let gone: Vec<DepartureKey> = [k.clone() for k in previous.keys_view() if !current.contains(k)]
+        gone.sort()
+        for departure in move gone { seen.push(Seen { known_at: at, departure: move departure, event: .None }) }
+        previous = move current
+    }
+    seen
+}

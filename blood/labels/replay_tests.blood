@@ -1,0 +1,240 @@
+namespace cs.labels
+
+/// How long after a ping its row is committed, in seconds, unless a test says otherwise.
+const LAG: i64 = 14
+
+priv fn heard_at(s: i64, pdist: f64, known: i64, pid: i64 = 1) -> Committed {
+    Committed { known_at: at(known), tmstmp: at(s), pid, pdist, lat: HOME_LAT, lon: HOME_LON }
+}
+
+priv fn heard(s: i64, pdist: f64) -> Committed { heard_at(s, pdist, s + LAG) }
+
+priv fn one_version() -> Versions {
+    let versions = Versions.new()
+    versions.add(1, Version { first_seen: V1.version, last_seen: at(-60) })
+    versions
+}
+
+priv fn three_stops() -> Patterns { only(stops([("A", 1000.0), ("B", 2000.0), ("C", 3000.0)])) }
+
+/// Each departure's newest `Seen` at or before `when`, without the withdrawn, by stop and visit.
+priv fn as_of(seen: [Seen], when: i64) -> Vec<StopEvent> {
+    let newest: Map<DepartureKey, Option<StopEvent>> = Map.new()
+    for s in seen {
+        if s.known_at <= when { newest.insert(s.departure.clone(), s.event.clone()) }
+    }
+    let events: Vec<StopEvent> = []
+    for event in newest.values_view() {
+        if event is .Some(e) { events.push(e.clone()) }
+    }
+    by_departure(move events)
+}
+
+priv fn by_departure(move events: Vec<StopEvent>) -> Vec<StopEvent> {
+    events.sort_by_key { e => e.departure() }
+    events
+}
+
+/// `known stop departure` per `Seen`, times in ms from T0.
+priv fn changes(seen: [Seen]) -> str {
+    let out = ""
+    for s in seen {
+        if out.len() > 0 { out.push(", ") }
+        push_ms(mut out, s.known_at)
+        out.push(" ${s.departure.stpid} ")
+        if s.event is .Some(e) { push_ms(mut out, e.departed_at) } else { out.push("-") }
+    }
+    out
+}
+
+// version_at
+
+const TWO: [Version; 2] = [
+    Version { first_seen: 0, last_seen: 100 },
+    Version { first_seen: 200, last_seen: 300 },
+]
+
+test "a ping is on the newest version fetched at or before it" {
+    assert version_at(50, TWO, 1000) == .Some(0)
+    assert version_at(200, TWO, 1000) == .Some(200)
+    assert version_at(-1, TWO, 1000) == .None
+}
+
+test "a ping past the newest known version's last_seen stays on it" {
+    // Nothing fetched by then shows the pattern changed, and last_seen was still moving.
+    assert version_at(150, TWO, 199) == .Some(0)
+    assert version_at(500, TWO, 1000) == .Some(200)
+}
+
+test "a ping between two known versions has none" {
+    assert version_at(100, TWO, 200) == .Some(0)
+    assert version_at(150, TWO, 200) == .None
+}
+
+test "a version fetched after the asking time is not used, even for a ping stamped after it" {
+    assert version_at(250, TWO[1..], 199) == .None
+}
+
+// known_events
+
+test "a ping committed after the asking time is not used" {
+    let pings = [heard(0, 800.0), heard(40, 1150.0)]
+    let patterns = only(stops([("1000", 1000.0)]))
+    assert known_events(pings, one_version(), patterns, at(53)).len() == 0
+    assert walked(known_events(pings, one_version(), patterns, at(54))) == "1000/1@1"
+}
+
+test "with everything known the events are label_run's" {
+    let pings = [heard(100, 3200.0), heard(70, 2100.0), heard(40, 1150.0), heard(0, 800.0)]
+    let inputs = [ping(0, 800.0), ping(40, 1150.0), ping(70, 2100.0), ping(100, 3200.0)]
+    let events = known_events(pings, one_version(), three_stops(), at(10000))
+    assert events == label_run(inputs, three_stops())
+    assert walked(events) == "A/1@1 B/1@2 C/1@3"
+}
+
+// replay
+
+test "a departure becomes known at the commit of the first ping past its stop and is written once" {
+    let pings = [heard(0, 800.0), heard(40, 1150.0), heard(70, 2100.0), heard(100, 2500.0)]
+    assert changes(replay(pings, one_version(), three_stops())) == "54000 A 22857, 84000 B 66842"
+}
+
+test "a late ping revises the departure beside it as a later row" {
+    // The ping at 20 s is committed after the one at 40 s, and lands between the stop and the ping before it.
+    let pings = [heard(0, 800.0), heard(40, 1150.0), heard_at(20, 900.0, 300)]
+    let seen = replay(pings, one_version(), only(stops([("1000", 1000.0)])))
+    assert changes(seen) == "54000 1000 22857, 300000 1000 28000"
+    assert as_of(seen, at(299))[0].bracket == 40 * cs.core.SECOND
+    assert as_of(seen, at(300))[0].bracket == 20 * cs.core.SECOND
+}
+
+test "a late ping that moves only the arrival is a row too" {
+    let pings = [heard(0, 800.0), heard(60, 1000.0), heard(90, 1300.0), heard_at(30, 1000.0, 300)]
+    let seen = replay(pings, one_version(), only(stops([("1000", 1000.0)])))
+    assert times(as_of(seen, at(299))) == "1000 60000 60000 30000"
+    assert times(as_of(seen, at(300))) == "1000 30000 60000 30000"
+    assert seen.len() == 2
+}
+
+test "a version fetched later withdraws the departure of a ping in its gap" {
+    let versions = Versions.new()
+    versions.add(1, Version { first_seen: V1.version, last_seen: at(50) })
+    versions.add(1, Version { first_seen: at(200), last_seen: at(900) })
+    let patterns = only(stops([("1000", 1000.0)]))
+    patterns.add(PatternKey { pid: 1, version: at(200) }, stops([("1000", 1000.0)]))
+    // The second ping is after V1's last fetch and before the next version's first.
+    let seen = replay([heard(0, 800.0), heard(100, 1150.0)], versions, patterns)
+    assert changes(seen) == "114000 1000 57143, 200000 1000 -"
+    assert as_of(seen, at(199)).len() == 1
+    assert as_of(seen, at(200)).len() == 0
+}
+
+test "a run with no pings has no changes" {
+    assert replay([], one_version(), three_stops()).len() == 0
+}
+
+/// A run drawn from a tape: it may creep at its terminal, change pid and back, jump, and commit pings late, while
+/// new versions of its patterns are fetched, with or without a gap since the last fetch of the version before.
+priv struct Drawn {
+    pings: Vec<Committed>
+    versions: Versions
+    patterns: Patterns
+    times: Vec<i64>
+}
+
+priv fn draw_run(mut t: std.Tape) -> Drawn {
+    let versions = Versions.new()
+    let patterns = Patterns.new()
+    let times: Vec<i64> = []
+    for pid: i64 in 1..3 {
+        let first = V1.version
+        for n in 0..t.uint_span(1, 3) {
+            let next = at(t.int_span(1, 400) + 400 * n.to_i64())
+            let gap = if t.bool() { t.int_span(30, 200) } else { 0 }
+            versions.add(pid, Version { first_seen: first, last_seen: next - gap * cs.core.SECOND })
+            // The second pid's stops lie elsewhere along it, and some are the first's.
+            let shift = (pid - 1).to_f64() * 150.0
+            let skip = (pid - 1).to_u64() * 2
+            let points: Vec<(str, f64)> = Vec.from_fn(8) { i => ("S${i + skip}", i.to_f64() * 700.0 + shift) }
+            patterns.add(PatternKey { pid, version: first }, stops(points))
+            times.push(first)
+            first = next
+        }
+    }
+    let pings: Vec<Committed> = []
+    let pdist: f64 = 0.0
+    let pid: i64 = 1
+    for n in 0..t.uint_span(1, 30) {
+        if t.pick(12) == 1 { pid = 3 - pid }
+        if n >= 4 || t.pick(4) == 1 { pdist = std.num.max(pdist + t.int_span(-60, 400).to_f64(), 0.0) }
+        let s = 30 * n.to_i64()
+        let late = if t.pick(8) == 1 { t.int_span(60, 600) } else { 0 }
+        let known = s + 5 + late + t.int_span(0, 35)
+        pings.push(heard_at(s, pdist, known, pid))
+        times.push(at(known))
+    }
+    Drawn { pings, versions, patterns, times }
+}
+
+test "the changes read as of any time are what was known then" (seed: u64, mut t: std.Tape) {
+    let run = draw_run(mut t)
+    let seen = replay(run.pings, run.versions, run.patterns)
+    for time in run.times {
+        for when in [time - 1, time, time + 1] {
+            assert as_of(seen, when) == by_departure(known_events(run.pings, run.versions, run.patterns, when))
+        }
+    }
+    for i in 1..seen.len() { assert seen[i - 1].known_at <= seen[i].known_at }
+}
+
+/// What had arrived by `when`. The newest version's `last_seen` was still moving, so here it's only the first fetch.
+priv fn arrived_by(run: Drawn, when: i64) -> Drawn {
+    let versions = Versions.new()
+    for pid: i64 in 1..3 {
+        if run.versions.of(pid) is .Some(own) {
+            for i in 0..own.len() {
+                if own[i].first_seen > when { break }
+                let newest = i + 1 == own.len() || own[i + 1].first_seen > when
+                let last_seen = if newest { own[i].first_seen } else { own[i].last_seen }
+                versions.add(pid, Version { first_seen: own[i].first_seen, last_seen })
+            }
+        }
+    }
+    let pings: Vec<Committed> = [p for p in run.pings if p.known_at <= when]
+    Drawn { pings, versions, patterns: run.patterns.clone(), times: [] }
+}
+
+test "a row never depends on what arrived after it" (seed: u64, mut t: std.Tape) {
+    let run = draw_run(mut t)
+    let seen = replay(run.pings, run.versions, run.patterns)
+    for when in run.times {
+        let then = arrived_by(run, when)
+        let written = seen.view_of().partition_point { s => s.known_at <= when }
+        assert replay(then.pings, then.versions, then.patterns).view_of() == seen[..written]
+    }
+}
+
+test "the order rows are read in doesn't change what they say" (seed: u64, mut t: std.Tape) {
+    let run = draw_run(mut t)
+    let shuffled = run.pings.clone()
+    for i in 1..shuffled.len() { shuffled.swap(i, t.pick(i + 1)) }
+    assert replay(shuffled, run.versions, run.patterns) == replay(run.pings, run.versions, run.patterns)
+}
+
+test "the drawn runs revise, withdraw and join" {
+    // Without these the properties above would pass on runs that only ever add departures.
+    let rt = verify.ReachTracker.new()
+    for name in ["revised", "withdrawn", "joined"] { rt.expect(.Sometimes, name) }
+    for seed: u64 in 0..200 {
+        let t = std.tape.fresh(seed)
+        let run = draw_run(mut t)
+        let told: Map<DepartureKey, u64> = Map.new()
+        for s in replay(run.pings, run.versions, run.patterns) {
+            rt.sometimes("withdrawn", s.event is .None)
+            rt.sometimes("revised", s.event is .Some(_) && told.contains(s.departure))
+            if s.event is .Some(e) { rt.sometimes("joined", e.key.pid == 2 && e.arrived_at is .Some(_)) }
+            told.insert(s.departure.clone(), 1)
+        }
+    }
+    rt.assert_all()
+}

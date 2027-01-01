@@ -1,0 +1,78 @@
+/// The rows of `departure_seen`: a service day's departures as they became known.
+///
+/// A departure's label is its newest row, when that isn't a withdrawal. `pattern_gap` and `pattern_backfilled` are
+/// read from the whole fetch history. They are there to choose which targets to train on, and were not known at
+/// `known_at`: a feature must not read them.
+namespace cs.labels
+
+/// How far past a service day's start its runs' positions are read: trips start up to about 26.6 h in.
+pub const WINDOW: i64 = cs.core.DAY_WINDOW
+
+/// One run of a service day and the positions it reported.
+pub struct Run {
+    pub vid: str
+    pub stst: i64
+    pub pings: Vec<Committed>
+}
+
+/// A departure's values in `departure_seen`.
+@derive(Eq, Show)
+pub struct Departure {
+    pub event: StopEvent
+    pub pattern_gap: Option<i64>
+    pub pattern_backfilled: bool
+}
+
+/// One row: what became known at `known_at` about a run's departure from a stop. A withdrawn one has no values.
+@derive(Eq, Show)
+pub struct DepartureSeen {
+    pub stsd: i64
+    pub vid: str
+    pub stst: i64
+    pub stpid: str
+    pub visit: u64
+    pub known_at: i64
+    pub values: Option<Departure>
+}
+
+/// Every run's `replay`, in the runs' order, on as many threads as `Tasks` has.
+pub fn replay_runs(runs: [Run], versions: Versions, patterns: Patterns) -> Vec<Vec<Seen>>
+    needs { std.tasks.Tasks }
+{
+    std.tasks.par_map_dynamic(runs, 16) { run => replay(run.pings, versions, patterns) }
+}
+
+/// The rows of service day `stsd` from its runs.
+pub fn day_rows(stsd: i64, runs: [Run], versions: Versions, patterns: Patterns, fetches: PatternFetches)
+    -> Vec<DepartureSeen>
+    needs { std.tasks.Tasks, Bodies }
+    fails { BodyUnreadable }
+{
+    let rows: Vec<DepartureSeen> = []
+    let at: u64 = 0
+    for changes in move replay_runs(runs, versions, patterns) {
+        let run = runs[at]
+        at += 1
+        for seen in move changes {
+            let Seen { known_at, departure, event } = move seen
+            let values: Option<Departure> = match move event {
+                .Some(event) => {
+                    let pattern_gap = fetches.pattern_gap(event.key.pid, event.departed_at)?
+                    let pattern_backfilled = fetches.backfilled(event.key.pid, event.departed_at)?
+                    .Some(Departure { event: move event, pattern_gap, pattern_backfilled })
+                },
+                .None => .None,
+            }
+            rows.push(DepartureSeen {
+                stsd,
+                vid: run.vid.clone(),
+                stst: run.stst,
+                stpid: departure.stpid,
+                visit: departure.visit,
+                known_at,
+                values: move values,
+            })
+        }
+    }
+    rows
+}

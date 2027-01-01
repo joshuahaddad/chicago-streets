@@ -1,0 +1,276 @@
+namespace cs.labels
+
+priv fn four_stops() -> Patterns { only(stops([("S1", 0.0), ("S2", 1000.0), ("S3", 2000.0), ("S4", 3000.0)])) }
+priv fn one_stop() -> Patterns { only(stops([("1000", 1000.0)])) }
+priv fn every_1000() -> Patterns { only(spaced(32, 1000.0)) }
+
+// Interpolation
+
+test "mid-route with no ping at the stop, arrival and departure are the same time" {
+    assert times(label_run([ping(0, 800.0), ping(40, 1150.0)], one_stop())) == "1000 22857 22857 40000"
+}
+
+test "a ping at the stop gives its own time and the terminal departure is the last layover ping" {
+    let pings = every_30(0, [0.0, 0.0, 0.0, 500.0, 1000.0, 1000.0, 1400.0])
+    assert times(label_run(pings, four_stops())) == "S1 - 60000 30000, S2 120000 150000 30000"
+}
+
+test "a stop with no ping after it gets no row" {
+    assert walked(label_run(every_30(0, [0.0, 900.0, 1000.0]), four_stops())) == "S1/1@1"
+}
+
+// Gaps and bad pings
+
+test "a ten-minute gap across three stops still gives times and stores the bracket" {
+    let patterns = only(stops([("A", 1000.0), ("B", 1500.0), ("C", 2000.0)]))
+    assert times(label_run([ping(0, 800.0), ping(600, 2200.0)], patterns))
+        == "A 85714 85714 600000, B 300000 300000 600000, C 514286 514286 600000"
+}
+
+test "a ping that goes backwards is dropped" {
+    let patterns = only(stops([("S0", 0.0), ("S", 600.0)]))
+    assert times(label_run(every_30(0, [0.0, 500.0, 300.0, 900.0]), patterns)) == "S0 - 0 30000, S 45000 45000 60000"
+}
+
+test "a ping that jumps ahead too fast is dropped and the next is measured from the last good one" {
+    let patterns = only(stops([("S", 1200.0)]))
+    assert times(label_run(every_30(0, [0.0, 500.0, 5500.0, 1000.0, 1500.0]), patterns)) == "S 102000 102000 30000"
+}
+
+test "70 mph is kept and anything faster is dropped" {
+    let patterns = only(stops([("S", 10.0)]))
+    let fastest = MAX_SPEED * 30.0
+    assert times(label_run([ping(0, 0.0), ping(30, fastest)], patterns)) == "S 97 97 30000"
+    assert label_run([ping(0, 0.0), ping(30, fastest + 1.0)], patterns).len() == 0
+}
+
+test "a second ping at the same time is dropped" {
+    // Python's labeller raises ZeroDivisionError here. `positions` is unique on (vid, tmstmp).
+    assert times(label_run([ping(0, 800.0), ping(0, 800.0), ping(40, 1150.0)], one_stop())) == "1000 22857 22857 40000"
+    assert times(label_run([ping(0, 800.0), ping(0, 900.0), ping(40, 1150.0)], one_stop())) == "1000 22857 22857 40000"
+}
+
+test "a ping on a pattern version not stored is set aside" {
+    let pings = [ping(0, 800.0), ping(20, 1000.0, key: PatternKey { pid: 1, version: V2 }), ping(40, 1150.0)]
+    assert times(label_run(pings, one_stop())) == "1000 22857 22857 40000"
+}
+
+// Pings that aren't where their pdist says
+
+test "a bus that waits elsewhere at pdist 0 and then at the terminal departs from the terminal" {
+    // Bus 7946 on 2026-12-10: at 0 ft eight miles away, quiet for 54 minutes, then at 0 ft at the first stop.
+    let here = every_30(3300, [0.0, 0.0, 0.0, 0.0, 0.0, 600.0, 1300.0])
+    let pings = joined(every_30(0, [0.0, 0.0, 0.0, 0.0], lon: east(42000.0)), here.clone())
+    assert placed(pings, every_1000()) == here
+    assert times(label_run(pings, every_1000())).starts_with("S0 - 3420000 30000, ")
+}
+
+test "a ping at pdist 0 away from the first stop is set aside whatever the gap" {
+    // Bus 1171 on 2026-12-10: at the first stop, then 6 minutes later 5,000 ft up the route still reporting 0 ft.
+    let pings = [
+        ping(0, 0.0),
+        ping(359, 0.0, lon: east(5000.0)),
+        ping(390, 5829.0, lon: east(5800.0)),
+        ping(420, 6742.0, lon: east(6700.0)),
+    ]
+    assert times(label_run(pings, every_1000())).starts_with("S0 - 0 390000, ")
+}
+
+test "a stale ping after a silence is set aside, and those after it while their pdist stays frozen" {
+    // Bus 8214 on 2026-12-10: after 30 minutes the first ping repeats the last distance, miles from the last place.
+    let pings = [
+        ping(0, 1000.0),
+        ping(30, 1500.0),
+        ping(1830, 1500.0, lon: east(9000.0)),
+        ping(1860, 1520.0, lon: east(9300.0)),
+        ping(1890, 10000.0, lon: east(9400.0)),
+    ]
+    assert placed(pings, every_1000()) == [pings[0], pings[1], pings[4]]
+    // Without the frozen ping: kept, the stale one would drop the 10,000 ft ping as too fast.
+    let after_one = [pings[0], pings[1], pings[2], ping(1860, 10000.0, lon: east(9100.0))]
+    assert times(label_run(after_one, every_1000())).starts_with("S1 - 0 30000, S2 137647 137647 1830000, ")
+}
+
+test "a ping is stale only after a silence of STALE_GAP" {
+    let silence = STALE_GAP / cs.core.SECOND
+    let short = [ping(0, 1000.0), ping(30, 1500.0), ping(29 + silence, 1500.0, lon: east(9000.0))]
+    assert placed(short, every_1000()).len() == 3
+    let long = [ping(0, 1000.0), ping(30, 1500.0), ping(30 + silence, 1500.0, lon: east(9000.0))]
+    assert placed(long, every_1000()).len() == 2
+}
+
+test "a ping on another pattern version is never stale" {
+    let x = PatternKey { pid: 3, version: V2 }
+    let patterns = every_1000()
+    patterns.add(x, stops([("X1", 0.0), ("X2", 2000.0)]))
+    let pings = [
+        ping(0, 1000.0),
+        ping(30, 1500.0),
+        ping(330, 1500.0, key: x, lon: east(9000.0)),
+        ping(360, 2500.0, key: x, lon: east(10000.0)),
+    ]
+    assert walked(label_run(pings, patterns)) == "S1/1@2 3:X2/1@2"
+}
+
+test "a parked bus whose position drifts across a silence is kept" {
+    let pings = [ping(0, 5000.0), ping(30, 5000.0), ping(330, 5000.0, lon: east(800.0)), ping(360, 5600.0)]
+    assert placed(pings, every_1000()).len() == 4
+}
+
+test "a mid-route ping at pdist 0 is not the start" {
+    // Bus 8270 on 2026-12-10: 11 minutes quiet, then 0 ft two miles up the route, then 13,304 ft.
+    let pings = [
+        ping(0, 0.0),
+        ping(78, 65.0),
+        ping(110, 748.0, lon: east(550.0)),
+        ping(767, 0.0, lon: east(12274.0)),
+        ping(793, 13304.0, lon: east(12500.0)),
+        ping(823, 14255.0, lon: east(13400.0)),
+    ]
+    let events = label_run(pings, every_1000())
+    assert times(events).starts_with("S0 - 0 78000, ")
+    assert events[events.len() - 1].stpid == "S14"
+}
+
+// Where the trip starts
+
+test "a bus that creeps forward at the terminal and goes back departs from its last ping there" {
+    let pings = every_30(0, [0.0, 0.0, 40.0, 40.0, 0.0, 0.0, 600.0, 1300.0])
+    assert times(label_run(pings, every_1000())).starts_with("S0 - 150000 30000, ")
+}
+
+test "a run that drives to its first stop under the trip starts at its last ping there" {
+    // Bus 4364's run on 2026-12-10. Kept, the 30,403 ft ping would drop the trip's pings until they passed it.
+    let deadhead: Vec<Ping> = [ping(0, 30403.0), ping(120, 25010.0), ping(240, 18890.0), ping(360, 12317.0)]
+    let pings = joined(deadhead, every_30(420, [0.0, 0.0, 600.0, 1300.0, 2100.0]))
+    assert times(label_run(pings, every_1000()))
+        == "S0 - 450000 30000, S1 497143 497143 30000, S2 536250 536250 30000"
+}
+
+test "a run that drives back past closely spaced stops counts none of them" {
+    let near: [(str, f64); 6] = [("S0", 0.0), ("S1", 8934.0), ("S2", 9529.0), ("S3", 10747.0), ("S4", 11236.0), ("S5", 12000.0)]
+    let deadhead: Vec<f64> = Vec.from_fn(14) { n => 11400.0 - 800.0 * n.to_f64() }
+    let trip: Vec<f64> = Vec.from_fn(14) { n => 900.0 * (n + 1).to_f64() }
+    let pings = joined(every_30(0, deadhead), every_30(420, [400.0, 0.0, 0.0]))
+    let events = label_run(joined(move pings, every_30(510, trip)), only(stops(near)))
+    assert walked(events) == "S0/1@1 S1/1@2 S2/1@3 S3/1@4 S4/1@5 S5/1@6"
+    assert times(events).starts_with("S0 - 480000 30000, ")
+}
+
+test "a run first seen mid-trip starts at its first ping" {
+    assert times(label_run(every_30(0, [5800.0, 6300.0, 6900.0]), every_1000())) == "S6 12000 12000 30000"
+}
+
+test "a ping too fast from the last is skipped and does not move the start" {
+    // Taken as the last ping, 9,000 ft would restart the search at the step back, and lose S6.
+    let pings = every_30(0, [5800.0, 9000.0, 6300.0, 6900.0, 7500.0])
+    assert walked(label_run(pings, every_1000())) == "S6/1@7 S7/1@8"
+}
+
+test "a run that waits just past its first stop after driving there starts at its first departure" {
+    let deadhead: Vec<Ping> = [ping(0, 30403.0), ping(120, 25010.0), ping(240, 18890.0), ping(360, 12317.0)]
+    let trip = every_30(420, [50.0, 50.0, 600.0, 1300.0, 2100.0])
+    assert walked(label_run(joined(deadhead, trip.clone()), every_1000())) == "S1/1@2 S2/1@3"
+    // A spike on the drive, 175 mph on, doesn't start the trip.
+    let spiked: Vec<Ping> = [ping(0, 30403.0), ping(360, 12317.0), ping(390, 20000.0)]
+    assert walked(label_run(joined(spiked, move trip), every_1000())) == "S1/1@2 S2/1@3"
+}
+
+test "a run that changes version before its second stop starts at its first departure" {
+    // The terminal creep rule reads the first version's stops, so it stands down and the creep at 30 s counts.
+    let second = PatternKey { pid: 1, version: V2 }
+    let patterns = every_1000()
+    patterns.add(second, spaced(32, 1000.0))
+    let pings = every_30(0, [0.0, 0.0, 40.0, 40.0, 0.0, 0.0])
+    pings.push(ping(180, 600.0, key: second))
+    pings.push(ping(210, 1300.0, key: second))
+    assert times(label_run(pings, patterns)).starts_with("S0 - 30000 30000, ")
+}
+
+test "a run first seen mid-trip that sits at a stop keeps the stop's arrival" {
+    let pings = every_30(0, [4600.0, 4800.0, 5000.0, 5000.0, 5300.0])
+    assert times(label_run(pings, every_1000())) == "S5 60000 90000 30000"
+}
+
+test "a run that never departs a stop gets no rows" {
+    assert label_run(every_30(0, [3100.0, 2400.0, 1500.0, 1500.0]), every_1000()).len() == 0
+    assert label_run([], every_1000()).len() == 0
+}
+
+// Detours
+
+const DETOUR: PatternKey = PatternKey { pid: 2, version: V2 }
+
+/// `four_stops`, and a detour after S3 on its own distances: S3 is at 2,100 ft on it.
+priv fn detour() -> Patterns {
+    let patterns = four_stops()
+    patterns.add(DETOUR, stops([("S1", 0.0), ("S2", 1000.0), ("S3", 2100.0), ("D1", 2800.0), ("S4", 3600.0)]))
+    patterns
+}
+
+test "a run that changes pid gets one row at the stop on both patterns, on the new pid" {
+    let pings = every_30(0, [0.0, 500.0, 1100.0])
+    pings.push(ping(90, 2300.0, key: DETOUR))
+    pings.push(ping(120, 2900.0, key: DETOUR))
+    pings.push(ping(150, 3700.0, key: DETOUR))
+    let events = label_run(pings, detour())
+    assert walked(events) == "S1/1@1 S2/1@2 2:S3/1@3 2:D1/1@4 2:S4/1@5"
+    // S3 is 900 ft on from the last old ping and 200 ft before the first new one. After it, distance runs on.
+    assert times(events[2..]) == "S3 84545 84545 30000, D1 115000 115000 30000, S4 146250 146250 30000"
+}
+
+test "a change with no stop on both patterns starts the run again from the new ping" {
+    let x = PatternKey { pid: 3, version: V2 }
+    let patterns = four_stops()
+    patterns.add(x, stops([("X1", 0.0), ("X2", 500.0), ("X3", 1000.0)]))
+    let pings = [ping(0, 0.0), ping(30, 1100.0), ping(60, 100.0, key: x), ping(90, 600.0, key: x)]
+    assert times(label_run(pings, patterns)) == "S1 - 0 30000, S2 27273 27273 30000, X2 84000 84000 30000"
+}
+
+test "a change of pid at the stop on both patterns joins there" {
+    let pings = every_30(0, [0.0, 1000.0, 2000.0])
+    pings.push(ping(90, 2400.0, key: DETOUR))
+    pings.push(ping(120, 2900.0, key: DETOUR))
+    let events = label_run(pings, detour())
+    assert walked(events) == "S1/1@1 S2/1@2 2:S3/1@3 2:D1/1@4"
+    assert times(events[2..3]) == "S3 60000 60000 30000"
+}
+
+test "a stop on both patterns that the new ping has not reached does not join them" {
+    let pings = [ping(0, 0.0), ping(30, 500.0), ping(60, 100.0, key: DETOUR), ping(90, 1100.0, key: DETOUR)]
+    let events = label_run(pings, detour())
+    // The old pattern's S2, with no departure, was visit 1.
+    assert walked(events) == "S1/1@1 2:S2/2@2"
+    assert events[1].departed_at == at(87)
+}
+
+test "a ping too fast across a pid change is dropped" {
+    let pings = [ping(0, 0.0), ping(30, 500.0), ping(60, 5000.0, key: DETOUR), ping(120, 3000.0, key: DETOUR)]
+    assert times(label_run(pings, detour())[1..2]) == "S2 48000 48000 90000"
+}
+
+// Visits and order
+
+test "a pattern that visits a stop twice gives visits one and two" {
+    let loop_ = only(stops([("A", 0.0), ("L", 1000.0), ("B", 2000.0), ("L", 3000.0), ("C", 4000.0)]))
+    let pdists: Vec<f64> = Vec.from_fn(9) { n => 600.0 * n.to_f64() }
+    assert walked(label_run(every_30(0, pdists), loop_)) == "A/1@1 L/1@2 B/1@3 L/2@4 C/1@5"
+}
+
+test "departures never decrease along a run, whatever the pings do" (seed: u64, mut t: std.Tape) {
+    // Dwells, moves, backwards jumps and spikes.
+    let steps: [f64; 7] = [0.0, 0.0, 200.0, 500.0, 900.0, -300.0, 6000.0]
+    let pdist: f64 = 0.0
+    let pings: Vec<Ping> = []
+    for n in 0..t.uint_span(0, 80) {
+        pdist = std.num.max(pdist + steps[t.pick(7)], 0.0)
+        pings.push(ping(30 * n.to_i64() + t.int_span(-5, 5), pdist))
+    }
+    let last = std.i64.MIN
+    for e in label_run(pings, only(spaced(60, 400.0))) {
+        assert e.departed_at >= last
+        if e.arrived_at is .Some(arrived) { assert arrived <= e.departed_at }
+        assert e.bracket > 0
+        last = e.departed_at
+    }
+}
