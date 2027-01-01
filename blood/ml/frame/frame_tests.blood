@@ -1,0 +1,122 @@
+namespace cs.frame
+
+@derive(Copy)
+struct Bus {}
+
+test "an id keeps its text and its order" {
+    let ids: Vec<Id<Bus>> = []
+    for text in ["8123", "", "X9", "9", "81", "12345678"] {
+        let id: Id<Bus> = Id.of(text)?
+        assert id.text() == text
+        ids.push(id)
+    }
+    ids.sort()
+    assert ids.map({ id => id.text() }) == ["", "12345678", "81", "8123", "9", "X9"]
+}
+
+test "a text too long for an id is refused, not cut" {
+    let long: Result<Id<Bus>, NotAnId> = try Id.of("123456789")
+    assert long.is_err()
+}
+
+/// Made-up rows: few keys and few times, so that ties, misses and edges are common.
+priv fn draw(mut t: std.Tape, rows: u64) -> Vec<(u32, i64)> {
+    let out: Vec<(u32, i64)> = []
+    for _ in 0..rows { out.push((t.pick(4).to_u32(), t.pick(12).to_i64())) }
+    out
+}
+
+/// The newest (or next) row by looking at every one. Of rows at one time, the last (or first).
+priv fn by_hand(rows: Vec<(u32, i64)>, k: u32, when: i64, tolerance: i64, next: bool) -> u32 {
+    let best = NONE
+    for i in 0..rows.len() {
+        let (key, at) = rows[i]
+        let gap = if next { at - when } else { when - at }
+        if key != k || gap < 0 || gap > tolerance { continue }
+        let closer = if best == NONE { true } else {
+            let held = rows[best.to_u64()].1
+            if next { at < held } else { at >= held }
+        }
+        if closer { best = i.to_u32() }
+    }
+    best
+}
+
+test "an as-of join finds the row that looking at every one finds" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(40)
+    let rows = draw(mut t, n)
+    let line = Timeline.build(n, { row => rows[row].0 }, { row => rows[row].1 })
+    for tolerance in [0i64, 2, 100] {
+        for (k, when) in draw(mut t, 20) {
+            assert line.before(k, when, tolerance) == by_hand(rows, k, when, tolerance, false)
+            assert line.after(k, when, tolerance) == by_hand(rows, k, when, tolerance, true)
+        }
+    }
+}
+
+test "an index numbers keys in the order they appear, also once it has grown" {
+    let n: u64 = 5000
+    let ix = Index.build(n * 2, { row => (row % n) * 7 })
+    assert ix.keys.len() == n
+    for i in 0..n {
+        assert ix.keys[i] == i * 7 && ix.find(i * 7) == i.to_u32() && ix.of[n + i] == i.to_u32()
+    }
+    assert ix.find(1) == NONE
+    assert repeats(n * 2, { row => (row % n) * 7 }) == n
+}
+
+test "sums by group go past 32 bits" {
+    assert sum_by([0u32, 1, 0], 2, { row => 2000000000 + row.to_i64() }) == [4000000002i64, 2000000001]
+}
+
+test "a window holds both its ends, and is empty once its last row is too old" {
+    let w = Window.new()
+    let ends: Vec<Option<(u32, u32)>> = []
+    let times = [0i64, 5, 10, 11]
+    for i in 0..times.len() {
+        w.push(times[i], i.to_u32())
+        ends.push(w.ends(times[i], 10))
+    }
+    assert ends == [.Some((0, 0)), .Some((0, 1)), .Some((0, 2)), .Some((1, 3))]
+    assert w.ends(21, 10) == .Some((3, 3))
+    assert w.ends(22, 10).is_none()
+}
+
+test "a quantile is between the two nearest ranks" {
+    let xs: Vec<i64> = [60, 10, 20, 40, 30]
+    let p90 = quantile(mut xs, 0.9) ?? 0.0
+    assert p90 > 51.999999 && p90 < 52.000001
+    let none: Vec<i64> = []
+    assert quantile(mut none, 0.5).is_none()
+}
+
+test "taking no row gives a null" {
+    let c: Nullable<f64> = Nullable.of([.Some(1.5), .None])
+    let taken = c.take([1u32, 0, NONE])
+    let nothing: Option<f64> = .None
+    assert taken.at(0) == nothing && taken.at(1) == .Some(1.5) && taken.at(2) == nothing
+}
+
+test "a file's columns are read by name, and one that isn't as said is refused" {
+    let schema = arrow.Schema.new([
+        arrow.Field.new("vid", .Utf8, true),
+        arrow.Field.new("stst", .Int32, true),
+        arrow.Field.new("fps", .Float64, true),
+    ])
+    let batch = arrow.RecordBatch.new(schema.clone(), [
+        arrow.Array.from_strs(["8123", "X9"])?,
+        arrow.Array.from_slice<i32>([7, 9]),
+        arrow.Array.from_options<f64>([.Some(1.5), .None]),
+    ])?
+    let file = arrow.write_file(schema, [batch])?
+    let columns = Columns.open(file)?
+    assert columns.i32s("stst")? == [7i32, 9]
+    let vids: Vec<Id<Bus>> = columns.ids("vid")?
+    assert vids[1].text() == "X9"
+    let fps = columns.nullable_f64s("fps")?
+    assert fps.at(0) == .Some(1.5)
+    assert (try columns.i32s("stsd")).err() == .Some(BadColumn {
+        name: "stsd", reason: "no such column; there are vid, stst, fps",
+    })
+    assert (try columns.i32s("fps")).is_err() && (try columns.times("stst")).is_err()
+}

@@ -1,0 +1,110 @@
+namespace cs.frame
+
+/// A column that a file doesn't have, or has with another type, with nulls where none are allowed, or unreadable.
+@derive(Eq, Show)
+pub struct BadColumn {
+    pub name: str
+    pub reason: str
+}
+
+priv fn bad(name: str, e: arrow.Error) -> BadColumn { BadColumn { name: name.clone(), reason: "$e" } }
+
+/// A table in an Arrow file, its columns read by name. What a program's types can't say of a file is checked here.
+pub struct Columns {
+    priv file: [u8]
+    priv reader: arrow.FileReader
+}
+
+pub fn Columns.open(file: [u8]) -> Columns from { file } fails { BadColumn } {
+    Columns { file, reader: arrow.FileReader.new(file) catch { e => fail bad("the file", e) } }
+}
+
+/// How many rows the file's readable batches have.
+pub fn Columns.rows(c: Columns) -> u64 {
+    let rows: u64 = 0
+    for b in 0..c.reader.num_batches() {
+        if (try c.reader.read_batch_layout(c.file, b)).ok() is .Some(batch) { rows += batch.num_rows() }
+    }
+    rows
+}
+
+/// The place of a column whose type is one of those `allowed`.
+priv fn Columns.find(c: Columns, name: str, wanted: str, allowed: arrow.DataType -> bool) -> u64 fails { BadColumn } {
+    let fields = c.reader.schema().fields.view_of()
+    for at in 0..fields.len() {
+        if fields[at].name != name { continue }
+        if allowed(fields[at].data_type) { return at }
+        fail BadColumn { name: name.clone(), reason: "it is ${fields[at].data_type}, not $wanted" }
+    }
+    let names: Vec<str> = []
+    for field in fields { names.push(field.name.clone()) }
+    fail BadColumn { name: name.clone(), reason: "no such column; there are ${std.text.join(names, ", ")}" }
+}
+
+/// Each value of a fixed-width column in turn, or none for a null.
+@inline
+priv fn Columns.each(
+    c: Columns, name: str, at: u64, nulls: bool, row: (arrow.PrimitiveView, Option<u64>) -> (),
+) fails { BadColumn } {
+    for b in 0..c.reader.num_batches() {
+        let batch = c.reader.read_batch_layout(c.file, b) catch { e => fail bad(name, e) }
+        let column = batch.primitive_view(c.file, at) catch { e => fail bad(name, e) }
+        if !nulls && column.null_count() > 0 { fail BadColumn { name: name.clone(), reason: "it has nulls" } }
+        let whole = column.null_count() == 0
+        for i in 0..column.len() { row(column, if whole || column.is_valid(i) { .Some(i) } else { .None }) }
+    }
+}
+
+priv fn is_time(t: arrow.DataType) -> bool { t is .Timestamp { unit: arrow.TimeUnit.Microsecond, .. } }
+
+/// Times in microseconds, without nulls.
+pub fn Columns.times(c: Columns, name: str) -> Vec<i64> fails { BadColumn } {
+    let at = c.find(name, "a time in microseconds", { t => is_time(t) })?
+    let out: Vec<i64> = Vec.with_capacity(c.rows())
+    c.each(name, at, false, { v, i => if i is .Some(i) { out.push(v.i64_at(i)) } })?
+    out
+}
+
+/// Times in microseconds, or 64-bit integers.
+pub fn Columns.nullable_i64s(c: Columns, name: str) -> Nullable<i64> fails { BadColumn } {
+    let at = c.find(name, "a time in microseconds or an Int64", { t => is_time(t) || t is .Int64 })?
+    let out = Nullable.with_capacity<i64>(c.rows())
+    c.each(name, at, true, { v, i =>
+        out.push(if i is .Some(i) { .Some(v.i64_at(i)) } else { .None })
+    })?
+    out
+}
+
+pub fn Columns.nullable_f64s(c: Columns, name: str) -> Nullable<f64> fails { BadColumn } {
+    let at = c.find(name, "a Float64", { t => t is .Float64 })?
+    let out = Nullable.with_capacity<f64>(c.rows())
+    c.each(name, at, true, { v, i =>
+        out.push(if i is .Some(i) { .Some(v.f64_at(i)) } else { .None })
+    })?
+    out
+}
+
+/// 32-bit integers, or dates as days since the epoch, without nulls.
+pub fn Columns.i32s(c: Columns, name: str) -> Vec<i32> fails { BadColumn } {
+    let at = c.find(name, "an Int32 or a date", { t => t is .Int32 | .UInt32 | .Date32 })?
+    let out: Vec<i32> = Vec.with_capacity(c.rows())
+    c.each(name, at, false, { v, i => if i is .Some(i) { out.push(v.i32_at(i)) } })?
+    out
+}
+
+/// Short texts, without nulls.
+pub fn Columns.ids<K>(c: Columns, name: str) -> Vec<Id<K>> fails { BadColumn } {
+    let at = c.find(name, "text", { t => t is .Utf8 | .LargeUtf8 })?
+    let out: Vec<Id<K>> = Vec.with_capacity(c.rows())
+    for b in 0..c.reader.num_batches() {
+        let batch = c.reader.read_batch_layout(c.file, b) catch { e => fail bad(name, e) }
+        let column = batch.binary_view(c.file, at) catch { e => fail bad(name, e) }
+        if column.null_count() > 0 { fail BadColumn { name: name.clone(), reason: "it has nulls" } }
+        for i in 0..column.len() {
+            out.push(Id.of<K>(column.bytes_at(i)) catch {
+                NotAnId { text } => fail BadColumn { name: name.clone(), reason: "'$text' doesn't fit an id" }
+            })
+        }
+    }
+    out
+}

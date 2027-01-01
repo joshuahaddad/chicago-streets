@@ -1,0 +1,42 @@
+namespace cs.frame
+
+/// A column that may have nulls.
+pub struct Nullable<T> {
+    priv values: Vec<T>
+    priv valid: Vec<bool>
+}
+
+pub fn Nullable.with_capacity<T>(rows: u64) -> Nullable<T> {
+    Nullable<T> { values: Vec.with_capacity<T>(rows), valid: Vec.with_capacity<bool>(rows) }
+}
+
+@inline
+pub fn Nullable.push<T: std.Copy + std.Default>(mut c: Nullable<T>, move x: Option<T>) {
+    if move x is .Some(v) {
+        c.values.push(v)
+        c.valid.push(true)
+    } else {
+        c.values.push(std.Default.default())
+        c.valid.push(false)
+    }
+}
+
+pub fn Nullable.len<T>(c: Nullable<T>) -> u64 { c.valid.len() }
+
+@inline
+pub fn Nullable.at<T: std.Copy>(c: Nullable<T>, row: u64) -> Option<T> {
+    if c.valid[row] { c.values.get_cloned(row) } else { .None }
+}
+
+pub fn Nullable.of<T: std.Copy + std.Default>(items: [Option<T>]) -> Nullable<T> {
+    let out = Nullable.with_capacity<T>(items.len())
+    for x in items { out.push(x) }
+    out
+}
+
+/// The values at these rows; null where the row is `NONE`.
+pub fn Nullable.take<T: std.Copy + std.Default>(c: Nullable<T>, rows: [u32]) -> Nullable<T> {
+    let out = Nullable.with_capacity<T>(rows.len())
+    for row in rows { out.push(if row == NONE { .None } else { c.at(row.to_u64()) }) }
+    out
+}

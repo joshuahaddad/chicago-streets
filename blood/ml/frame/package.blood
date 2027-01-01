@@ -1,0 +1,6 @@
+/// `cs.frame`: the few columnar kernels the features, labels and metrics need, and columns read from Arrow files.
+Package {
+    name: "cs.frame"
+    caps: []
+    deps: [Dep { name: "arrow", source: .Blood }]
+}
