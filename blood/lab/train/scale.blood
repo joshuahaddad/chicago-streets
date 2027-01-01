@@ -1,0 +1,38 @@
+namespace lab.train.scale
+
+/// The layers this program may use, and threads.
+priv layer Machine = { std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks }
+
+priv const ROWS: u64 = 65536
+
+/// `main SHARDS REDUCE`: times data-parallel steps on made-up rows and prints a fingerprint of the parameters.
+/// `BLOOD_THREADS` sets how many threads there are; `REDUCE` is `in-order` or `as-finished`.
+pub fn main() -> u8 fails { blas.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { Machine } {
+        let args = std.os.args()
+        let shards = std.num.parse_u64(args[0])?
+        let reduce: lab.train.Reduce = if args[1] == "as-finished" { .AsFinished } else { .InOrder }
+        let random = std.rand.seeded(1)
+        let x = [random.normal() for _ in 0..ROWS * lab.train.WIDTH]
+        let rows = lab.train.Rows { y: [x[i * lab.train.WIDTH] * x[i * lab.train.WIDTH + 1] for i in 0..ROWS], x: move x }
+        let config = lab.train.Config { hidden: 128, batch: 6144 }
+        let trainer = lab.train.Sharded.new(config, shards)
+        let order = lab.train.shuffled(ROWS, 1, 0)
+        let times: Vec<u64> = []
+        let steps = ROWS / config.batch
+        for epoch in 0..5 {
+            for b in 0..steps {
+                let from = std.perf.now_ns()
+                let _ = trainer.step(rows, order[b * config.batch..(b + 1) * config.batch], reduce)?
+                // The first epoch warms the tapes.
+                if epoch > 0 { times.push(std.perf.now_ns() - from) }
+            }
+        }
+        times.sort()
+        let print: u64 = 0
+        for p in trainer.parameters { print = print.rotate_left(5) ^ p.to_bits() }
+        let width = std.tasks.Tasks.width()
+        std.sys.Stdio.write_out("$width threads\t$shards shards\tmedian ${times[times.len() / 2] / 1000} us\tfastest ${times[0] / 1000} us\t${print}\n")?
+    }
+    0
+}

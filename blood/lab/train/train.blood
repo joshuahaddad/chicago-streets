@@ -1,0 +1,99 @@
+namespace lab.train
+
+/// Adam (Kingma and Ba, 2015, algorithm 1).
+pub struct Adam {
+    priv rate: f64
+    priv first: Vec<f64>
+    priv second: Vec<f64>
+    priv decay1: f64 = 1.0
+    priv decay2: f64 = 1.0
+}
+
+priv const BETA1: f64 = 0.9
+priv const BETA2: f64 = 0.999
+priv const EPSILON: f64 = 1.0e-8
+
+pub fn Adam.new(rate: f64, parameters: u64) -> Adam {
+    Adam { rate, first: Vec.filled(parameters, 0.0f64), second: Vec.filled(parameters, 0.0f64) }
+}
+
+pub fn Adam.step(mut a: Adam, mut parameters: [f64], gradient: [f64]) {
+    a.decay1 *= BETA1
+    a.decay2 *= BETA2
+    adam_update(mut a.first, mut a.second, mut parameters, gradient, a.rate, 1.0 - a.decay1, 1.0 - a.decay2)
+}
+
+priv fn adam_update(mut m: [f64], mut v: [f64], mut p: [f64], g: [f64], rate: f64, fix1: f64, fix2: f64)
+    requires m.len() == g.len() && v.len() == g.len() && p.len() == g.len() {
+    for i in 0..g.len() {
+        m[i] = BETA1 * m[i] + (1.0 - BETA1) * g[i]
+        v[i] = BETA2 * v[i] + (1.0 - BETA2) * g[i] * g[i]
+        p[i] -= rate * (m[i] / fix1) / ((v[i] / fix2).sqrt() + EPSILON)
+    }
+}
+
+/// Everything a step writes, so that a step allocates nothing.
+pub struct Trainer {
+    pub config: Config
+    pub parameters: Vec<f64>
+    priv adam: Adam
+    priv tape: Tape = Tape.new()
+    priv gradient: Vec<f64>
+    priv x: Vec<f64>
+    priv y: Vec<f64>
+}
+
+pub fn Trainer.new(config: Config) -> Trainer {
+    Trainer {
+        config,
+        parameters: initial(config),
+        adam: Adam.new(config.rate, config.parameters()),
+        gradient: Vec.filled(config.parameters(), 0.0f64),
+        x: Vec.filled(config.batch * WIDTH, 0.0f64),
+        y: Vec.filled(config.batch, 0.0f64),
+    }
+}
+
+/// One step on the rows that `picks` names. Returns the loss before it.
+pub fn Trainer.step(mut t: Trainer, rows: Rows, picks: [u32]) -> f64 needs { blas.Blas } fails { blas.Error }
+    requires picks.len() == t.config.batch {
+    gather(rows, picks, mut t.x, mut t.y)
+    let loss = loss_and_gradient(mut t.tape, t.config, t.parameters, t.x, t.y, mut t.gradient)?
+    t.adam.step(mut t.parameters, t.gradient)
+    loss
+}
+
+priv fn gather(rows: Rows, picks: [u32], mut x: [f64], mut y: [f64]) {
+    for i in 0..picks.len() {
+        let from = picks[i].to_u64()
+        y[i] = rows.y[from]
+        std.slice.copy_from(mut x[i * WIDTH..(i + 1) * WIDTH], rows.x[from * WIDTH..(from + 1) * WIDTH])
+    }
+}
+
+/// The order an epoch visits the rows in: a pure function of the seed and the epoch.
+pub fn shuffled(rows: u64, seed: u64, epoch: u64) -> Vec<u32> {
+    let order: Vec<u32> = [i.to_u32() for i in 0..rows]
+    let random = std.rand.seeded(std.rand.splitmix_word(seed, epoch))
+    random.shuffle(mut order)
+    order
+}
+
+pub struct Fit {
+    pub parameters: Vec<f64>
+    pub losses: Vec<f64>
+}
+
+/// Trains for `config.epochs`, dropping each epoch's last short batch. Its type says what it can depend on: the
+/// rows, the configuration and how BLAS multiplies, but no clock, file or source of randomness.
+pub fn fit(rows: Rows, config: Config) -> Fit needs { blas.Blas } fails { blas.Error } {
+    let trainer = Trainer.new(config)
+    let losses: Vec<f64> = []
+    for epoch in 0..config.epochs {
+        let order = shuffled(rows.len(), config.seed, epoch)
+        for b in 0..rows.len() / config.batch {
+            losses.push(trainer.step(rows, order[b * config.batch..(b + 1) * config.batch])?)
+        }
+    }
+    Fit { parameters: move trainer.parameters, losses: move losses }
+}

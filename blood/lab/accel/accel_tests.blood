@@ -1,0 +1,65 @@
+namespace lab.accel
+
+/// Doubles every number in a storage buffer.
+priv const DOUBLE: str = r"@group(0) @binding(0) var<storage, read_write> x: array<u32>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) at: vec3<u32>) { x[at.x] = x[at.x] * 2; }"
+
+test "the only GPU layer checks a dispatch, but runs no shader" {
+    provide { gpu.Gpu.Sim } {
+        let usage = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+        let numbers = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4, usage })?
+        defer gpu.Gpu.destroy_buffer(move numbers)
+        gpu.Gpu.write_buffer(mut numbers, 0, [21, 0, 0, 0])?
+        let code = gpu.Gpu.compile_shader(.Wgsl, std.bytes.of_str(DOUBLE))?
+        defer gpu.Gpu.destroy_shader(move code)
+        let pipeline = gpu.Gpu.create_compute_pipeline(code, "main")?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipeline)
+        let builder = gpu.Gpu.begin_bind_group()?
+        let bound = (try gpu.Gpu.bind_buffer(mut builder, 0, numbers, 0, 4)).is_ok()
+        let group = gpu.Gpu.build_bind_group(move builder)?
+        defer gpu.Gpu.destroy_bind_group(move group)
+        let work = gpu.Gpu.begin_compute(gpu.Gpu.begin_encoder()?)?
+        let ready = (try gpu.Gpu.set_compute_pipeline(mut work, pipeline)).is_ok()
+            && (try gpu.Gpu.set_compute_bind_group(mut work, 0, group)).is_ok()
+        let dispatched = (try gpu.Gpu.dispatch(mut work, 1, 1, 1)).is_ok()
+        let fence = gpu.Gpu.submit(gpu.Gpu.finish(gpu.Gpu.end_compute(move work)?)?)?
+        gpu.Gpu.wait_fence(fence)?
+        let back = [0u8; 4]
+        let _ = gpu.Gpu.read_buffer(numbers, 0, mut back)?
+        assert bound && ready && dispatched
+        assert back[0] == 21
+    }
+}
+
+/// A GGUF v3 file with no metadata and one tensor, `w`, of half-precision floats.
+priv fn one_tensor(values: [f32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GGUF")
+    out.push_u32_le(3)
+    out.push_u64_le(1)
+    out.push_u64_le(0)
+    out.push_u64_le(1)
+    out.push_str("w")
+    out.push_u32_le(1)
+    out.push_u64_le(values.len())
+    out.push_u32_le(1)
+    out.push_u64_le(0)
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    for v in values { out.push_u16_le(v.to_f16().to_bits()) }
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    out
+}
+
+test "half-precision weights are read out of a GGUF file in place" {
+    let file = one_tensor([0.5, -2.0, 0.1])
+    let info = gguf.inspect(file, file.len())
+    assert info.status == gguf.Status.Ok
+    let .Some(w) = gguf.find_tensor(file, info, "w") else { fail NotFound {} }
+    let .Some(span) = gguf.tensor_data_span(info, w) else { fail NotFound {} }
+    let bytes = file.view_of()[span.offset..span.offset + span.len]
+    let first = std.f16.from_bits(std.bytes.load_u16_le(bytes, 0))
+    let third = std.f16.from_bits(std.bytes.load_u16_le(bytes, 4))
+    assert first.to_f32() == 0.5
+    // 0.1 keeps 11 bits.
+    assert third.to_f32() == 0.0999755859375
+}

@@ -1,0 +1,10 @@
+/// Two toy regressions trained from scratch: normal equations, and a small network over an autodiff tape.
+Package {
+    name: "lab.train"
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "arrow", source: .Blood }
+        Dep { name: "blas", source: .Blood }
+        Dep { name: "lab.kernels" }
+    ]
+}

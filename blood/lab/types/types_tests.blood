@@ -1,0 +1,33 @@
+namespace lab.types
+
+@derive(Copy)
+priv struct Inputs {}
+@derive(Copy)
+priv struct Hidden {}
+@derive(Copy)
+priv struct Rows {}
+impl Axis for Inputs { fn size() -> u64 { 3 } }
+impl Axis for Hidden { fn size() -> u64 { 2 } }
+impl Axis for Rows { fn size() -> u64 { 4 } }
+
+test "a product of shaped matrices, and its transpose" {
+    let x: Mat<Rows, Inputs> = Mat.of([i.to_f64() for i in 0u64..12])
+    let w: Mat<Inputs, Hidden> = Mat.of([1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let h = matmul(x, w)
+    assert h.at(1, 0) == 3.0 + 5.0
+    assert h.at(1, 1) == 4.0 + 5.0
+    let back = matmul(flip(w), flip(x))
+    for i in 0..4 { assert (back.at(0, i), back.at(1, i)) == (h.at(i, 0), h.at(i, 1)) }
+}
+
+test "a pool lends the buffer it got back" {
+    let pool = Pool.new(8)
+    let first = pool.lend()
+    first.set(3, 7.0)
+    pool.take_back(move first)
+    assert pool.idle() == 1
+    let second = pool.lend()
+    assert second.values()[3] == 7.0
+    assert pool.idle() == 0
+    pool.take_back(move second)
+}

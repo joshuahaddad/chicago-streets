@@ -1,0 +1,34 @@
+namespace lab.ffi
+
+/// `a · b`. A slice crosses as a pointer and a length, so numpy's own memory is read in place.
+@export("lab_dot")
+pub fn dot(a: [f64], b: [f64]) -> f64 { lab.kernels.dot_simd4(a, b) }
+
+/// Row-major `c = a b`. Returns 0, or 1 when the lengths don't fit the sizes.
+@export("lab_matmul")
+pub fn matmul(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) -> i32 {
+    provide { blas.Ref, lab.kernels.Fused } {
+        let done = try blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a, k, b, n, 0.0, mut c, n)
+        if done.is_ok() { 0 } else { 1 }
+    }
+}
+
+/// The mean of the readings so far, each losing half its weight every `half_life` of `at`'s unit: a loop where each
+/// step needs the one before, which numpy has no single call for. Returns 0, or 1 when the lengths differ.
+@export("lab_decayed_mean")
+pub fn decayed_mean(at: [i64], x: [f64], half_life: f64, mut out: [f64]) -> i32 {
+    if x.len() != at.len() || out.len() != at.len() { return 1 }
+    decay(at, x, half_life, mut out)
+    0
+}
+
+priv fn decay(at: [i64], x: [f64], half_life: f64, mut out: [f64]) requires x.len() == at.len() && out.len() == at.len() {
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    for i in 0..at.len() {
+        let keep = if i == 0 { 0.0 } else { std.f64.exp2((at[i - 1] - at[i]).to_f64() / half_life) }
+        sum = sum * keep + x[i]
+        weight = weight * keep + 1.0
+        out[i] = sum / weight
+    }
+}

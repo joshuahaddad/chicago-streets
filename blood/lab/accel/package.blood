@@ -1,0 +1,9 @@
+/// What the accelerator packages do on this machine.
+Package {
+    name: "lab.accel"
+    caps: []
+    test_deps: [
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "gpu", source: .Blood }
+    ]
+}

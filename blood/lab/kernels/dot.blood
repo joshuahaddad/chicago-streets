@@ -1,0 +1,119 @@
+namespace lab.kernels
+
+/// The textbook loop, `b`'s length unknown to the compiler.
+@inline(never)
+pub fn dot_naive(a: [f64], b: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..a.len() { acc += a[i] * b[i] }
+    acc
+}
+
+/// The same loop, told the lengths match.
+@inline(never)
+pub fn dot_requires(a: [f64], b: [f64]) -> f64 requires a.len() == b.len() {
+    let acc: f64 = 0.0
+    for i in 0..a.len() { acc += a[i] * b[i] }
+    acc
+}
+
+/// One AVX2 register of partial sums.
+@inline(never)
+pub fn dot_simd1(a: [f64], b: [f64]) -> f64 requires a.len() == b.len() {
+    let n = a.len()
+    let acc = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while n - i >= 4 {
+        acc = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), acc)
+        i += 4
+    }
+    let s = acc.reduce_add()
+    while i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+/// Four registers, enough to hide the latency of a fused multiply-add.
+@inline(never)
+pub fn dot_simd4(a: [f64], b: [f64]) -> f64 requires a.len() == b.len() {
+    let n = a.len()
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while n - i >= 16 {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 4), std.simd.f64x4.load_slice(b, i + 4), s1)
+        s2 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 8), std.simd.f64x4.load_slice(b, i + 8), s2)
+        s3 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i + 12), std.simd.f64x4.load_slice(b, i + 12), s3)
+        i += 16
+    }
+    let s = (s0 + s1 + s2 + s3).reduce_add()
+    while i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+@inline(never)
+pub fn dot32_naive(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let acc: f32 = 0.0
+    for i in 0..a.len() { acc += a[i] * b[i] }
+    acc
+}
+
+@inline(never)
+pub fn dot32_simd4(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while n - i >= 32 {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    let s = (s0 + s1 + s2 + s3).reduce_add()
+    while i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+/// `y += alpha * x`: no sum across lanes, so a compiler may vectorise it without changing the answer.
+@inline(never)
+pub fn axpy_naive(alpha: f64, x: [f64], mut y: [f64]) requires x.len() == y.len() {
+    for i in 0..x.len() { y[i] += alpha * x[i] }
+}
+
+/// An integer sum with the default overflow check on each addition.
+@inline(never)
+pub fn sum_checked(a: [u64]) -> u64 {
+    let acc: u64 = 0
+    for x in a { acc += x }
+    acc
+}
+
+@overflow(wrap)
+@inline(never)
+pub fn sum_wrapping(a: [u64]) -> u64 {
+    let acc: u64 = 0
+    for x in a { acc += x }
+    acc
+}
+
+/// Reads through an index array: no compiler can prove these in bounds.
+@inline(never)
+pub fn gather_checked(a: [f64], at: [u32]) -> f64 {
+    let acc: f64 = 0.0
+    for i in at { acc += a[i.to_u64()] }
+    acc
+}

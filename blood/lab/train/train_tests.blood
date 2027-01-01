@@ -1,0 +1,122 @@
+namespace lab.train
+
+priv fn normals(mut random: std.rand.Rng, n: u64) -> Vec<f64> { [random.normal() for _ in 0..n] }
+
+priv fn some_rows(seed: u64, n: u64) -> Rows {
+    let random = std.rand.seeded(seed)
+    let x = normals(mut random, n * WIDTH)
+    Rows { y: [x[i * WIDTH] - 0.5 * x[i * WIDTH + 3] + 0.1 * random.normal() for i in 0..n], x: move x }
+}
+
+test "every parameter's gradient matches a central difference" (seed: u64, mut tape: std.Tape) {
+    let random = std.rand.seeded(tape.pick(1000000))
+    let bend: Bend = if tape.bool() { .Tanh } else { .Relu }
+    let config = Config { hidden: 1 + tape.pick(4), bend, seed: tape.pick(1000) }
+    let n = 1 + tape.pick(5)
+    let x = normals(mut random, n * WIDTH)
+    let y = normals(mut random, n)
+    // Zero biases behind a dead unit put the next one exactly on its kink, where there is no gradient to check.
+    let parameters = [p + 0.1 * random.normal() for p in initial(config)]
+    let gradient = Vec.filled(config.parameters(), 0.0f64)
+    let unused = gradient.clone()
+    let t = Tape.new()
+    provide { blas.Ref } {
+        let _ = loss_and_gradient(mut t, config, parameters, x, y, mut gradient)?
+        let step: f64 = 1.0e-6
+        for i in 0..parameters.len() {
+            let at = parameters[i]
+            parameters[i] = at + step
+            let above = loss_and_gradient(mut t, config, parameters, x, y, mut unused)?
+            parameters[i] = at - step
+            let below = loss_and_gradient(mut t, config, parameters, x, y, mut unused)?
+            parameters[i] = at
+            assert (gradient[i] - (above - below) / (2.0 * step)).abs() < 1.0e-6
+        }
+    }
+}
+
+test "the ridge weights leave no gradient" (seed: u64, mut tape: std.Tape) {
+    let rows = some_rows(tape.pick(1000000), 20 + tape.pick(50))
+    let penalty: f64 = 0.5
+    provide { blas.Ref } {
+        let weights = ridge(rows, penalty)?
+        let guesses = linear(rows, weights)?
+        for j in 0..WIDTH {
+            let slope = penalty * weights[j]
+            for i in 0..rows.len() { slope += rows.x[i * WIDTH + j] * (guesses[i] - rows.y[i]) }
+            assert slope.abs() < 1.0e-9
+        }
+    }
+}
+
+test "the same seed trains to the same bits, and another seed doesn't" (seed: u64) {
+    let rows = some_rows(7, 64)
+    let config = Config { hidden: 4, batch: 8, epochs: 2, seed }
+    provide { blas.Ref } {
+        let once = fit(rows, config)?
+        let again = fit(rows, config)?
+        let other = fit(rows, Config { seed: seed + 1, ..config })?
+        assert [x.to_bits() for x in once.parameters] == [x.to_bits() for x in again.parameters]
+        assert [x.to_bits() for x in once.losses] == [x.to_bits() for x in again.losses]
+        assert once.parameters != other.parameters
+    }
+}
+
+test "training lowers the loss" (seed: u64) {
+    let rows = some_rows(7, 64)
+    provide { blas.Ref } {
+        let losses = fit(rows, Config { hidden: 8, batch: 64, epochs: 50, rate: 0.01, seed })?.losses
+        assert losses[49] < 0.5 * losses[0]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_without_the_heap(mut t: Trainer, rows: Rows, picks: [u32]) -> f64 needs { blas.Blas } fails { blas.Error } {
+    t.step(rows, picks)?
+}
+
+test "a training step allocates nothing once its tape is warm" {
+    let rows = some_rows(7, 64)
+    let order = shuffled(64, 1, 0)
+    for bend in [Bend.Tanh, Bend.Relu] {
+        let trainer = Trainer.new(Config { hidden: 4, batch: 8, bend })
+        provide { blas.Ref } {
+            let _ = trainer.step(rows, order[0..8])?
+            for b in 1..8 { let _ = step_without_the_heap(mut trainer, rows, order[b * 8..(b + 1) * 8])? }
+        }
+    }
+}
+
+test "an epoch visits every row once" (seed: u64, mut tape: std.Tape) {
+    let n = tape.pick(200)
+    let order = shuffled(n, tape.pick(1000), tape.pick(10))
+    order.sort()
+    assert order == [i.to_u32() for i in 0..n]
+}
+
+test "shards added in order give the same bits on one thread as on many" (seed: u64) {
+    let rows = some_rows(7, 256)
+    let config = Config { hidden: 8, batch: 64, seed }
+    let order = shuffled(256, seed, 0)
+    let alone = Sharded.new(config, 8)
+    let together = Sharded.new(config, 8)
+    for b in 0..4 {
+        let picks = order[b * 64..(b + 1) * 64]
+        let one = provide { std.tasks.Tasks.Deterministic } { alone.step(rows, picks, .InOrder)? }
+        let many = provide { std.tasks.PoolTasks } { together.step(rows, picks, .InOrder)? }
+        assert one.to_bits() == many.to_bits()
+    }
+    assert [x.to_bits() for x in alone.parameters] == [x.to_bits() for x in together.parameters]
+}
+
+test "shards add up to the whole batch's step" (seed: u64) {
+    let rows = some_rows(7, 64)
+    let config = Config { hidden: 8, batch: 64, seed }
+    let order = shuffled(64, seed, 0)
+    let whole = Trainer.new(config)
+    let split = Sharded.new(config, 8)
+    let a = provide { blas.Ref } { whole.step(rows, order)? }
+    let b = provide { std.tasks.PoolTasks } { split.step(rows, order, .InOrder)? }
+    assert (a - b).abs() < 1.0e-12
+    for i in 0..whole.parameters.len() { assert (whole.parameters[i] - split.parameters[i]).abs() < 1.0e-9 }
+}

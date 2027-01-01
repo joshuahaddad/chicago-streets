@@ -1,0 +1,93 @@
+namespace lab.train
+
+/// Days of December 2026: the fit sees the first span only, and the last is scored once.
+priv const TRAIN: (f64, f64) = (5.0, 17.0)
+priv const TEST: (f64, f64) = (20.0, 21.0)
+
+priv fn milliseconds(from: i64) -> i64 needs { std.sys.Clock } { (std.time.wall_ns() - from) / 1000000 }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn say_errors(name: str, guesses: [f64], truth: [f64]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (absolute, root) = errors(guesses, truth)
+    say("$name\tmean absolute ${absolute} s\troot mean square ${root} s")?
+}
+
+priv fn save(path: str, numbers: [f64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(numbers.len() * 8)
+    for x in numbers { out.push_u64_le(x.to_bits()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
+/// All of the outside world that this program may touch.
+priv layer Machine = { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live }
+
+/// `main LEGS.arrow OUT_DIR [tanh] [fused]`: fits both models, scores them on the test days, and leaves what numpy
+/// needs to repeat the network's run in `OUT_DIR`. `fused` swaps in the faster matrix product.
+pub fn main() -> u8 {
+    provide { Machine, blas.Ref } {
+        if std.os.args().contains("fused") { provide { lab.kernels.Fused } { outcome() } } else { outcome() }
+    }
+}
+
+priv fn outcome() -> u8 needs { Machine, blas.Blas } {
+    run() catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("can't read or write $path")
+            return 1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("the file isn't what compare/legs.py writes")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run() needs { Machine, blas.Blas }
+    fails { std.sys.IoError, arrow.Error, blas.Error, Singular } {
+    let args = std.os.args()
+    let started = std.time.wall_ns()
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+    defer file.close() ?? ()
+    let train = Rows.of_days(file.view_of(), TRAIN.0, TRAIN.1)?
+    let test_rows = Rows.of_days(file.view_of(), TEST.0, TEST.1)?
+    let scaler = Scaler.fit(train)
+    let scaled = scaler.apply(train)
+    let scaled_test = scaler.apply(test_rows)
+    say("rows: ${train.len()} train, ${test_rows.len()} test, read in ${milliseconds(started)} ms")?
+
+    let feet: f64 = 0.0
+    let seconds: f64 = 0.0
+    for i in 0..train.len() {
+        feet += train.x[i * WIDTH]
+        seconds += train.y[i]
+    }
+    let pace = seconds / feet
+    say_errors("constant speed", [test_rows.x[i * WIDTH] * pace for i in 0..test_rows.len()], test_rows.y)?
+    say_errors("timetable", test_rows.scheduled, test_rows.y)?
+
+    let fitting = std.time.wall_ns()
+    let weights = ridge(scaled, 1.0)?
+    let took = milliseconds(fitting)
+    say_errors("ridge", [scaler.answer.undo(z) for z in linear(scaled_test, weights)?], test_rows.y)?
+    say("ridge fitted in $took ms")?
+
+    let config = Config { bend: if args.contains("tanh") { .Tanh } else { .Relu } }
+    let training = std.time.wall_ns()
+    let fitted = fit(scaled, config)?
+    let trained = milliseconds(training)
+    say_errors("network", [scaler.answer.undo(z) for z in predict(config, fitted.parameters, scaled_test.x)?], test_rows.y)?
+    say("${config.parameters()} parameters, ${fitted.losses.len()} steps of ${config.batch} in $trained ms")?
+
+    let dir = args[1]
+    save("$dir/x.f64", scaled.x)?
+    save("$dir/y.f64", scaled.y)?
+    save("$dir/ridge.f64", weights)?
+    save("$dir/initial.f64", initial(config))?
+    save("$dir/final.f64", fitted.parameters)?
+    save("$dir/losses.f64", fitted.losses)?
+    let order: Vec<f64> = []
+    for epoch in 0..config.epochs { order.append_move([i.to_f64() for i in shuffled(scaled.len(), config.seed, epoch)]) }
+    save("$dir/order.f64", order)?
+}
