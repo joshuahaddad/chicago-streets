@@ -85,21 +85,27 @@ fn change_times(pings: [Committed], versions: Versions) -> Vec<i64> {
 pub fn replay(pings: [Committed], versions: Versions, patterns: Patterns) -> Vec<Seen> {
     let ordered = in_time_order(pings)
     let seen: Vec<Seen> = []
-    let previous: Map<DepartureKey, StopEvent> = Map.new()
+    let previous: Vec<StopEvent> = []
     for at in change_times(pings, versions) {
-        let current: Map<DepartureKey, StopEvent> = Map.new()
-        for event in move events_at(ordered, versions, patterns, at) {
-            let departure = event.departure()
-            let same = if previous.get_view(departure) is .Some(before) { before == event } else { false }
-            if !same {
-                seen.push(Seen { known_at: at, departure: departure.clone(), event: .Some(event.clone()) })
-            }
-            current.insert(move departure, move event)
-        }
-        let gone: Vec<DepartureKey> = [k.clone() for k in previous.keys_view() if !current.contains(k)]
-        gone.sort()
-        for departure in move gone { seen.push(Seen { known_at: at, departure: move departure, event: .None }) }
+        let current = events_at(ordered, versions, patterns, at)
+        push_changes(mut seen, previous, current, at)
         previous = move current
     }
     seen
+}
+
+fn push_changes(mut seen: Vec<Seen>, previous: [StopEvent], current: [StopEvent], at: i64) {
+    // Most commits only add departures at the end of the run, so most steps end here.
+    let same: u64 = 0
+    while same < previous.len() && same < current.len() && previous[same] == current[same] { same += 1 }
+    let before: Map<DepartureKey, u64> = Map.new()
+    for i in same..previous.len() { before.insert(previous[i].departure(), i) }
+    for event in current[same..] {
+        let departure = event.departure()
+        let unchanged = if before.remove(departure) is .Some(i) { previous[i] == event } else { false }
+        if !unchanged { seen.push(Seen { known_at: at, departure: move departure, event: .Some(event.clone()) }) }
+    }
+    let gone = before.keys()
+    gone.sort()
+    for departure in move gone { seen.push(Seen { known_at: at, departure: move departure, event: .None }) }
 }

@@ -29,12 +29,17 @@ pub fn Patterns.add(mut p: Patterns, key: PatternKey, move stops: Vec<Stop>) {
     p.by_key.insert(key, move stops)
 }
 
-pub fn Patterns.has(p: Patterns, key: PatternKey) -> bool { p.by_key.contains(key) }
+/// The stops of a version, or `.None` when it isn't stored.
+pub fn Patterns.find(p: Patterns, key: PatternKey) -> Option<[Stop]> from { p } {
+    match p.by_key.index_of_opt(key) {
+        .Some(at) => .Some(p.by_key.values_view()[at]),
+        .None => .None,
+    }
+}
 
 /// The stops of a version that is stored; it traps on one that isn't.
 pub fn Patterns.stops(p: Patterns, key: PatternKey) -> [Stop] from { p } {
-    let at = p.by_key.index_of_opt(key) ?? std.u64.MAX
-    p.by_key.values_view()[at]
+    p.by_key.values_view()[p.by_key.index_of_opt(key) ?? std.u64.MAX]
 }
 
 /// One version of a pid's pattern: its first fetch, and the last fetch that still gave the same pattern.

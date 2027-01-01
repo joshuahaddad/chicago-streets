@@ -93,8 +93,8 @@ fn is_stale(last: Ping, ping: Ping) -> bool {
 pub fn placed(pings: [Ping], patterns: Patterns) -> Vec<Ping> {
     let kept: Vec<Ping> = Vec.with_capacity(pings.len())
     for ping in pings {
-        if !patterns.has(ping.key) { continue }
-        let first = patterns.stops(ping.key)[0]
+        let .Some(stops) = patterns.find(ping.key) else { continue }
+        let first = stops[0]
         let keep = if ping.pdist <= first.pdist {
             feet_apart(ping, first.lat, first.lon) <= START_RADIUS
         } else if kept.len() > 0 {

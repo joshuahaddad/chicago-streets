@@ -2,6 +2,8 @@
 ///
 ///     blood run --release cs.labels_parity.main -- check DIR
 ///     blood run --release cs.labels_parity.main -- time DIR [REPEATS] [EVERY]
+///
+/// `time` replays one run in EVERY (50 when not given) and labels them all.
 namespace cs.labels_parity
 
 pub fn main() -> u8
@@ -212,7 +214,7 @@ fn time(folder: str, repeats: u64, every: u64)
     for i in 0..inputs.runs.len() {
         if i % every == 0 { sample.push(inputs.runs[i].clone()) }
     }
-    let (label, one, whole, threads): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+    let (label, one, threads): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
     for _ in 0..repeats {
         let t = std.perf.now_ns()
         let _ = label_all(inputs).len().black_box()
@@ -221,16 +223,12 @@ fn time(folder: str, repeats: u64, every: u64)
         let _ = replay_each(sample, inputs).black_box()
         one.push(ms_since(t))
         t = std.perf.now_ns()
-        let _ = replay_each(inputs.runs, inputs).black_box()
-        whole.push(ms_since(t))
-        t = std.perf.now_ns()
-        let _ = cs.labels.replay_runs(inputs.runs, inputs.versions, inputs.patterns).len().black_box()
+        let _ = cs.labels.replay_runs(sample, inputs.versions, inputs.patterns).len().black_box()
         threads.push(ms_since(t))
     }
-    let n = inputs.runs.len()
-    say("label $n runs, 1 thread", move label)?
-    say("replay ${sample.len()} runs, 1 thread", move one)?
-    say("replay $n runs, 1 thread", move whole)?
+    let n = sample.len()
+    say("label ${inputs.runs.len()} runs, 1 thread", move label)?
+    say("replay $n runs, 1 thread", move one)?
     say("replay $n runs, ${std.tasks.Tasks.width()} threads", move threads)?
 }
 
