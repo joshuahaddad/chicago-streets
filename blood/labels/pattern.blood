@@ -1,0 +1,83 @@
+namespace cs.labels
+
+/// One version of a pid's pattern: its `first_seen` names it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PatternKey {
+    pub pid: i64
+    pub version: i64
+}
+
+/// One stop of a pattern version, in `seq` order.
+@derive(Eq, Show)
+pub struct Stop {
+    pub seq: i64
+    pub stpid: str
+    pub pdist: f64
+    pub lat: f64
+    pub lon: f64
+}
+
+/// Every stored pattern version's stops. None is empty.
+pub struct Patterns {
+    priv by_key: Map<PatternKey, Vec<Stop>>
+}
+
+pub fn Patterns.new() -> Patterns { Patterns { by_key: Map.new() } }
+
+pub fn Patterns.add(mut p: Patterns, key: PatternKey, move stops: Vec<Stop>) {
+    assert stops.len() > 0
+    p.by_key.insert(key, move stops)
+}
+
+/// The stops of a version, or `.None` when it isn't stored.
+pub fn Patterns.find(p: Patterns, key: PatternKey) -> Option<[Stop]> from { p } {
+    match p.by_key.index_of_opt(key) {
+        .Some(at) => .Some(p.by_key.values_view()[at]),
+        .None => .None,
+    }
+}
+
+/// The stops of a version that is stored; it traps on one that isn't.
+pub fn Patterns.stops(p: Patterns, key: PatternKey) -> [Stop] from { p } {
+    p.by_key.values_view()[p.by_key.index_of_opt(key) ?? std.u64.MAX]
+}
+
+/// One version of a pid's pattern: its first fetch, and the last fetch that still gave the same pattern.
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub first_seen: i64
+    pub last_seen: i64
+}
+
+/// Each pid's versions, in `first_seen` order.
+pub struct Versions {
+    priv by_pid: Map<i64, Vec<Version>>
+}
+
+pub fn Versions.new() -> Versions { Versions { by_pid: Map.new() } }
+
+pub fn Versions.add(mut v: Versions, pid: i64, version: Version) {
+    if v.of(pid) is .Some(known) { assert known[known.len() - 1].first_seen < version.first_seen }
+    v.by_pid.push_entry(pid, version)
+}
+
+pub fn Versions.of(v: Versions, pid: i64) -> Option<[Version]> from { v } {
+    match v.by_pid.index_of_opt(pid) {
+        .Some(at) => .Some(v.by_pid.values_view()[at]),
+        .None => .None,
+    }
+}
+
+/// The `first_seen` of the version a ping at `tmstmp` is on, as known at `at`, or `.None` when it has none.
+///
+/// Only versions fetched by `at` are read, and the ping is on the newest of them fetched at or before `tmstmp`.
+/// If a later one was also fetched by `at` and the ping is after this one's `last_seen`, the pattern changed
+/// somewhere between the two fetches and the ping has no version. Until that later fetch nothing shows a change,
+/// so `last_seen` isn't read: at `at` it was still moving.
+pub fn version_at(tmstmp: i64, versions: [Version], at: i64) -> Option<i64> {
+    let known = versions.partition_point { v => v.first_seen <= at }
+    let begun = versions[..known].partition_point { v => v.first_seen <= tmstmp }
+    if begun == 0 { return .None }
+    let version = versions[begun - 1]
+    if begun < known && tmstmp > version.last_seen { .None } else { .Some(version.first_seen) }
+}

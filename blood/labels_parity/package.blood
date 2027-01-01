@@ -1,0 +1,9 @@
+Package {
+    name: "cs.labels_parity"
+    entry: "cs.labels_parity.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "cs.labels" }
+        Dep { name: "arrow", source: .Blood }
+    ]
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "ml/frame", "ml/pipeline", "ml/datasets", "ml/features", "ml/evaluation", "ml/parity", "lab/kernels", "lab/timing", "lab/train", "lab/types", "lab/ffi", "lab/accel"]
+    members: ["core", "labels", "labels_parity", "ml/frame", "ml/pipeline", "ml/datasets", "ml/features", "ml/evaluation", "ml/parity", "lab/kernels", "lab/timing", "lab/train", "lab/types", "lab/ffi", "lab/accel"]
     toolchain: "0.0.30"
 }

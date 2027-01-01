@@ -1,0 +1,247 @@
+/// Compares `cs.labels` with the Python labeller, value for value and bit for bit, and times it.
+///
+///     blood run --release cs.labels_parity.main -- check DIR
+///     blood run --release cs.labels_parity.main -- time DIR [REPEATS] [EVERY]
+///
+/// `time` replays one run in EVERY (50 when not given) and labels them all.
+namespace cs.labels_parity
+
+pub fn main() -> u8
+    fails {
+        std.sys.IoError, arrow.Error, NotOneBatch, std.NotFound, std.Malformed, std.Overflow, cs.labels.BodyUnreadable
+    }
+{
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: (check | time) DIR [REPEATS] [EVERY]")
+            return 2
+        }
+        if args[0] == "check" { return if check(args[1])? { 0 } else { 1 } }
+        let repeats = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 5 }
+        let every = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 50 }
+        time(args[1], repeats, every)?
+        0
+    }
+}
+
+/// Rows compared, and how they differed.
+struct Tally {
+    name: str
+    rows: u64 = 0
+    values: u64 = 0
+    wrong: u64 = 0
+    first: Vec<str> = []
+}
+
+fn Tally.same(mut t: Tally, row: u64, column: str, got: Option<i64>, want: arrow.PrimitiveView) {
+    t.values += 1
+    let expected: Option<i64> = if want.is_valid(row) { .Some(want.i64_at(row)) } else { .None }
+    if got != expected { t.differs("row $row $column: got $got, want $expected") }
+}
+
+/// Equal as bits, so 0.0 and -0.0 differ.
+fn Tally.same_float(mut t: Tally, row: u64, column: str, got: Option<f64>, want: arrow.PrimitiveView) {
+    t.values += 1
+    let expected: Option<f64> = if want.is_valid(row) { .Some(want.f64_at(row)) } else { .None }
+    let equal = match got {
+        .Some(g) => expected is .Some(e) && g.to_bits() == e.to_bits(),
+        .None => expected is .None,
+    }
+    if !equal { t.differs("row $row $column: got $got, want $expected") }
+}
+
+fn Tally.same_text(mut t: Tally, row: u64, column: str, got: str, want: arrow.BinaryView) {
+    t.values += 1
+    if !std.bytes.of_str(got).view_of().eq(want.bytes_at(row)) { t.differs("row $row $column: got $got") }
+}
+
+fn Tally.differs(mut t: Tally, move what: str) {
+    t.wrong += 1
+    if t.first.len() < 5 { t.first.push(move what) }
+}
+
+fn Tally.report(t: Tally, want_rows: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${t.name}: ${t.rows} rows, Python $want_rows; ${t.values} values, ${t.wrong} differ\n")?
+    for what in t.first { std.sys.Stdio.write_out("  $what\n")? }
+    t.rows == want_rows && t.wrong == 0
+}
+
+/// The columns an event has in both of Python's files.
+struct EventColumns {
+    pid: arrow.PrimitiveView
+    version: arrow.PrimitiveView
+    seq: arrow.PrimitiveView
+    arrived_at: arrow.PrimitiveView
+    departed_at: arrow.PrimitiveView
+    bracket_s: arrow.PrimitiveView
+}
+
+fn event_columns(t: Table) -> EventColumns from { t } fails { arrow.Error, std.NotFound } {
+    EventColumns {
+        pid: t.numbers("pid")?,
+        version: t.numbers("version")?,
+        seq: t.numbers("seq")?,
+        arrived_at: t.numbers("arrived_at")?,
+        departed_at: t.numbers("departed_at")?,
+        bracket_s: t.numbers("bracket_s")?,
+    }
+}
+
+fn Tally.same_event(mut t: Tally, row: u64, got: Option<cs.labels.StopEvent>, want: EventColumns) {
+    if got is .Some(e) {
+        t.same(row, "pid", .Some(e.key.pid), want.pid)
+        t.same(row, "version", .Some(e.key.version), want.version)
+        t.same(row, "seq", .Some(e.seq), want.seq)
+        t.same(row, "arrived_at", e.arrived_at, want.arrived_at)
+        t.same(row, "departed_at", .Some(e.departed_at), want.departed_at)
+        t.same_float(row, "bracket_s", .Some(cs.labels.seconds(e.bracket)), want.bracket_s)
+    } else {
+        t.same(row, "pid", .None, want.pid)
+        t.same(row, "departed_at", .None, want.departed_at)
+    }
+}
+
+/// Every run labelled from all it ever reported.
+fn label_all(inputs: Inputs) -> Vec<Vec<cs.labels.StopEvent>> {
+    let all: Vec<Vec<cs.labels.StopEvent>> = Vec.with_capacity(inputs.runs.len())
+    for run in inputs.runs {
+        all.push(cs.labels.known_events(run.pings, inputs.versions, inputs.patterns, std.i64.MAX))
+    }
+    all
+}
+
+fn check_labels(inputs: Inputs, t: Table) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError, arrow.Error, std.NotFound }
+{
+    let tally = Tally { name: "labels" }
+    let (run, stpid, visit) = (t.numbers("run")?, t.text("stpid")?, t.numbers("visit")?)
+    let want = event_columns(t)?
+    let labels = label_all(inputs)
+    for r in 0..labels.len() {
+        for e in labels[r] {
+            let row = tally.rows
+            tally.rows += 1
+            if row >= t.len() { continue }
+            tally.same(row, "run", .Some(r.to_i64()), run)
+            tally.same_text(row, "stpid", e.stpid, stpid)
+            tally.same(row, "visit", .Some(e.visit.to_i64()), visit)
+            tally.same_event(row, .Some(e.clone()), want)
+        }
+    }
+    tally.report(t.len())?
+}
+
+fn check_rows(inputs: Inputs, t: Table) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, arrow.Error, std.NotFound, cs.labels.BodyUnreadable }
+{
+    let rows = provide { cs.labels.Bodies.Memory(inputs.held) } {
+        cs.labels.day_rows(0, inputs.runs, inputs.versions, inputs.patterns, inputs.fetches)?
+    }
+    let tally = Tally { name: "departure_seen" }
+    let (run, stpid, visit) = (t.numbers("run")?, t.text("stpid")?, t.numbers("visit")?)
+    let (known_at, gap, backfilled) = (t.numbers("known_at")?, t.numbers("gap_s")?, t.numbers("backfilled")?)
+    let want = event_columns(t)?
+    for r in rows {
+        let row = tally.rows
+        tally.rows += 1
+        if row >= t.len() { continue }
+        let from = inputs.runs[run.i64_at(row).to_u64()]
+        tally.values += 1
+        if r.vid != from.vid || r.stst != from.stst { tally.differs("row $row is of run ${r.vid} ${r.stst}") }
+        tally.same_text(row, "stpid", r.stpid, stpid)
+        tally.same(row, "visit", .Some(r.visit.to_i64()), visit)
+        tally.same(row, "known_at", .Some(r.known_at), known_at)
+        if r.values is .Some(d) {
+            tally.same_event(row, .Some(d.event.clone()), want)
+            let gap_s: Option<f64> = if d.pattern_gap is .Some(us) { .Some(cs.labels.seconds(us)) } else { .None }
+            tally.same_float(row, "gap_s", gap_s, gap)
+            tally.same(row, "backfilled", .Some(if d.pattern_backfilled { 1 } else { 0 }), backfilled)
+        } else {
+            tally.same_event(row, .None, want)
+            tally.same(row, "backfilled", .None, backfilled)
+        }
+    }
+    tally.report(t.len())?
+}
+
+/// `feet_apart` from every ping to its pid's first stored stop. Nothing stores it: it's only compared with a
+/// threshold, so this reports how far Python's cosine and hypot are from Blood's.
+fn compare_feet(inputs: Inputs, t: Table)
+    needs { std.sys.Stdio } fails { std.sys.IoError, arrow.Error, std.NotFound }
+{
+    let want = t.numbers("feet")?
+    let (row, compared, unequal, worst): (u64, u64, u64, f64) = (0, 0, 0, 0.0)
+    for run in inputs.runs {
+        for p in run.pings {
+            if inputs.versions.of(p.pid) is .Some(own) {
+                let key = cs.labels.PatternKey { pid: p.pid, version: own[0].first_seen }
+                let stop = inputs.patterns.stops(key)[0]
+                let here = cs.labels.Ping { tmstmp: p.tmstmp, key, pdist: p.pdist, lat: p.lat, lon: p.lon }
+                let feet = cs.labels.feet_apart(here, stop.lat, stop.lon)
+                compared += 1
+                if feet.to_bits() != want.f64_at(row).to_bits() {
+                    unequal += 1
+                    worst = std.num.max(worst, (feet - want.f64_at(row)).abs())
+                }
+            }
+            row += 1
+        }
+    }
+    std.sys.Stdio.write_out("feet_apart: $compared compared, $unequal not bit-equal, by at most $worst ft\n")?
+}
+
+fn check(folder: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, arrow.Error, NotOneBatch, std.NotFound, std.Malformed, cs.labels.BodyUnreadable }
+{
+    let inputs = Inputs.read(folder)?
+    let labels = check_labels(inputs, Table.read("$folder/labels.arrow")?)?
+    let rows = check_rows(inputs, Table.read("$folder/seen.arrow")?)?
+    compare_feet(inputs, Table.read("$folder/feet.arrow")?)?
+    labels && rows
+}
+
+fn time(folder: str, repeats: u64, every: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, arrow.Error, NotOneBatch, std.NotFound, std.Malformed }
+{
+    let started = std.perf.now_ns()
+    let inputs = Inputs.read(folder)?
+    std.sys.Stdio.write_out("read: ${ms_since(started)} ms\n")?
+    let sample: Vec<cs.labels.Run> = []
+    for i in 0..inputs.runs.len() {
+        if i % every == 0 { sample.push(inputs.runs[i].clone()) }
+    }
+    let (label, one, threads): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for _ in 0..repeats {
+        let t = std.perf.now_ns()
+        let _ = label_all(inputs).len().black_box()
+        label.push(ms_since(t))
+        t = std.perf.now_ns()
+        let _ = replay_each(sample, inputs).black_box()
+        one.push(ms_since(t))
+        t = std.perf.now_ns()
+        let _ = cs.labels.replay_runs(sample, inputs.versions, inputs.patterns).len().black_box()
+        threads.push(ms_since(t))
+    }
+    let n = sample.len()
+    say("label ${inputs.runs.len()} runs, 1 thread", move label)?
+    say("replay $n runs, 1 thread", move one)?
+    say("replay $n runs, ${std.tasks.Tasks.width()} threads", move threads)?
+}
+
+fn replay_each(runs: [cs.labels.Run], inputs: Inputs) -> u64 {
+    let rows: u64 = 0
+    for run in runs { rows += cs.labels.replay(run.pings, inputs.versions, inputs.patterns).len() }
+    rows
+}
+
+fn ms_since(started: u64) -> u64 { (std.perf.now_ns() - started) / 1000000 }
+
+fn say(what: str, move ms: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    ms.sort()
+    let n = ms.len()
+    std.sys.Stdio.write_out("$what: median ${ms[n / 2]} ms, ${ms[0]} to ${ms[n - 1]}, n=$n\n")?
+}

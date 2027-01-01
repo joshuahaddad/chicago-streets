@@ -1,0 +1,90 @@
+/// When each pid was fetched successfully: the request got no error and its body holds the pid's pattern.
+namespace cs.labels
+
+/// The watcher's first sweep, 2026-12-15 02:20 UTC. A stop event before it, or before its pid's first successful
+/// fetch, is backfilled.
+pub const WATCHER_FIRST_SWEEP: i64 = 20802 * cs.core.DAY + 2 * cs.core.HOUR + 20 * cs.core.MINUTE
+
+/// One getpatterns request, as `request_log` and `raw_body` key it.
+@derive(Eq, Hash, Show)
+pub struct Request {
+    pub poll_id: str
+    pub number: i64
+}
+
+/// A request's body can't be read.
+@derive(Show)
+pub struct BodyUnreadable { pub reason: str }
+
+/// What getpatterns responses held. A body that is missing or doesn't parse holds no pattern.
+pub service Bodies {
+    fn holds(request: Request, pid: i64) -> bool fails { BodyUnreadable };
+}
+
+/// The pids each request's body holds, already parsed.
+pub layer Bodies.Memory(held: view Map<Request, Vec<i64>>): Bodies {
+    fn holds(request: Request, pid: i64) -> bool {
+        if held.get_view(request) is .Some(pids) { pids.contains(pid) } else { false }
+    }
+}
+
+struct Asked {
+    at: i64
+    request: Request
+}
+
+/// Every getpatterns request without an error, by the pids it asked for.
+pub struct PatternFetches {
+    priv by_pid: Map<i64, Vec<Asked>>
+}
+
+pub fn PatternFetches.new() -> PatternFetches { PatternFetches { by_pid: Map.new() } }
+
+/// Add a request that started at `at` and got no error. Requests come in the order they started.
+pub fn PatternFetches.add(mut f: PatternFetches, at: i64, request: Request, asked: Set<i64>) {
+    for pid in asked.items_view() {
+        if f.by_pid.get_view(pid) is .Some(before) { assert before[before.len() - 1].at <= at }
+        f.by_pid.push_entry(pid, Asked { at, request: request.clone() })
+    }
+}
+
+/// The pid's last successful fetch at or before `at`.
+pub fn PatternFetches.last_at_or_before(f: PatternFetches, pid: i64, at: i64) -> Option<i64>
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(asked) = f.by_pid.get_view(pid) else { return .None }
+    let i = asked.view_of().partition_point { a => a.at <= at }
+    while i > 0 {
+        i -= 1
+        if Bodies.holds(asked[i].request, pid)? { return .Some(asked[i].at) }
+    }
+    .None
+}
+
+/// The pid's first successful fetch after `at`.
+pub fn PatternFetches.first_after(f: PatternFetches, pid: i64, at: i64) -> Option<i64>
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(asked) = f.by_pid.get_view(pid) else { return .None }
+    for i in asked.view_of().partition_point({ a => a.at <= at })..asked.len() {
+        if Bodies.holds(asked[i].request, pid)? { return .Some(asked[i].at) }
+    }
+    .None
+}
+
+/// The time between the successful fetches around `at`, or `.None` when the pid has none before it or none after.
+pub fn PatternFetches.pattern_gap(f: PatternFetches, pid: i64, at: i64) -> Option<i64>
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(before) = f.last_at_or_before(pid, at)? else { return .None }
+    let .Some(after) = f.first_after(pid, at)? else { return .None }
+    .Some(after - before)
+}
+
+/// True when `at` is before the later of the pid's first successful fetch and the watcher's first sweep.
+pub fn PatternFetches.backfilled(f: PatternFetches, pid: i64, at: i64) -> bool
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(first) = f.first_after(pid, std.i64.MIN)? else { return true }
+    at < std.num.max(first, WATCHER_FIRST_SWEEP)
+}

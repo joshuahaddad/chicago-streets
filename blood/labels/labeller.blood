@@ -1,0 +1,266 @@
+/// Stop departures from positions. A run is (`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't
+/// where their `pdist` says (`placed`), starts the trip at the later of `trip_start` and `first_stop_start`,
+/// cleans the rest (`clean`), and interpolates each stop's times on distance.
+namespace cs.labels
+
+/// A ping that implies more than this from the last kept ping is dropped: 70 mph in feet a second.
+pub const MAX_SPEED: f64 = 70.0 * 5280.0 / 3600.0
+/// Feet in a degree of latitude.
+pub const FEET_PER_DEGREE: f64 = 364000.0
+/// A ping at or before a pattern's first stop and farther than this from it, in feet, isn't at the trip's start.
+pub const START_RADIUS: f64 = 1500.0
+/// What makes a ping stale (see `is_stale`). Measured on 2026-12-10 and 12-14.
+pub const STALE_GAP: i64 = 120 * cs.core.SECOND
+pub const STALE_PDIST: f64 = 50.0
+pub const STALE_DISTANCE: f64 = 1500.0
+
+const RADIANS_PER_DEGREE: f64 = 3.141592653589793 / 180.0
+
+/// One position of a run: when, on which pattern version, how far along, where.
+@derive(Copy, Eq, Show)
+pub struct Ping {
+    pub tmstmp: i64
+    pub key: PatternKey
+    pub pdist: f64
+    pub lat: f64
+    pub lon: f64
+}
+
+/// One bus departing one stop on its run, from its pings alone. `bracket` is the time between the two pings the
+/// departure lies between.
+@derive(Eq, Show)
+pub struct StopEvent {
+    pub key: PatternKey
+    pub seq: i64
+    pub stpid: str
+    pub visit: u64
+    pub arrived_at: Option<i64>
+    pub departed_at: i64
+    pub bracket: i64
+}
+
+/// A ping cleaning kept: its time, and its distance along the run in feet.
+@derive(Copy)
+pub struct Kept {
+    pub tmstmp: i64
+    pub along: f64
+}
+
+/// A stretch of a run on one pattern version: its stops `first` to `end` (exclusive), placed at `offset` + pdist.
+@derive(Copy)
+pub struct Segment {
+    pub key: PatternKey
+    pub offset: f64
+    pub first: u64
+    pub end: u64
+}
+
+/// Kept pings whose distances run on from one to the next, and the pattern segments they cover, in order.
+pub struct Track {
+    pub kept: Vec<Kept>
+    pub segments: Vec<Segment>
+}
+
+/// True when a ping at `along` feet, `tmstmp`, neither goes back past `last` nor implies more than 70 mph.
+pub fn keeps(last: Kept, tmstmp: i64, along: f64) -> bool {
+    along >= last.along && (along - last.along) / seconds(tmstmp - last.tmstmp) <= MAX_SPEED
+}
+
+/// True when `ping` is at most 70 mph on from `previous`, both on one pattern version and `ping` not behind.
+fn within_speed(previous: Ping, ping: Ping) -> bool {
+    keeps(Kept { tmstmp: previous.tmstmp, along: previous.pdist }, ping.tmstmp, ping.pdist)
+}
+
+/// The distance in feet from a ping to a point, flat: the points are at most a few miles apart.
+pub fn feet_apart(a: Ping, lat: f64, lon: f64) -> f64 {
+    let north = (lat - a.lat) * FEET_PER_DEGREE
+    let east = (lon - a.lon) * FEET_PER_DEGREE * (a.lat * RADIANS_PER_DEGREE).cos()
+    north.hypot(east)
+}
+
+/// True when `ping`, on `last`'s pattern version, has `last`'s pdist but has moved away from it.
+fn is_stale(last: Ping, ping: Ping) -> bool {
+    ping.key == last.key
+        && (ping.pdist - last.pdist).abs() <= STALE_PDIST
+        && feet_apart(ping, last.lat, last.lon) > STALE_DISTANCE
+}
+
+/// A run's pings that are where their `pdist` says, on stored pattern versions.
+///
+/// At or before the first stop, a ping must be within `START_RADIUS` of it: CTA holds `pdist` at 0 wherever the
+/// bus is before its route. Past it, a stale ping after `STALE_GAP` is set aside. The pings after it are judged
+/// against the same last kept ping, so frozen pings that follow are set aside too.
+pub fn placed(pings: [Ping], patterns: Patterns) -> Vec<Ping> {
+    let kept: Vec<Ping> = Vec.with_capacity(pings.len())
+    for ping in pings {
+        let .Some(stops) = patterns.find(ping.key) else { continue }
+        let first = stops[0]
+        let keep = if ping.pdist <= first.pdist {
+            feet_apart(ping, first.lat, first.lon) <= START_RADIUS
+        } else if kept.len() > 0 {
+            let last = kept[kept.len() - 1]
+            !(ping.tmstmp - last.tmstmp >= STALE_GAP && is_stale(last, ping))
+        } else {
+            true
+        }
+        if keep { kept.push(ping) }
+    }
+    kept
+}
+
+/// The index of the run's last ping at or before its first stop, before it first goes past its second stop, on
+/// its first pattern version; 0 when it has none. A bus that creeps forward at the terminal hasn't left.
+fn first_stop_start(pings: [Ping], patterns: Patterns) -> u64 {
+    if pings.len() == 0 { return 0 }
+    let key = pings[0].key
+    let stops = patterns.stops(key)
+    if stops.len() < 2 { return 0 }
+    let last: u64 = 0
+    for i in 0..pings.len() {
+        let ping = pings[i]
+        if ping.key != key { return 0 }
+        if i > 0 && pings[i - 1].pdist <= stops[1].pdist && stops[1].pdist < ping.pdist { return last }
+        if ping.pdist <= stops[0].pdist { last = i }
+    }
+    0
+}
+
+/// The index of the ping before the run's first stop departure, or 0 when it has none.
+///
+/// A departure is a stop at or past one ping and before the next, on one pattern version. A ping more than 70 mph
+/// on is skipped. A bus that drives to its first stop under the trip, `pdist` falling, starts at its last ping
+/// there. A bus that sat at the stop starts at its ping before it got there, so the stop keeps its arrival.
+fn trip_start(pings: [Ping], patterns: Patterns) -> u64 {
+    let last: u64 = 0
+    for i in 1..pings.len() {
+        let previous = pings[last]
+        let ping = pings[i]
+        if ping.key == previous.key && ping.pdist >= previous.pdist {
+            if !within_speed(previous, ping) { continue }
+            for stop in patterns.stops(ping.key) {
+                if previous.pdist <= stop.pdist && stop.pdist < ping.pdist {
+                    return before_arriving(pings, last, stop.pdist)
+                }
+            }
+        }
+        last = i
+    }
+    0
+}
+
+/// From `pings[from]` at `at` feet, back over the pings there to the one before them, if it's short of `at` on the
+/// same pattern version and within 70 mph; `from` when `pings[from]` isn't at `at`.
+fn before_arriving(pings: [Ping], from: u64, at: f64) -> u64 {
+    if pings[from].pdist != at { return from }
+    let i = from
+    while i > 0 && pings[i - 1].key == pings[i].key && pings[i - 1].pdist == at { i -= 1 }
+    if i == 0 { return 0 }
+    let before = pings[i - 1]
+    if before.key == pings[i].key && before.pdist < at && within_speed(before, pings[i]) { i - 1 } else { i }
+}
+
+/// The stop on both patterns between two pings: (its index on `old`, its index on `new`), or `.None`.
+///
+/// It's the first stop on `old`, from `from`, at or past `after` (the last kept ping's pdist on `old`) that is
+/// also on `new` at or before `before` (the next ping's pdist on `new`).
+fn find_join(old: [Stop], new: [Stop], from: u64, after: f64, before: f64) -> Option<(u64, u64)> {
+    for i in from..old.len() {
+        if old[i].pdist < after { continue }
+        for j in 0..new.len() {
+            if new[j].stpid == old[i].stpid && new[j].pdist <= before { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+/// A run's pings, in time order and on stored versions, cleaned into tracks.
+///
+/// A ping is kept when `keeps` says so against the last kept ping. At a change of pattern version, the run joins
+/// at `find_join`'s stop and distance runs on across it; with no such stop, a new track starts.
+pub fn clean(pings: [Ping], patterns: Patterns) -> Vec<Track> {
+    let tracks: Vec<Track> = []
+    for ping in pings {
+        let stops = patterns.stops(ping.key)
+        let fresh = if tracks.len() == 0 {
+            true
+        } else {
+            let at = tracks.len() - 1
+            !extend(mut tracks[at], ping, stops, patterns)
+        }
+        if fresh {
+            tracks.push(Track {
+                kept: [Kept { tmstmp: ping.tmstmp, along: ping.pdist }],
+                segments: [Segment { key: ping.key, offset: 0.0, first: 0, end: stops.len() }],
+            })
+        }
+    }
+    tracks
+}
+
+/// Take `ping` into `track` or drop it; false when no stop joins its pattern version to the track's.
+fn extend(mut track: Track, ping: Ping, stops: [Stop], patterns: Patterns) -> bool {
+    let at = track.segments.len() - 1
+    let segment = track.segments[at]
+    let last = track.kept[track.kept.len() - 1]
+    if ping.key == segment.key {
+        let along = segment.offset + ping.pdist
+        if keeps(last, ping.tmstmp, along) { track.kept.push(Kept { tmstmp: ping.tmstmp, along }) }
+        return true
+    }
+    let old = patterns.stops(segment.key)
+    let .Some((i, j)) = find_join(old, stops, segment.first, last.along - segment.offset, ping.pdist) else {
+        return false
+    }
+    let offset = segment.offset + old[i].pdist - stops[j].pdist
+    let along = offset + ping.pdist
+    if keeps(last, ping.tmstmp, along) {
+        track.segments[at].end = i
+        track.segments.push(Segment { key: ping.key, offset, first: j, end: stops.len() })
+        track.kept.push(Kept { tmstmp: ping.tmstmp, along })
+    }
+    true
+}
+
+/// The time the bus was `along` feet, at constant speed between two kept pings with different distances.
+fn interpolate(before: Kept, after: Kept, along: f64) -> i64 {
+    let share = (along - before.along) / (after.along - before.along)
+    before.tmstmp + scale(share, after.tmstmp - before.tmstmp)
+}
+
+/// The stop events of one run, in the order it walks its stops.
+///
+/// A departure is interpolated between the last kept ping at or before the stop and the next one, an arrival
+/// between the first kept ping at or past it and the one before. A stop with no departure gets no row.
+pub fn label_run(pings: [Ping], patterns: Patterns) -> Vec<StopEvent> {
+    let events: Vec<StopEvent> = []
+    let visits: Map<str, u64> = Map.new()
+    let here = placed(pings, patterns)
+    let start = std.num.max(trip_start(here, patterns), first_stop_start(here, patterns))
+    for track in clean(here[start..], patterns) {
+        let kept = track.kept.view_of()
+        for segment in track.segments {
+            for stop in patterns.stops(segment.key)[segment.first..segment.end] {
+                let visit = (visits.get_cloned(stop.stpid) ?? 0) + 1
+                visits.insert(stop.stpid.clone(), visit)
+                let along = segment.offset + stop.pdist
+                let after = kept.partition_point { k => k.along <= along }
+                if after == 0 || after == kept.len() { continue }
+                let reached = kept.partition_point { k => k.along < along }
+                events.push(StopEvent {
+                    key: segment.key,
+                    seq: stop.seq,
+                    stpid: stop.stpid.clone(),
+                    visit,
+                    arrived_at: if reached == 0 {
+                        .None
+                    } else {
+                        .Some(interpolate(kept[reached - 1], kept[reached], along))
+                    },
+                    departed_at: interpolate(kept[after - 1], kept[after], along),
+                    bracket: kept[after].tmstmp - kept[after - 1].tmstmp,
+                })
+            }
+        }
+    }
+    events
+}

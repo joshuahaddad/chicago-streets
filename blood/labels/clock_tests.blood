@@ -1,0 +1,48 @@
+namespace cs.labels
+
+/// `share * us` rounded half to even in integers alone: `share` is a whole number of 2^-`shift`.
+priv fn scale_exactly(share: f64, us: u64) -> u64 {
+    if share == 0.0 { return 0 }
+    let bits = share.to_bits()
+    let mantissa = (bits & 0xfffffffffffff) | 0x10000000000000
+    let shift = 1075 - (bits >> 52)
+    let product = mantissa.mul_wide(us)
+    if shift >= 128 { return 0 }
+    let whole = if shift >= 64 { product.hi >> (shift - 64) } else { (product.hi << (64 - shift)) | (product.lo >> shift) }
+    let rest_hi = if shift > 64 { product.hi & ((1 << (shift - 64)) - 1) } else { 0 }
+    let rest_lo = if shift >= 64 { product.lo } else { product.lo & ((1 << shift) - 1) }
+    let half_hi: u64 = if shift > 64 { 1 << (shift - 65) } else { 0 }
+    let half_lo: u64 = if shift > 64 { 0 } else { 1 << (shift - 1) }
+    let up = rest_hi > half_hi || (rest_hi == half_hi && rest_lo > half_lo)
+    let tie = rest_hi == half_hi && rest_lo == half_lo
+    if up || (tie && whole % 2 == 1) { whole + 1 } else { whole }
+}
+
+test "a half microsecond rounds to even" {
+    assert scale(0.5, 1) == 0
+    assert scale(0.5, 3) == 2
+    assert scale(0.5, 5) == 2
+    assert scale(0.25, 30000006) == 7500002
+}
+
+test "a product that only looks like a half is rounded from its exact value" {
+    // Each double product ends in exactly .5; the exact one doesn't. The answers are Python's `float * timedelta`.
+    let share: f64 = 0.05870872170780962
+    assert (share * 577090039.0).round_ties_even() == 33880218.0
+    assert scale(share, 577090039) == 33880219
+    assert scale(0.11557528303920836, 1095513151) == 126614243
+    assert scale(0.383986954660695, 2127877501) == 817077201
+    assert scale(0.13309787726180616, 3387541017) == 450874519
+}
+
+test "scale is the exact product rounded half to even" (seed: u64, mut t: std.Tape) {
+    let us = t.uint_span(1, 108000000000)
+    // Any share, or one that puts the product next to a half.
+    let share = if t.bool() {
+        t.pick(1000000007).to_f64() / 1000000007.0
+    } else {
+        (t.pick(us).to_f64() + 0.5) / us.to_f64()
+    }
+    t.assume(share <= 1.0)
+    assert scale(share, us.to_i64()) == scale_exactly(share, us).to_i64()
+}
