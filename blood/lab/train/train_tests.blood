@@ -93,3 +93,30 @@ test "an epoch visits every row once" (seed: u64, mut tape: std.Tape) {
     order.sort()
     assert order == [i.to_u32() for i in 0..n]
 }
+
+test "shards added in order give the same bits on one thread as on many" (seed: u64) {
+    let rows = some_rows(7, 256)
+    let config = Config { hidden: 8, batch: 64, seed }
+    let order = shuffled(256, seed, 0)
+    let alone = Sharded.new(config, 8)
+    let together = Sharded.new(config, 8)
+    for b in 0..4 {
+        let picks = order[b * 64..(b + 1) * 64]
+        let one = provide { std.tasks.Tasks.Deterministic } { alone.step(rows, picks, .InOrder)? }
+        let many = provide { std.tasks.PoolTasks } { together.step(rows, picks, .InOrder)? }
+        assert one.to_bits() == many.to_bits()
+    }
+    assert [x.to_bits() for x in alone.parameters] == [x.to_bits() for x in together.parameters]
+}
+
+test "shards add up to the whole batch's step" (seed: u64) {
+    let rows = some_rows(7, 64)
+    let config = Config { hidden: 8, batch: 64, seed }
+    let order = shuffled(64, seed, 0)
+    let whole = Trainer.new(config)
+    let split = Sharded.new(config, 8)
+    let a = provide { blas.Ref } { whole.step(rows, order)? }
+    let b = provide { std.tasks.PoolTasks } { split.step(rows, order, .InOrder)? }
+    assert (a - b).abs() < 1.0e-12
+    for i in 0..whole.parameters.len() { assert (whole.parameters[i] - split.parameters[i]).abs() < 1.0e-9 }
+}

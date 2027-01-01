@@ -1,0 +1,83 @@
+namespace lab.train
+
+/// One worker's share of a batch, with its own tape and gradient.
+priv struct Shard {
+    priv tape: Tape
+    priv x: Vec<f64>
+    priv y: Vec<f64>
+    priv gradient: Vec<f64>
+    priv loss: f64 = 0.0
+    priv error: Option<blas.Error> = .None
+}
+
+/// `blas.Blas` isn't a `shareable` service, so a worker can't borrow its caller's: this provides its own.
+priv fn Shard.work(mut s: Shard, config: Config, parameters: [f64], rows: Rows, picks: [u32]) {
+    gather(rows, picks, mut s.x, mut s.y)
+    provide { blas.Ref, lab.kernels.Fused } {
+        match try loss_and_gradient(mut s.tape, config, parameters, s.x, s.y, mut s.gradient) {
+            .Ok(loss) => s.loss = loss,
+            .Err(e) => s.error = .Some(e),
+        }
+    }
+}
+
+/// How the shards' gradients become one.
+@derive(Copy, Eq)
+pub enum Reduce {
+    /// Added in the shards' order once all have finished, so threads cannot change a bit.
+    InOrder
+    /// Added as each shard finishes, whatever order that is.
+    AsFinished
+}
+
+/// A trainer that splits each batch into shards and works on them in parallel.
+pub struct Sharded {
+    pub config: Config
+    pub parameters: Vec<f64>
+    priv adam: Adam
+    priv shards: Vec<Shard>
+    priv gradient: Vec<f64>
+}
+
+pub fn Sharded.new(config: Config, shards: u64) -> Sharded requires shards > 0 && config.batch % shards == 0 {
+    let each = config.batch / shards
+    let parts: Vec<Shard> = []
+    for _ in 0..shards {
+        parts.push(Shard {
+            tape: Tape.new(),
+            x: Vec.filled(each * WIDTH, 0.0f64),
+            y: Vec.filled(each, 0.0f64),
+            gradient: Vec.filled(config.parameters(), 0.0f64),
+        })
+    }
+    Sharded {
+        config,
+        parameters: initial(config),
+        adam: Adam.new(config.rate, config.parameters()),
+        shards: move parts,
+        gradient: Vec.filled(config.parameters(), 0.0f64),
+    }
+}
+
+pub fn Sharded.step(mut t: Sharded, rows: Rows, picks: [u32], reduce: Reduce) -> f64
+    needs { std.tasks.Tasks } fails { blas.Error } requires picks.len() == t.config.batch {
+    let each = picks.len() / t.shards.len()
+    let config = t.config
+    let parameters: [f64] = t.parameters
+    let sum = Mutex.new(Vec.filled(config.parameters(), 0.0f64))
+    std.tasks.par_for_chunks_mut(mut t.shards, 1) { i, mut mine =>
+        mine[0].work(config, parameters, rows, picks[i * each..(i + 1) * each])
+        if reduce is .AsFinished { sum.with { mut total => add_into(mine[0].gradient, mut total) } }
+    }
+    t.gradient = Mutex.into_inner(move sum)
+    let loss: f64 = 0.0
+    for s in t.shards {
+        if s.error is .Some(e) { fail e }
+        loss += s.loss
+        if reduce is .InOrder { add_into(s.gradient, mut t.gradient) }
+    }
+    let n = t.shards.len().to_f64()
+    for i in 0..t.gradient.len() { t.gradient[i] /= n }
+    t.adam.step(mut t.parameters, t.gradient)
+    loss / n
+}
