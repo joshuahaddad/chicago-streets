@@ -1,0 +1,179 @@
+/// Runs the Blood side of the parity check, one command at a time. `compare.py` runs it and Python's side.
+///
+///     load ZIP PUBLISHED_AT FETCHED_AT    loads the zip, and prints how long each part took
+///     scan ZIP                            reads every field of the zip as its column's type, without Postgres
+///     answer QUESTIONS                    prints the answer to each line of a file of questions
+///
+/// Times are microseconds since the epoch and dates days since it. The database is the one `DATABASE_URL` names.
+namespace cs.parity.gtfs
+
+/// A command line, or a line of questions, that makes no sense.
+@derive(Show)
+struct Usage { what: str }
+
+fn arg(i: u64) -> str needs { std.sys.Env } fails { Usage } {
+    let .Some(text) = std.sys.Env.arg(i) else { fail Usage { what: "argument ${i + 1} is missing" } }
+    text
+}
+
+fn number(text: str) -> i64 fails { Usage } {
+    cs.gtfs.parse_int(text) catch { _ => fail Usage { what: "$text isn't a number" } }
+}
+
+fn open() -> cs.database.Conn needs { cs.database.Live, std.sys.Env } fails { Usage, cs.database.Error } {
+    let .Some(url) = std.sys.Env.var(cs.database.URL_VARIABLE) else { fail Usage { what: "DATABASE_URL isn't set" } }
+    cs.database.connect(cs.database.Url.new(move url))?
+}
+
+fn since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
+/// Reads a field as its column's type, and returns something of its value so that the work can't be dropped.
+fn convert(kind: cs.gtfs.Kind, field: [u8]) -> u64 fails { cs.gtfs.FieldError } {
+    if field.len() == 0 { return 1 }
+    match kind {
+        .Text => field.len()
+        .Smallint => if cs.gtfs.parse_smallint(field)? == 0 { 1 } else { 2 }
+        .Integer => if cs.gtfs.parse_integer(field)? == 0 { 1 } else { 2 }
+        .Double => cs.gtfs.parse_double(field)?.to_bits() & 3
+        .Date => if cs.gtfs.parse_date(field)? == 0 { 1 } else { 2 }
+        .Time => if cs.gtfs.parse_stored_time(field)? == 0 { 1 } else { 2 }
+    }
+}
+
+fn scan(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { cs.gtfs.FeedError, std.sys.IoError } {
+    let zipped = std.sys.Fs.read(path)?
+    let started = std.sys.Clock.now()
+    let feed = cs.gtfs.Feed.read(path, zipped)?
+    let read_ms = since(started)
+    started = std.sys.Clock.now()
+    let rows: u64 = 0
+    for file in cs.gtfs.FILES {
+        let r = feed.rows(file)?
+        while r.next()? { rows += 1 }
+    }
+    let split_ms = since(started)
+    started = std.sys.Clock.now()
+    let sum: u64 = 0
+    for file in cs.gtfs.FILES {
+        let r = feed.rows(file)?
+        while r.next()? {
+            for i in 0..r.columns.len() {
+                let kind = r.columns[i].kind
+                sum += convert(kind, r.field(i)) catch { e => fail r.refuse(i, e) }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("rows=$rows check=$sum read_ms=$read_ms split_ms=$split_ms split_and_convert_ms=${since(started)}\n")?
+}
+
+fn load(path: str, published_at: i64, fetched_at: i64)
+    needs { cs.database.Live, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Usage, cs.database.Error, cs.gtfs.FeedError, std.sys.IoError } {
+    let c = open()?
+    defer c.close()
+    let started = std.sys.Clock.now()
+    let feed = cs.gtfs.Feed.read(path, std.sys.Fs.read(path)?)?
+    let read_ms = since(started)
+    started = std.sys.Clock.now()
+    let result = cs.gtfs.load_feed(mut c, feed, .Some(published_at), fetched_at)?
+    std.sys.Stdio.write_out("feed=${result.feed_id} loaded=${result.loaded} read_ms=$read_ms load_ms=${since(started)}\n")?
+}
+
+/// Puts one line to `out` for each answer. A question is a word and its tab-separated values.
+fn answer(
+    mut c: cs.database.Conn, question: [str], mut out: str,
+) needs { cs.database.Live } fails { Usage, cs.database.Error } {
+    match question[0] {
+        // starts FEED DATE
+        "starts" => {
+            let date = number(question[2])?
+            for t in cs.gtfs.trip_starts(mut c, question[1], date)?.all() {
+                out.push("start\t$date\t${t.route_id}\t${t.start}\t${t.trip_id}\t${t.shape_id ?? "-"}\n")
+            }
+        }
+        // picks FEED DATE RT STST PID RT STST PID ..
+        "picks" => {
+            let date = number(question[2])?
+            let runs: Vec<cs.gtfs.Run> = []
+            let at: u64 = 3
+            while at + 2 < question.len() {
+                runs.push(cs.gtfs.Run {
+                    rt: question[at].clone(), stst: number(question[at + 1])?, pid: number(question[at + 2])?,
+                })
+                at += 3
+            }
+            let starts = cs.gtfs.trip_starts(mut c, question[1], date)?
+            let next_starts = cs.gtfs.trip_starts(mut c, question[1], date + 1)?
+            let trips = cs.gtfs.pick_trips(runs, starts, next_starts)
+            for i in 0..runs.len() {
+                out.push("pick\t$date\t${runs[i].rt}\t${runs[i].stst}\t${runs[i].pid}\t")
+                if trips[i] is .Some(trip) { out.push(trip) } else { out.push("-") }
+                out.push("\n")
+            }
+        }
+        // routes DATE OBSERVED_AT
+        "routes" => for r in cs.gtfs.bus_routes(mut c, number(question[1])?, number(question[2])?)? {
+            out.push("route\t${question[1]}\t${r.route_id}\t${r.trips}\n")
+        }
+        // next AFTER ROUTE ..
+        "next" => {
+            let found = cs.gtfs.next_departure(mut c, question[2..], number(question[1])?)?
+            out.push("next\t${question[1]}\t${question[2]}\t${found ?? -1}\n")
+        }
+        // day DATE
+        "day" => {
+            let built = cs.gtfs.rebuild_day(mut c, number(question[1])?)?
+            out.push("day\t${question[1]}\t${built.runs}\t${built.rows}\n")
+        }
+        // field KIND TEXT
+        "field" => {
+            let read: Option<str> = try {
+                match question[1] {
+                    "int" => "${cs.gtfs.parse_int(question[2])?}"
+                    "float" => "${cs.gtfs.parse_double(question[2])?.to_bits()}"
+                    "date" => "${cs.gtfs.parse_date(question[2])?}"
+                    _ => "${cs.gtfs.parse_time(question[2])?}"
+                }
+            }
+            out.push("field\t${question[1]}\t${question[2]}\t")
+            if read is .Some(value) { out.push(value) } else { out.push("refused") }
+            out.push("\n")
+        }
+        _ => fail Usage { what: "no question is called ${question[0]}" }
+    }
+}
+
+fn run() needs { cs.database.Live, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Usage, cs.database.Error, cs.gtfs.FeedError, std.sys.IoError, std.Malformed } {
+    match arg(0)? {
+        "load" => load(arg(1)?, number(arg(2)?)?, number(arg(3)?)?)?
+        "scan" => scan(arg(1)?)?
+        "answer" => {
+            let c = open()?
+            defer c.close()
+            let out = ""
+            for line in std.sys.Fs.read_text(arg(1)?)?.lines() {
+                let question: Vec<str> = []
+                for value in line.split("\t") { question.push(value.clone()) }
+                answer(mut c, question, mut out)?
+            }
+            std.sys.Stdio.write_out(out)?
+        }
+        other => fail Usage { what: "no command is called $other" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { cs.database.Crypto, std.sys.Host } {
+        try { run()?; 0 } catch {
+            Usage { what } => { std.sys.Stdio.eprintln("parity: $what"); 1 }
+            cs.gtfs.FeedError { file, line, problem } => {
+                std.sys.Stdio.eprintln("parity: ${cs.gtfs.FeedError { file, line, problem }}"); 1
+            }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity: $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("parity: not UTF-8 at $at"); 1 }
+            e => { std.sys.Stdio.eprintln("parity: Postgres failed: $e"); 1 }
+        }
+    }
+}

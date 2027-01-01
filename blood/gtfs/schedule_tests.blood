@@ -1,0 +1,266 @@
+namespace cs.gtfs
+
+// The sample feed, plus X9: a weekday rush-hour route on its own service (no 26 Nov removal, no 2 Jan addition), and a rail
+// route the poller must not get. Route 22 runs at 08:15 and 25:20 on service 68201.
+fn with_x9() -> Vec<(str, str)> {
+    [
+        ("routes.txt", "${SAMPLE_ROUTES}50066,X9,X9,Ashland Express,3,,,\n50066,Red,,Red Line,1,,,\n"),
+        ("calendar.txt", "${SAMPLE_CALENDAR}68202,1,1,1,1,1,0,0,20261029,20261231\n"),
+        ("trips.txt", "${SAMPLE_TRIPS}X9,68202,6820000091,0,,,North,1,91
+X9,68202,6820000092,1,,,South,1,92
+Red,68201,6820000099,0,,,North,1,99
+"),
+        ("stop_times.txt", "${SAMPLE_STOP_TIMES}6820000091,07:00:00,07:00:00,1001,1,,0,0
+6820000091,07:30:00,07:30:00,1002,2,,0,9000
+6820000092,17:00:00,17:00:00,1002,1,,0,0
+6820000092,17:30:00,17:30:00,1001,2,,0,9000
+6820000099,06:00:00,06:00:00,1001,1,,0,0
+"),
+    ]
+}
+
+const CALENDAR_HEADER: str =
+    "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+const NO_EXCEPTIONS: str = "service_id,date,exception_type\n"
+
+/// Route 22 with a third trip that starts at 08:15 like 6820000001, on another pattern: a tie only the pid breaks.
+fn tied(trips: str = "", stop_times: str = "") -> Vec<(str, str)> {
+    [
+        ("trips.txt", "${SAMPLE_TRIPS}22,68201,6820000003,1,682000000702,68205433,South,1,3\n$trips"),
+        ("stop_times.txt", "${SAMPLE_STOP_TIMES}6820000003,08:15:00,08:15:00,1002,1,Harrison,0,0\n$stop_times"),
+    ]
+}
+
+/// 20 November 2026.
+const FRIDAY: i64 = 20777
+
+@tag("postgres")
+test "the feed in force is the newest fetched by then that covers the date" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            assert feed_in_force(mut c, utc(2026, 11, 20, 12), FRIDAY)? is .None
+            // Feed A, fetched 11 Nov, covers 29 Oct to 2 Jan. Feed B, fetched 20 Nov, covers 15 Nov to 28 Feb.
+            let a = load(mut c, [], utc(2026, 11, 11, 9))?.feed_id
+            let other = [
+                ("calendar.txt", "${CALENDAR_HEADER}68301,1,1,1,1,1,0,0,20261115,20270228\n"),
+                ("calendar_dates.txt", NO_EXCEPTIONS),
+            ]
+            let b = load(mut c, other, utc(2026, 11, 20, 9))?.feed_id
+            let cases: [(i64, (i64, i64, i64), Option<str>); 7] = [
+                (utc(2026, 11, 10, 12), (2026, 11, 10), .None),
+                (utc(2026, 11, 15, 12), (2026, 11, 15), .Some(a.clone())),
+                (utc(2026, 11, 20, 8, 59), (2026, 11, 20), .Some(a.clone())),
+                (utc(2026, 11, 20, 9), (2026, 11, 20), .Some(b.clone())),
+                // B is newer but doesn't cover the date.
+                (utc(2026, 11, 21, 12), (2026, 11, 1), .Some(a.clone())),
+                (utc(2027, 1, 10, 12), (2027, 1, 10), .Some(b.clone())),
+                (utc(2027, 3, 5, 12), (2027, 3, 5), .None),
+            ]
+            for (observed_at, (year, month, day), expected) in cases {
+                assert feed_in_force(mut c, observed_at, cs.core.days_from_civil(year, month, day))? == expected
+            }
+        }?
+    }
+}
+
+@tag("postgres")
+test "the next departure is the earliest trip start at or after a time" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let bus: [str] = ["22"]
+            let express: [str] = ["X9"]
+            let both: [str] = ["22", "X9"]
+            assert next_departure(mut c, bus, local(2026, 11, 20, 10))? is .None
+            let _ = load(mut c, with_x9())?
+            // Tonight past 24:00, and the same trip from after midnight.
+            assert next_departure(mut c, bus, local(2026, 11, 20, 10))? == .Some(local(2026, 11, 21, 1, 20))
+            assert next_departure(mut c, bus, local(2026, 11, 21, 0, 30))? == .Some(local(2026, 11, 21, 1, 20))
+            // The weekend waits for Monday, and a removed date is skipped.
+            assert next_departure(mut c, bus, local(2026, 11, 21, 1, 21))? == .Some(local(2026, 11, 23, 8, 15))
+            assert next_departure(mut c, bus, local(2026, 11, 26, 1, 21))? == .Some(local(2026, 11, 27, 8, 15))
+            // A departure at the time counts, and one a microsecond before it doesn't.
+            let at = local(2026, 11, 20, 8, 15)
+            assert next_departure(mut c, bus, at)? == .Some(at)
+            assert next_departure(mut c, bus, at + 1)? == .Some(local(2026, 11, 21, 1, 20))
+            assert next_departure(mut c, express, local(2026, 11, 25, 12))? == .Some(local(2026, 11, 25, 17))
+            assert next_departure(mut c, both, local(2026, 11, 20, 6))? == .Some(local(2026, 11, 20, 7))
+            assert next_departure(mut c, bus, local(2027, 1, 3, 2))? is .None
+        }?
+    }
+}
+
+@tag("postgres")
+test "the next departure looks seven service days ahead" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            // Service 68201 only on Saturday 2 January: from Christmas Day it is eight days out.
+            let _ = load(mut c, [("calendar.txt", "${CALENDAR_HEADER}68201,0,0,0,0,0,0,0,20261225,20261231\n")])?
+            let bus: [str] = ["22"]
+            assert next_departure(mut c, bus, local(2026, 12, 25, 9))? is .None
+            assert next_departure(mut c, bus, local(2026, 12, 27, 9))? == .Some(local(2027, 1, 2, 8, 15))
+        }?
+    }
+}
+
+@tag("postgres")
+test "each service date uses its own feed in force" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let _ = load(mut c, with_x9())?
+            // Fetched 20 Nov, it covers 23 Nov onwards and moves route 22's first trip to 09:00.
+            let later = [
+                ("calendar.txt", "${CALENDAR_HEADER}68201,1,1,1,1,1,0,0,20261123,20270228\n"),
+                ("calendar_dates.txt", NO_EXCEPTIONS),
+                ("stop_times.txt", SAMPLE_STOP_TIMES.replace("08:15:00", "09:00:00")),
+            ]
+            let _ = load(mut c, later, utc(2026, 11, 20, 9))?
+            let bus: [str] = ["22"]
+            assert next_departure(mut c, bus, local(2026, 11, 21, 12))? == .Some(local(2026, 11, 23, 9))
+        }?
+    }
+}
+
+@tag("postgres")
+test "bus routes are ranked by the day's trips" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let now = local(2026, 11, 20, 12)
+            assert bus_routes(mut c, FRIDAY, now)?.len() == 0
+            let _ = load(mut c, with_x9())?
+            assert bus_routes(mut c, FRIDAY, now)? == [
+                RouteTrips { route_id: "22", trips: 2 }, RouteTrips { route_id: "X9", trips: 2 },
+            ]
+            // Route 22's service is removed on 26 Nov, and added on 2 Jan.
+            assert bus_routes(mut c, cs.core.days_from_civil(2026, 11, 26), now)? == [
+                RouteTrips { route_id: "X9", trips: 2 }, RouteTrips { route_id: "22", trips: 0 },
+            ]
+            assert bus_routes(mut c, cs.core.days_from_civil(2027, 1, 2), now)? == [
+                RouteTrips { route_id: "22", trips: 2 }, RouteTrips { route_id: "X9", trips: 0 },
+            ]
+        }?
+    }
+}
+
+@tag("postgres")
+test "trip starts hold every trip of the date by route and first departure" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let feed = load(mut c, tied())?.feed_id
+            let starts = trip_starts(mut c, feed, FRIDAY)?
+            assert starts.all().len() == 3
+            let first = starts.at("22", 29700)
+            assert first.len() == 2
+            let second: u64 = if first[0].trip_id == "6820000001" { 1 } else { 0 }
+            assert first[1 - second] == trip("22", 29700, "6820000001", "68205432")
+            assert first[second] == trip("22", 29700, "6820000003", "68205433")
+            assert starts.at("22", 91200).len() == 1 && starts.at("22", 91200)[0].trip_id == "6820000002"
+            // calendar_dates removes service 68201 on Thursday 26 November.
+            assert trip_starts(mut c, feed, cs.core.days_from_civil(2026, 11, 26))?.all().len() == 0
+        }?
+    }
+}
+
+/// A trip, with no shape when `shape_id` is empty.
+fn trip(route_id: str, start: i64, trip_id: str, shape_id: str) -> Trip {
+    Trip {
+        route_id: route_id.clone(), start, trip_id: trip_id.clone(),
+        shape_id: if shape_id.len() == 0 { .None } else { .Some(shape_id.clone()) },
+    }
+}
+
+fn run(rt: str, stst: i64, pid: i64) -> Run { Run { rt: rt.clone(), stst, pid } }
+
+test "one candidate is the trip whatever its shape, and among more the pid decides" {
+    let first = trip("22", 0, "t1", "68205432")
+    let second = trip("22", 0, "t2", "68205433")
+    assert pick_trip([], 5432) is .None
+    assert pick_trip([first.clone()], 1) == .Some("t1")
+    assert pick_trip([first.clone(), second.clone()], 5433) == .Some("t2")
+    assert pick_trip([first.clone(), trip("22", 0, "t2", "68305432")], 5432) is .None
+    assert pick_trip([first.clone(), trip("22", 0, "t2", "")], 5432) == .Some("t1")
+    // A six-digit pid breaks no tie.
+    assert pick_trip([first.clone(), second.clone()], 123456) is .None
+    assert pick_trip([first.clone(), second.clone()], 205433) is .None
+    // The pick, the shape's first digits, doesn't matter.
+    assert pick_trip([trip("22", 0, "t1", "68305432"), trip("22", 0, "t2", "68305433")], 5433) == .Some("t2")
+}
+
+test "a run that starts after midnight is found under the next date, unless its own day has the start" {
+    let starts = Starts.new([trip("22", 29700, "t1", "68205432"), trip("22", 91200, "own", "68205432")])
+    let next_starts = Starts.new([
+        trip("22", 2400, "next", "68205432"), trip("22", 4800, "loses", "68205432"),
+        trip("9", 600, "a", "68205432"), trip("9", 600, "b", "68205433"),
+    ])
+    let runs = [
+        run("22", 29700, 5432),
+        run("22", 88800, 5432), // 24:40 is 00:40 on the next date.
+        run("22", 91200, 5432), // Its own day files a 25:20 trip, so the next date's 01:20 is not looked at.
+        run("22", 2400, 5432), // 00:40 on its own day is not the next date's 00:40.
+        run("9", 87000, 5433), // The pid breaks a tie there too.
+    ]
+    assert pick_trips(runs, starts, next_starts) == [.Some("t1"), .Some("next"), .Some("own"), .None, .Some("b")]
+}
+
+/// The trip that a run of route 22 at 30000 on pid 5432 gets.
+fn near(move trips: Vec<Trip>) -> Option<str> {
+    pick_trips([run("22", 30000, 5432)], Starts.new(move trips), Starts.new([]))[0].clone()
+}
+
+test "a run with no trip at its start gets the one trip on its pid that starts just after" {
+    assert near([trip("22", 30060, "t", "68205432")]) == .Some("t")
+    assert near([trip("22", 30000 + NEAR_SECONDS, "t", "68205432")]) == .Some("t")
+    assert near([trip("22", 30001 + NEAR_SECONDS, "t", "68205432")]) is .None
+    assert near([trip("22", 29940, "t", "68205432")]) is .None
+    assert near([trip("22", 30060, "t", "68205433")]) is .None
+    assert near([trip("22", 30060, "t", "")]) is .None
+    assert near([trip("9", 30060, "t", "68205432")]) is .None
+    assert near([trip("22", 30030, "a", "68205432"), trip("22", 30090, "b", "68205432")]) is .None
+    assert near([trip("22", 30030, "a", "68205432"), trip("22", 30090, "b", "68205433")]) == .Some("a")
+    assert near([trip("22", 30060, "a", "68205432"), trip("22", 30060, "b", "68205432")]) is .None
+    // A tie at its start is not tried again near it.
+    let tie: Vec<Trip> = [trip("22", 30000, "a", "68205433"), trip("22", 30000, "b", "68205433"), trip("22", 30060, "t", "68205432")]
+    assert near(tie) is .None
+    // And under the next date.
+    let next = Starts.new([trip("22", 2460, "t", "68205432")])
+    assert pick_trips([run("22", 88800, 5432)], Starts.new([]), next) == [.Some("t")]
+}
+
+/// A few trips of two routes and two patterns, with starts close enough to meet.
+fn draw_trips(mut t: std.Tape, base: i64) -> Vec<Trip> {
+    let trips: Vec<Trip> = []
+    for i in 0..t.pick(7) {
+        let route = if t.bool() { "22" } else { "9" }
+        let shape = ["68205432", "68205433", ""][t.pick(3)].clone()
+        trips.push(trip(route, base + t.int_span(0, 5) * 60, "t$i", shape))
+    }
+    trips
+}
+
+/// `pick` by its three rules read literally, one pass over every trip for each.
+fn pick_slowly(run: Run, starts: [Trip], next_starts: [Trip]) -> Option<str> {
+    let at = Vec.new<Trip>()
+    let near = Vec.new<str>()
+    for offset in 0..NEAR_SECONDS + 1 {
+        let found: Vec<Trip> = []
+        for t in starts { if t.route_id == run.rt && t.start == run.stst + offset { found.push(t.clone()) } }
+        if found.len() == 0 {
+            for t in next_starts { if t.route_id == run.rt && t.start + 86400 == run.stst + offset { found.push(t.clone()) } }
+        }
+        if offset == 0 { at = move found } else {
+            for t in found { if t.shape_id == .Some("6820${run.pid}") { near.push(t.trip_id.clone()) } }
+        }
+    }
+    if at.len() > 0 { return pick_trip(at, run.pid) }
+    if near.len() == 1 { .Some(near[0].clone()) } else { .None }
+}
+
+test "a run's trip is the one its rules give, and no other run changes it" (seed: u64, mut t: std.Tape) {
+    let starts = draw_trips(mut t, 87000)
+    let next_starts = draw_trips(mut t, 600)
+    let runs: Vec<Run> = []
+    for _ in 0..1 + t.pick(5) {
+        runs.push(run(if t.bool() { "22" } else { "9" }, 86880 + t.int_span(0, 8) * 60, t.int_span(5432, 5433)))
+    }
+    let picked = pick_trips(runs, Starts.new(starts.clone()), Starts.new(next_starts.clone()))
+    for i in 0..runs.len() { assert picked[i] == pick_slowly(runs[i], starts, next_starts) }
+}

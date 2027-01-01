@@ -1,0 +1,62 @@
+namespace cs.gtfs
+
+/// A feed that can't be loaded as it is: a file or a value doesn't match what the tables expect. Nothing is loaded.
+@derive(Eq)
+pub struct FeedError {
+    pub file: str
+    /// The line the row at fault ends on, when it is one row.
+    pub line: Option<u64> = .None
+    pub problem: Problem
+}
+
+@derive(Eq)
+pub enum Problem {
+    NotAZip
+    /// A `.txt` file.
+    NoTable
+    NotUtf8
+    Columns { found: Vec<str>, expected: Vec<str> }
+    /// A quote that doesn't close, or text after one that does.
+    Quotes
+    Width { values: u64, columns: u64 }
+    Value { column: str, problem: FieldError }
+    NoServiceDates
+}
+
+impl std.Show for FeedError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.file)
+        if x.line is .Some(line) { s.push(" line $line") }
+        s.push(": ")
+        match x.problem {
+            .NotAZip => s.push("not a zip, or one that can't be read")
+            .NoTable => s.push("no table for this file")
+            .NotUtf8 => s.push("not UTF-8")
+            .Columns { found, expected } => s.push("columns $found differ from $expected")
+            .Quotes => s.push("a malformed quoted value")
+            .Width { values, columns } => s.push("$values values for $columns columns")
+            .Value { column, problem } => s.push("$column: $problem")
+            .NoServiceDates => s.push("the feed covers no service dates")
+        }
+    }
+}
+
+/// The server didn't hand over the feed.
+@derive(Eq)
+pub struct FetchError {
+    /// An error status, or the kind of failure. Never the detail, which can be long.
+    pub cause: str
+}
+
+impl std.Show for FetchError {
+    fn show(x: Self, mut s: str) { s.push("$FEED_URL: ${x.cause}") }
+}
+
+/// A fetched feed that can't be loaded, recorded in `gtfs_feed_refused` so that later fetches skip it. When
+/// `published_at` is `.None` the refusal can't move If-Modified-Since, and the next fetch downloads the feed again.
+pub struct FeedRefused {
+    pub feed_id: str
+    /// The server's Last-Modified, in microseconds since the epoch.
+    pub published_at: Option<i64>
+    pub error: FeedError
+}

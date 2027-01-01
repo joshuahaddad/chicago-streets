@@ -1,0 +1,67 @@
+/// Adding a build of a batch feature's service day to its table.
+namespace cs.database
+
+/// A column of a feature's rows, as the type of its table's column. `.None` is null.
+pub enum Column {
+    Text(Vec<Option<str>>)
+    Integer(Vec<Option<i32>>)
+    Double(Vec<Option<f64>>)
+    /// Days since the epoch.
+    Date(Vec<Option<i64>>)
+    /// Microseconds since the epoch, UTC.
+    Time(Vec<Option<i64>>)
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    match c {
+        .Text(xs) => xs.len()
+        .Integer(xs) => xs.len()
+        .Double(xs) => xs.len()
+        .Date(xs) => xs.len()
+        .Time(xs) => xs.len()
+    }
+}
+
+priv fn Column.write(c: Column, at: u64, mut w: RowWriter) {
+    match c {
+        .Text(xs) => if xs[at] is .Some(x) { w.text(x) } else { w.null() }
+        .Integer(xs) => if xs[at] is .Some(x) { w.integer(x) } else { w.null() }
+        .Double(xs) => if xs[at] is .Some(x) { w.double(x) } else { w.null() }
+        .Date(xs) => if xs[at] is .Some(x) { w.date(x) } else { w.null() }
+        .Time(xs) => if xs[at] is .Some(x) { w.time(x) } else { w.null() }
+    }
+}
+
+/// The column that says when a row became known.
+pub const KNOWN_AT: str = "known_at"
+
+/// Adds a build of a service day beside its earlier ones, and returns how many rows it has. `columns` are the rows, a
+/// name and its values each, all as long. They are known from when they are written, whatever `known_at` came with them.
+pub fn Conn.add_day(mut c: Conn, table: str, columns: [(str, Column)]) -> u64 needs { Live } fails { Error } {
+    let names: Vec<str> = []
+    let kept: Vec<u64> = []
+    for i in 0..columns.len() {
+        if columns[i].0 != KNOWN_AT {
+            names.push(columns[i].0.clone())
+            kept.push(i)
+        }
+    }
+    names.push(KNOWN_AT.clone())
+    let rows = if columns.len() == 0 { 0 } else { columns[0].1.len() }
+    for column in columns { assert column.1.len() == rows }
+    c.tx() { mut c =>
+        // One build at a time, so a later one is stamped later.
+        c.run("LOCK TABLE ${quoted(table)?} IN SHARE ROW EXCLUSIVE MODE")?
+        let now = std.sys.Clock.wall().ns / 1000
+        let w = c.copy_rows(table, names)?
+        let wrote: Result<(), Error> = try {
+            for at in 0..rows {
+                w.row(names.len().to_u16())
+                for i in kept { columns[i].1.write(at, mut w) }
+                w.time(now)
+                w.flush()?
+            }
+        }
+        w.end(mut c, move wrote)?
+    }?
+}

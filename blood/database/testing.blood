@@ -1,0 +1,26 @@
+/// A database for one test. Tests run against a real Postgres, never a mock.
+namespace cs.database.testing
+
+/// Names the server, as a URL with no database. `blood/parity/gtfs/postgres.sh` starts one and prints it.
+pub const SERVER_VARIABLE: str = "CS_TEST_POSTGRES"
+
+/// `SERVER_VARIABLE` isn't set.
+@derive(Show)
+pub struct NoServer { pub variable: str }
+
+/// Runs `body` on a new database that holds the migrations' tables, and drops it after.
+@inline
+pub fn with_database(
+    body: |mut cs.database.Conn, cs.database.Url| -> () from { body } fails E,
+) needs { cs.database.Live, std.sys.Env } fails { NoServer, cs.database.Error, std.os.Errno, E } {
+    let .Some(server) = std.sys.Env.var(SERVER_VARIABLE) else { fail NoServer { variable: SERVER_VARIABLE } }
+    let name = "test_${std.rand.below(std.u64.MAX)?}"
+    let admin = cs.database.connect(cs.database.Url.new("$server/postgres"))?
+    defer admin.close()
+    admin.run("CREATE DATABASE $name TEMPLATE template_cs")?
+    defer { let _: Result<(), cs.database.Error> = try admin.run("DROP DATABASE $name WITH (FORCE)") }
+    let url = cs.database.Url.new("$server/$name")
+    let conn = cs.database.connect(url)?
+    defer conn.close()
+    body(mut conn, url)?
+}

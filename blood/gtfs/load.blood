@@ -1,0 +1,124 @@
+/// Loading one GTFS feed into the `gtfs_` tables: every table in one transaction, or none.
+namespace cs.gtfs
+
+/// What `load_feed` did.
+@derive(Eq, Show)
+pub struct LoadResult {
+    pub feed_id: str
+    /// False when the feed was already loaded.
+    pub loaded: bool
+}
+
+// calendar.txt's start_date, and calendar_dates.txt's exception_type for a date the service is added on.
+priv const START_DATE: u64 = 8
+priv const SERVICE_ADDED: i64 = 1
+
+/// The first and last service dates the feed covers: calendar's ranges and the dates calendar_dates adds.
+pub fn service_dates(f: Feed) -> (i64, i64) fails { FeedError } {
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    let ranges = f.rows("calendar.txt")?
+    while ranges.next()? {
+        for i in START_DATE..START_DATE + 2 {
+            if ranges.field(i).len() > 0 {
+                let day = parse_date(ranges.field(i)) catch { e => fail ranges.refuse(i, e) }
+                first = std.num.min(first, day)
+                last = std.num.max(last, day)
+            }
+        }
+    }
+    let exceptions = f.rows("calendar_dates.txt")?
+    while exceptions.next()? {
+        if exceptions.field(1).len() == 0 || exceptions.field(2).len() == 0 { continue }
+        let day = parse_date(exceptions.field(1)) catch { e => fail exceptions.refuse(1, e) }
+        let kind = parse_int(exceptions.field(2)) catch { e => fail exceptions.refuse(2, e) }
+        if kind == SERVICE_ADDED {
+            first = std.num.min(first, day)
+            last = std.num.max(last, day)
+        }
+    }
+    if first > last { fail FeedError { file: "calendar.txt", problem: .NoServiceDates } }
+    (first, last)
+}
+
+/// Puts one field into the COPY as its column's type.
+priv fn write_field(mut w: cs.database.RowWriter, kind: Kind, field: [u8]) fails { FieldError } {
+    if field.len() == 0 {
+        w.null()
+        return
+    }
+    match kind {
+        .Text => w.text(field)
+        .Smallint => w.smallint(parse_smallint(field)?)
+        .Integer => w.integer(parse_integer(field)?)
+        .Double => w.double(parse_double(field)?)
+        .Date => w.date(parse_date(field)?)
+        .Time => w.integer(parse_stored_time(field)?)
+    }
+}
+
+/// Adds the reader's current row, tagged with its feed.
+priv fn write_row(mut w: cs.database.RowWriter, mut r: FileReader, feed_id: str) fails { FeedError } {
+    let columns = r.columns.len()
+    w.row((columns + 1).to_u16())
+    w.text(feed_id)
+    for i in 0..columns {
+        let kind = r.columns[i].kind
+        write_field(mut w, kind, r.field(i)) catch { e => fail r.refuse(i, e) }
+    }
+}
+
+/// Sends every row, or returns why the file is refused.
+priv fn write_rows(
+    mut w: cs.database.RowWriter, mut r: FileReader, feed_id: str,
+) -> Option<FeedError> needs { cs.database.Live } fails { cs.database.Error } {
+    loop {
+        let more = r.next() catch { e => return .Some(e) }
+        if !more { return .None }
+        write_row(mut w, mut r, feed_id) catch { e => return .Some(e) }
+        w.flush()?
+    }
+}
+
+/// COPYs one file's rows into its table.
+priv fn copy_file(mut c: cs.database.Conn, f: Feed, file: str) needs { cs.database.Live } fails { cs.database.Error, FeedError } {
+    let r = f.rows(file)?
+    let names: Vec<str> = ["feed_id"]
+    for column in r.columns { names.push(column.name.clone()) }
+    let w = c.copy_rows("gtfs_${file[..file.len() - ".txt".len()]}", names)?
+    let wrote: Result<Option<FeedError>, cs.database.Error> = try write_rows(mut w, mut r, f.id)
+    match move wrote {
+        .Ok(.None) => { let _ = w.finish(mut c)? }
+        .Ok(.Some(refused)) => {
+            w.abort(mut c)
+            fail refused
+        }
+        .Err(error) => {
+            w.abort(mut c)
+            fail error
+        }
+    }
+}
+
+/// Loads `f`, every table or none, unless a feed with its ID is already loaded.
+///
+/// `published_at` (the server's Last-Modified) and `fetched_at` are microseconds since the epoch. Two loads of one feed
+/// at once don't both load: the second waits on the first's `gtfs_feed` row.
+pub fn load_feed(
+    mut c: cs.database.Conn, f: Feed, published_at: Option<i64>, fetched_at: i64,
+) -> LoadResult needs { cs.database.Live } fails { cs.database.Error, FeedError } {
+    if f.unknown_file() is .Some(file) { fail FeedError { file, problem: .NoTable } }
+    let (first, last) = service_dates(f)?
+    let loaded = c.tx() { mut c =>
+        let added = c.query(
+            "INSERT INTO gtfs_feed (feed_id, published_at, fetched_at, first_service_date, last_service_date)
+             VALUES ($$1, $$2, $$3, $$4, $$5) ON CONFLICT DO NOTHING RETURNING feed_id",
+            [.Text(f.id.clone()), cs.database.Value.time(published_at), .Time(fetched_at), .Date(first), .Date(last)],
+        )?
+        if added.len() > 0 {
+            for file in FILES { copy_file(mut c, f, file)? }
+        }
+        added.len() > 0
+    }?
+    LoadResult { feed_id: f.id.clone(), loaded }
+}

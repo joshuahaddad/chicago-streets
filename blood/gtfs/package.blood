@@ -1,0 +1,15 @@
+Package {
+    name: "cs.gtfs"
+    deps: [
+        Dep { name: "cs.core" }
+        Dep { name: "cs.database", caps: [.Clock, .Fs, .Net, .Random], allow_ffi: true }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "zip", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

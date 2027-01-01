@@ -1,4 +1,28 @@
 Workspace {
-    members: ["core", "labels", "labels_parity", "ml/frame", "ml/pipeline", "ml/datasets", "ml/features", "ml/evaluation", "ml/parity", "lab/kernels", "lab/timing", "lab/train", "lab/types", "lab/ffi", "lab/accel"]
+    members: [
+        "core",
+        "labels",
+        "labels_parity",
+        "ml/frame",
+        "ml/pipeline",
+        "ml/datasets",
+        "ml/features",
+        "ml/evaluation",
+        "ml/parity",
+        "lab/kernels",
+        "lab/timing",
+        "lab/train",
+        "lab/types",
+        "lab/ffi",
+        "lab/accel",
+        "database",
+        "gtfs",
+        "gtfs_fetch",
+        "parity/gtfs",
+    ]
     toolchain: "0.0.30"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }
