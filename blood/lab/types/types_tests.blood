@@ -1,7 +1,10 @@
 namespace lab.types
 
+@derive(Copy)
 priv struct Inputs {}
+@derive(Copy)
 priv struct Hidden {}
+@derive(Copy)
 priv struct Rows {}
 impl Axis for Inputs { fn size() -> u64 { 3 } }
 impl Axis for Hidden { fn size() -> u64 { 2 } }

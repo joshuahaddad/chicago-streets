@@ -8,9 +8,9 @@ pub fn dot(a: [f64], b: [f64]) -> f64 { lab.kernels.dot_simd4(a, b) }
 @export("lab_matmul")
 pub fn matmul(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) -> i32 {
     provide { blas.Ref, lab.kernels.Fused } {
-        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a, k, b, n, 0.0, mut c, n) catch { _ => return 1 }
+        let done = try blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a, k, b, n, 0.0, mut c, n)
+        if done.is_ok() { 0 } else { 1 }
     }
-    0
 }
 
 /// The mean of the readings so far, each losing half its weight every `half_life` of `at`'s unit: a loop where each
