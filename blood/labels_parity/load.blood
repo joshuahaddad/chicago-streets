@@ -1,0 +1,137 @@
+/// The files `blood/parity/labels.py` writes: uncompressed Arrow IPC, one record batch each, times in microseconds.
+namespace cs.labels_parity
+
+/// A file that isn't one record batch.
+@derive(Copy, Show)
+pub struct NotOneBatch { pub batches: u64 }
+
+/// One file's bytes and where its columns lie in them.
+pub struct Table {
+    priv bytes: Vec<u8>
+    priv layout: arrow.BatchLayout
+}
+
+pub fn Table.read(path: str) -> Table
+    needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error, NotOneBatch }
+{
+    let bytes = std.sys.Fs.read(path)?
+    let reader = arrow.FileReader.new(bytes)?
+    if reader.num_batches() != 1 { fail NotOneBatch { batches: reader.num_batches() } }
+    let layout = reader.read_batch_layout(bytes, 0)?
+    Table { bytes: move bytes, layout: move layout }
+}
+
+pub fn Table.len(t: Table) -> u64 { t.layout.num_rows() }
+
+pub fn Table.numbers(t: Table, name: str) -> arrow.PrimitiveView from { t }
+    fails { arrow.Error, std.NotFound }
+{
+    let .Some(column) = t.layout.schema().index_of(name) else { fail std.NotFound {} }
+    t.layout.primitive_view(t.bytes, column)?
+}
+
+pub fn Table.text(t: Table, name: str) -> arrow.BinaryView from { t } fails { arrow.Error, std.NotFound } {
+    let .Some(column) = t.layout.schema().index_of(name) else { fail std.NotFound {} }
+    t.layout.binary_view(t.bytes, column)?
+}
+
+pub fn text_at(v: arrow.BinaryView, i: u64) -> str fails { std.Malformed } { std.bytes.to_str(v.bytes_at(i))? }
+
+/// A day's runs and what `cs.labels` needs to label them.
+pub struct Inputs {
+    pub runs: Vec<cs.labels.Run>
+    pub versions: cs.labels.Versions
+    pub patterns: cs.labels.Patterns
+    pub fetches: cs.labels.PatternFetches
+    pub held: Map<cs.labels.Request, Vec<i64>>
+}
+
+pub fn Inputs.read(folder: str) -> Inputs
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, arrow.Error, NotOneBatch, std.NotFound, std.Malformed }
+{
+    let runs = read_runs(Table.read("$folder/pings.arrow")?)?
+    let patterns = read_patterns(Table.read("$folder/stops.arrow")?)?
+    let versions = cs.labels.Versions.new()
+    let t = Table.read("$folder/versions.arrow")?
+    let pid = t.numbers("pid")?
+    let first_seen = t.numbers("first_seen")?
+    let last_seen = t.numbers("last_seen")?
+    for i in 0..t.len() {
+        let version = cs.labels.Version { first_seen: first_seen.i64_at(i), last_seen: last_seen.i64_at(i) }
+        versions.add(pid.i64_at(i), version)
+    }
+    let (fetches, held) = read_fetches(Table.read("$folder/fetches.arrow")?)?
+    Inputs { runs, versions, patterns, fetches, held }
+}
+
+fn read_runs(t: Table) -> Vec<cs.labels.Run> fails { arrow.Error, std.NotFound, std.Malformed } {
+    let vid = t.text("vid")?
+    let stst = t.numbers("stst")?
+    let known_at = t.numbers("known_at")?
+    let tmstmp = t.numbers("tmstmp")?
+    let pid = t.numbers("pid")?
+    let pdist = t.numbers("pdist")?
+    let lat = t.numbers("lat")?
+    let lon = t.numbers("lon")?
+    let runs: Vec<cs.labels.Run> = []
+    for i in 0..t.len() {
+        if i == 0 || stst.i64_at(i) != stst.i64_at(i - 1) || !vid.bytes_at(i).eq(vid.bytes_at(i - 1)) {
+            runs.push(cs.labels.Run { vid: text_at(vid, i)?, stst: stst.i64_at(i), pings: [] })
+        }
+        let run = runs.len() - 1
+        runs[run].pings.push(cs.labels.Committed {
+            known_at: known_at.i64_at(i),
+            tmstmp: tmstmp.i64_at(i),
+            pid: pid.i64_at(i),
+            pdist: pdist.f64_at(i),
+            lat: lat.f64_at(i),
+            lon: lon.f64_at(i),
+        })
+    }
+    runs
+}
+
+fn read_patterns(t: Table) -> cs.labels.Patterns fails { arrow.Error, std.NotFound, std.Malformed } {
+    let pid = t.numbers("pid")?
+    let version = t.numbers("version")?
+    let seq = t.numbers("seq")?
+    let stpid = t.text("stpid")?
+    let pdist = t.numbers("pdist")?
+    let lat = t.numbers("lat")?
+    let lon = t.numbers("lon")?
+    let patterns = cs.labels.Patterns.new()
+    let stops: Vec<cs.labels.Stop> = []
+    for i in 0..t.len() {
+        let key = cs.labels.PatternKey { pid: pid.i64_at(i), version: version.i64_at(i) }
+        stops.push(cs.labels.Stop {
+            seq: seq.i64_at(i),
+            stpid: text_at(stpid, i)?,
+            pdist: pdist.f64_at(i),
+            lat: lat.f64_at(i),
+            lon: lon.f64_at(i),
+        })
+        let last = i + 1 == t.len() || pid.i64_at(i + 1) != key.pid || version.i64_at(i + 1) != key.version
+        if last { patterns.add(key, std.mem.replace(mut stops, [])) }
+    }
+    patterns
+}
+
+fn read_fetches(t: Table) -> (cs.labels.PatternFetches, Map<cs.labels.Request, Vec<i64>>)
+    fails { arrow.Error, std.NotFound }
+{
+    let number = t.numbers("number")?
+    let at = t.numbers("at")?
+    let pid = t.numbers("pid")?
+    let held = t.numbers("held")?
+    let fetches = cs.labels.PatternFetches.new()
+    let bodies: Map<cs.labels.Request, Vec<i64>> = Map.new()
+    for i in 0..t.len() {
+        let request = cs.labels.Request { poll_id: "made-up", number: number.i64_at(i) }
+        let asked: Set<i64> = Set.new()
+        asked.insert(pid.i64_at(i))
+        fetches.add(at.i64_at(i), request, asked)
+        if held.i64_at(i) == 1 { bodies.push_entry(move request, pid.i64_at(i)) }
+    }
+    (fetches, bodies)
+}

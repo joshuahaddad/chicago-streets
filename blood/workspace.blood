@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "labels"]
+    members: ["core", "labels", "labels_parity"]
     toolchain: "0.0.30"
 }
