@@ -1,0 +1,108 @@
+/// The predictions poller: CTA's own arrival predictions for every bus in service, kept as a benchmark.
+///
+/// Every 3 minutes it asks for the buses that reported in the last 2, 10 a call, and writes each request's log row
+/// and raw body. The predictions are not parsed into a table.
+///
+/// The key's daily budget is shared with the positions poller, which must never be starved. Before each call the
+/// day's count is read from Redis, and the pass ends once it reaches `CEILING`, or when it can't be read:
+/// predictions are the one use of the key that can be given up. The daily limit holds the poller until midnight in
+/// Chicago. While Postgres is down a pass is skipped, and its predictions are never fetched: CTA has no replay.
+namespace cs.ingest
+
+const EVERY: i64 = 180 * 1_000_000
+/// A bus reports about every 30 s, and the writer's lag is seconds.
+const IN_SERVICE: i64 = 120 * 1_000_000
+/// Requests in the day, all services together, after which predictions stop for the day.
+pub const CEILING: i64 = 90_000
+
+pub service PredictionStore {
+    /// The buses with a position at or after `since`.
+    fn in_service(since: i64) -> Vec<str> fails { DatabaseError };
+    /// Commits one request's log row and raw body together, or neither.
+    fn write(poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Prediction>) fails { DatabaseError };
+    /// Closes the connection until the next call.
+    fn release();
+}
+
+const IN_SERVICE_VIDS: str = "SELECT DISTINCT vid FROM positions WHERE tmstmp >= $1 ORDER BY vid"
+
+fn read_in_service(mut conn: pg.Conn, since: i64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = conn.query(IN_SERVICE_VIDS, [time_param(since)], 0, .None)?
+    let vids: Vec<str> = []
+    for i in 0..found.rows.len() { vids.push(cell(found, i, 0) ?? continue) }
+    vids
+}
+
+fn store_raw(mut conn: pg.Conn, poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Prediction>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { pg.Error }
+{
+    let batch = pg.Pipeline.new()
+    add_request(mut batch, poll_id.text(), number, record)
+    send_batch(mut conn, move batch)?
+}
+
+pub layer PredictionStore.Postgres(move config: pg.Config): PredictionStore
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let held: Mutex<Option<pg.Conn>> = Mutex.new(.None)
+    defer close_held(move held)
+    fn in_service(since: i64) -> Vec<str> fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> => on_connection(mut conn, config, { mut c: pg.Conn => try read_in_service(mut c, since) })? })
+    }
+    fn write(poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Prediction>) fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> => on_connection(mut conn, config, { mut c: pg.Conn => try store_raw(mut c, poll_id, number, record) })? })
+    }
+    fn release() { held.with({ mut conn: Option<pg.Conn> => close_connection(conn.take()) }) }
+}
+
+/// Asks for the predictions of every bus in service, until done, a stop, or the budget is spent.
+fn predict(ceiling: i64) -> Pass
+    needs { cs.bus_tracker.Cta, Redis, PredictionStore, Stop, std.sys.Clock, std.Log }
+    fails { DatabaseError }
+{
+    let started = cs.bus_tracker.now()
+    let vids = PredictionStore.in_service(started - IN_SERVICE)?
+    vids.sort()
+    let pass = Pass {}
+    let predictions: u64 = 0
+    for batch in groups_of(vids, cs.bus_tracker.MAX_IDS) {
+        if pass.stopped_by is .Some(_) || stopping() { break }
+        let at = cs.bus_tracker.now()
+        let spent = spent_today(at)
+        if spent is .None || spent is .Some(n) && n >= ceiling {
+            let why = if spent is .None { "count unread" } else { "ceiling" }
+            std.Log.warn("fetch: $why; ending the pass")
+            pass.stopped_by = .Some(why)
+            break
+        }
+        let got = cs.bus_tracker.get_predictions(.Vehicle, batch, cs.bus_tracker.RetrySettings {})
+        pass.add_call(batch, got, at)
+        predictions += got.kept.len()
+        let id = poll_id(PREDICTION_POLLS, batch, at)
+        for i in 0..got.requests.len() { PredictionStore.write(id, i.to_i64() + 1, got.requests[i])? }
+    }
+    let seconds = (cs.bus_tracker.now() - started) / cs.core.SECOND
+    let ended = if pass.stopped_by is .Some(why) { "; ended by $why" } else { "" }
+    std.Log.info("pass: ${pass.asked} buses, ${pass.calls} calls, ${pass.requests} requests, $predictions predictions, ${pass.failed.len()} failed, $seconds s$ended")
+    pass
+}
+
+/// Starts a pass every 3 minutes until a stop. One that runs longer is followed by the next at once. After the daily
+/// limit it waits for midnight in Chicago.
+pub fn predict_until_stopped(ceiling: i64 = CEILING) needs { cs.bus_tracker.Cta, Redis, PredictionStore, Stop, std.sys.Clock, std.Log } {
+    while !stopping() {
+        let started = cs.bus_tracker.now()
+        let next_at = started + EVERY
+        match try predict(ceiling) {
+            .Ok(pass) => if pass.stopped_by == .Some("DailyLimitExceeded") {
+                next_at = next_chicago_midnight(started)
+                std.Log.error("predictions: daily limit reached; waiting until ${cs.bus_tracker.text.iso(next_at)} UTC")
+            },
+            .Err(e) => std.Log.warn("predictions: Postgres failed (${e.name()}); pass skipped"),
+        }
+        PredictionStore.release()
+        // A wait can end early; the pass starts on time all the same.
+        while cs.bus_tracker.now() < next_at && !Stop.wait(((next_at - cs.bus_tracker.now()) * 1000).to_u64()) {}
+    }
+}

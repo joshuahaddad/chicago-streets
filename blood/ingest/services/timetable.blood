@@ -1,0 +1,74 @@
+/// What the poller asks the schedule: the bus routes in force on a day, and when an empty group next runs.
+///
+/// The queries are those of the Python package's `ingest.gtfs.schedule`.
+namespace cs.ingest
+
+/// The schedule loaded from CTA's GTFS feeds.
+pub shareable service Timetable {
+    /// The bus routes in force on `day` as known at `at`, the one with most trips first.
+    fn bus_routes(day: i64, at: i64) -> Vec<str> fails { DatabaseError };
+    /// The earliest trip start of any of `routes` at or after `after`, up to `HORIZON_DAYS` ahead.
+    fn next_departure(routes: [str], after: i64) -> Option<i64> fails { DatabaseError };
+}
+
+/// Service days `next_departure` looks ahead, today included: a weekday-only route on a Friday evening is found on
+/// Monday.
+const HORIZON_DAYS: i64 = 7
+
+const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+/// The newest feed fetched at or before $1 whose service dates cover $2.
+const FEED_IN_FORCE: str = "SELECT feed_id FROM gtfs_feed WHERE fetched_at <= $1 AND $2 BETWEEN first_service_date AND last_service_date ORDER BY fetched_at DESC, feed_id LIMIT 1"
+
+/// The services that run in feed $1 on date $2.
+fn active_services(day: i64) -> str {
+    let weekday = WEEKDAYS[cs.core.weekday(day).to_u64()]
+    "SELECT service_id FROM gtfs_calendar WHERE feed_id = $$1 AND $$2::date BETWEEN start_date AND end_date AND $weekday = 1 UNION SELECT service_id FROM gtfs_calendar_dates WHERE feed_id = $$1 AND date = $$2::date AND exception_type = 1 EXCEPT SELECT service_id FROM gtfs_calendar_dates WHERE feed_id = $$1 AND date = $$2::date AND exception_type = 2"
+}
+
+fn feed_in_force(mut conn: pg.Conn, day: i64, at: i64) -> Option<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let found = conn.query(FEED_IN_FORCE, [time_param(at), date_param(day)], 0, .None)?
+    if found.rows.len() == 0 { .None } else { cell(found, 0, 0) }
+}
+
+fn read_bus_routes(mut conn: pg.Conn, day: i64, at: i64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let feed = feed_in_force(mut conn, day, at)? ?? return []
+    let sql = "SELECT r.route_id FROM gtfs_routes r LEFT JOIN gtfs_trips t ON t.feed_id = r.feed_id AND t.route_id = r.route_id AND t.service_id IN (${active_services(day)}) WHERE r.feed_id = $$1 AND r.route_type = 3 GROUP BY r.route_id ORDER BY count(t.trip_id) DESC, r.route_id"
+    let found = conn.query(sql, [text_param(feed), date_param(day)], 0, .None)?
+    let routes: Vec<str> = []
+    for i in 0..found.rows.len() { routes.push(cell(found, i, 0) ?? continue) }
+    routes
+}
+
+fn read_next_departure(mut conn: pg.Conn, routes: [str], after: i64) -> Option<i64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let today = chicago_day(after)
+    let earliest: Option<i64> = .None
+    // From yesterday, for its trips past 24:00.
+    for day in today - 1..today + HORIZON_DAYS {
+        let feed = feed_in_force(mut conn, day, after)? ?? continue
+        let from = -cs.core.floor_div(cs.core.stop_time_utc(day, 0) - after, cs.core.SECOND)
+        let sql = "SELECT min(st.departure_time) FROM gtfs_trips t JOIN gtfs_stop_times st ON st.feed_id = t.feed_id AND st.trip_id = t.trip_id WHERE t.feed_id = $$1 AND t.route_id = ANY(string_to_array($$3, ',')) AND t.service_id IN (${active_services(day)}) AND st.stop_sequence = (SELECT min(stop_sequence) FROM gtfs_stop_times WHERE feed_id = t.feed_id AND trip_id = t.trip_id) AND st.departure_time >= $$4"
+        let found = conn.query(sql, [text_param(feed), date_param(day), text_param(cs.bus_tracker.text.join(routes, ",")), int_param(from)], 0, .None)?
+        let seconds = std.num.parse_i64(cell(found, 0, 0) ?? continue) ?? continue
+        let departs = cs.core.stop_time_utc(day, seconds)
+        if earliest is .Some(at) && at <= departs { continue }
+        earliest = .Some(departs)
+    }
+    earliest
+}
+
+/// The schedule in Postgres, a connection opened for each question: they are rare.
+pub layer Timetable.Postgres(move config: pg.Config): Timetable
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    fn bus_routes(day: i64, at: i64) -> Vec<str> fails { DatabaseError } {
+        let held: Option<pg.Conn> = .None
+        defer close_connection(move held)
+        on_connection(mut held, config, { mut c: pg.Conn => try read_bus_routes(mut c, day, at) })?
+    }
+    fn next_departure(routes: [str], after: i64) -> Option<i64> fails { DatabaseError } {
+        let held: Option<pg.Conn> = .None
+        defer close_connection(move held)
+        on_connection(mut held, config, { mut c: pg.Conn => try read_next_departure(mut c, routes, after) })?
+    }
+}

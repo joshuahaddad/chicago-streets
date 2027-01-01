@@ -1,0 +1,23 @@
+/// `blood build cs.ingest.timetable_tool.main`: answers each line of stdin, `<time> <route>,<route>`, from the schedule
+/// in `DATABASE_URL`: that Chicago day's routes, and the routes' next departure.
+namespace cs.ingest.timetable_tool
+
+fn answer(line: str) -> str needs { cs.ingest.Timetable } fails { cs.ingest.DatabaseError } {
+    let words = line.split(" ")
+    let at = cs.bus_tracker.text.parse_iso(words[0]) ?? return "bad time"
+    let routes = cs.ingest.Timetable.bus_routes(cs.ingest.chicago_day(at), at)?
+    let next: Option<str> = .None
+    if cs.ingest.Timetable.next_departure(words[1].split(","), at)? is .Some(found) { next = .Some(cs.bus_tracker.text.iso(found)) }
+    "${std.text.join(routes, ",")} ${next ?? "none"}"
+}
+
+pub fn main() -> u8 {
+    provide { cs.ingest.Machine } {
+        let settings = cs.ingest.read_settings() ?? return 1
+        let input = std.sys.Stdio.read_all_bytes(1 << 30) ?? return 1
+        provide { cs.ingest.Timetable.Postgres(settings.postgres) } {
+            for line in (input.to_str() ?? return 1).lines() { std.sys.Stdio.write_out("${answer(line) ?? return 1}\n") ?? return 1 }
+        }
+        0
+    }
+}

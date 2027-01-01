@@ -1,0 +1,102 @@
+/// What the pollers keep in Redis beside the stream: when each group was last asked for, a running block, a
+/// rejected key, and the day's request count. Writing them is best effort: a poll goes on while Redis is down.
+namespace cs.ingest
+
+/// A hash: a group's routes, joined by commas, to its last dispatch.
+pub const LAST_REQUEST: str = "poller:last_request"
+pub const BLOCKED_UNTIL: str = "poller:blocked_until"
+/// A hash: `key`, a short SHA-256 of the key CTA rejected, and `at`, when.
+pub const KEY_REJECTED: str = "poller:key_rejected"
+/// Seconds a day's count is kept.
+const COUNT_KEPT: str = "172800"
+
+/// The key of the request count for the day in Chicago that holds `at`.
+pub fn request_count_key(at: i64) -> str { "bus_tracker:requests:${cs.bus_tracker.text.date(chicago_day(at))}" }
+
+/// The day in Chicago that holds `at`, as days since the epoch.
+pub fn chicago_day(at: i64) -> i64 { cs.core.floor_div(at + cs.core.chicago_offset(at), cs.core.DAY) }
+
+/// The first midnight in Chicago after `at`.
+pub fn next_chicago_midnight(at: i64) -> i64 { cs.core.chicago_to_utc((chicago_day(at) + 1) * cs.core.DAY) }
+
+fn remember(move commands: Vec<Command>) needs { Redis, std.Log } {
+    try { let _ = Redis.atomically(commands)? } catch {
+        err => std.Log.warn("redis: not written (${redis_error_name(err)})"),
+    }
+}
+
+pub fn remember_request(group: str, at: i64) needs { Redis, std.Log } {
+    remember([command(["HSET", LAST_REQUEST, group.clone(), cs.bus_tracker.text.iso(at)])])
+}
+
+pub fn remember_block(until: i64) needs { Redis, std.Log } {
+    remember([command(["SET", BLOCKED_UNTIL, cs.bus_tracker.text.iso(until)])])
+}
+
+/// Adds `requests` to the count of the day that holds `at`.
+pub fn count(requests: u64, at: i64) needs { Redis, std.Log } {
+    let key = request_count_key(at)
+    remember([command(["INCRBY", key.clone(), "$requests"]), command(["EXPIRE", key, COUNT_KEPT])])
+}
+
+/// The day's request count so far, all services together. `.None` if Redis can't be read.
+pub fn spent_today(at: i64) -> Option<i64> needs { Redis, std.Log } {
+    try {
+        let value = Redis.run(command(["GET", request_count_key(at)]))?.into_opt_str()?
+        // A count that is no number reads as spent: the ceiling must hold.
+        .Some(match value {
+            .Some(s) => std.num.parse_i64(s) ?? std.i64.MAX,
+            .None => 0,
+        })
+    } catch {
+        err => {
+            std.Log.warn("redis: count not read (${redis_error_name(err)})")
+            .None
+        },
+    }
+}
+
+/// A short SHA-256 of `key`: enough to tell one key from another, never the key.
+pub fn key_fingerprint(key: std.Redacted<str>) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(key.expose()))
+    std.enc.hex_str(digest[0..8])
+}
+
+/// Keeps that CTA rejected `key` at `at`.
+pub fn remember_rejection(key: std.Redacted<str>, at: i64) needs { Redis, std.Log } {
+    remember([command(["HSET", KEY_REJECTED, "key", key_fingerprint(key), "at", cs.bus_tracker.text.iso(at)])])
+}
+
+/// The value of a hash's field, as `HGETALL` answers.
+fn in_hash(hash: [redis.MapEntry], field: str) -> Option<str> {
+    for entry in hash {
+        if (entry.key.clone().into_str() ?? continue) == field { return .Some(entry.value.clone().into_str() ?? return .None) }
+    }
+    .None
+}
+
+/// When CTA rejected `key`, if Redis keeps that it did. `.None` for another key, or if Redis is down.
+pub fn rejected_at(key: std.Redacted<str>) -> Option<str> needs { Redis, std.Log } {
+    let marker = try { Redis.run(command(["HGETALL", KEY_REJECTED]))?.into_map()? } catch {
+        err => {
+            std.Log.warn("redis: rejected key not read (${redis_error_name(err)})")
+            return .None
+        },
+    }
+    if in_hash(marker, "key")? != key_fingerprint(key) { return .None }
+    in_hash(marker, "at")
+}
+
+/// Each group's last request, in the order of `groups`, and the last daily-limit block, when Redis has them.
+pub fn last_requests(groups: [str]) -> (Vec<Option<i64>>, Option<i64>) needs { Redis } fails { redis.Error } {
+    let hash = Redis.run(command(["HGETALL", LAST_REQUEST]))?.into_map()?
+    let blocked = Redis.run(command(["GET", BLOCKED_UNTIL]))?.into_opt_str()?
+    let last: Vec<Option<i64>> = []
+    for group in groups { last.push(read_time(in_hash(hash, group))) }
+    (last, read_time(blocked))
+}
+
+fn read_time(written: Option<str>) -> Option<i64> {
+    let s = written?
+    .Some(cs.bus_tracker.text.parse_iso(s) ?? return .None)
+}

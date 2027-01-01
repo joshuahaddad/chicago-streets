@@ -1,0 +1,15 @@
+/// `blood run cs.ingest.parity_tool.main < cases > answers`: a line of JSON for each case `parity_line` takes.
+namespace cs.ingest.parity_tool
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(1 << 30) ?? return 1
+        let out = std.bytes.Bytes.new()
+        for line in (input.to_str() ?? return 1).lines() {
+            cs.ingest.parity_line(mut out, line) ?? return 1
+            out.push_bytes("\n")
+        }
+        std.sys.Stdio.write_out(out.view_of()) ?? return 1
+        0
+    }
+}

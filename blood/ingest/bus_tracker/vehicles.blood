@@ -1,0 +1,68 @@
+/// `getvehicles`: the vehicle record.
+namespace cs.bus_tracker
+
+/// One vehicle, its fields named and ordered as in the v3 guide's schema. Times are UTC; `stsd` is days since
+/// the epoch. An optional field is `.None` when absent, and so is `spd`, which CTA never sends.
+@derive(Eq, Show)
+pub struct Vehicle {
+    pub vid: str,
+    pub tmstmp: i64,
+    pub lat: f64,
+    pub lon: f64,
+    pub hdg: i64,
+    pub pid: i64,
+    pub rt: str,
+    pub des: str,
+    pub pdist: i64,
+    pub dly: bool,
+    pub spd: Option<i64>,
+    pub tatripid: str,
+    pub tablockid: str,
+    pub origtatripno: str,
+    pub zone: Option<str>,
+    pub mode: i64,
+    pub psgld: Option<str>,
+    pub stopid: Option<str>,
+    pub stopstatus: Option<i64>,
+    pub timepointid: Option<i64>,
+    pub sequence: Option<i64>,
+    pub gtfsseq: Option<i64>,
+    pub srvtmstmp: Option<i64>,
+    pub blk: Option<i64>,
+    pub stst: Option<i64>,
+    pub stsd: Option<i64>,
+}
+
+impl Record for Vehicle {
+    fn entries() -> str { "vehicle" }
+    fn read(record: std.json.DocNode, polled_at: i64) -> Vehicle fails { Malformed } {
+        Vehicle {
+            vid: text_field(record, "vid")?,
+            tmstmp: local_time(record, "tmstmp", polled_at)?,
+            lat: float_field(record, "lat")?,
+            lon: float_field(record, "lon")?,
+            hdg: int_field(record, "hdg")?,
+            pid: int_field(record, "pid")?,
+            rt: text_field(record, "rt")?,
+            des: text_field(record, "des")?,
+            pdist: int_field(record, "pdist")?,
+            dly: delayed(record)?,
+            spd: optional_int(record, "spd")?,
+            tatripid: text_field(record, "tatripid")?,
+            tablockid: text_field(record, "tablockid")?,
+            origtatripno: text_field(record, "origtatripno")?,
+            zone: zone_field(record)?,
+            mode: int_field(record, "mode")?,
+            psgld: load_field(record)?,
+            stopid: optional_text(record, "stopid")?,
+            stopstatus: optional_int(record, "stopstatus")?,
+            timepointid: optional_int(record, "timepointid")?,
+            sequence: optional_int(record, "sequence")?,
+            gtfsseq: optional_int(record, "gtfsseq")?,
+            srvtmstmp: if record.get("srvtmstmp") is .None { .None } else { .Some(local_time(record, "srvtmstmp", polled_at)?) },
+            blk: optional_int(record, "blk")?,
+            stst: optional_int(record, "stst")?,
+            stsd: service_date(record)?,
+        }
+    }
+}

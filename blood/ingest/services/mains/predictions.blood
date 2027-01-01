@@ -1,0 +1,21 @@
+/// `blood build cs.ingest.predictions_service.main`: the predictions poller, on `DATABASE_URL`, `REDIS_URL` and
+/// `CTA_BUS_TRACKER_KEY_FILE`.
+namespace cs.ingest.predictions_service
+
+pub fn main() -> u8 {
+    provide { cs.ingest.Machine } {
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+            let (settings, key) = try {
+                (cs.ingest.read_settings()?, cs.ingest.read_key()?)
+            } catch {
+                cs.ingest.NotConfigured { what } => {
+                    std.Log.error("predictions: configuration: $what")
+                    return 1
+                },
+            }
+            provide { http.DnsLookup, http.Client.Live, cs.bus_tracker.Cta.Http(cs.bus_tracker.BASE_URL.clone(), key.clone()) } {
+                cs.ingest.predictions(settings)
+            }
+        }
+    }
+}
