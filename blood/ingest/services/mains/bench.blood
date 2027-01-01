@@ -1,0 +1,21 @@
+/// `blood build --release cs.ingest.bench_tool.main`: times the getvehicles parser on the body in stdin, `ROUNDS`
+/// times, and prints the median in microseconds and the number of records.
+namespace cs.ingest.bench_tool
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let body = std.sys.Stdio.read_all_bytes(1 << 30) ?? return 1
+        let rounds = std.num.parse_i64(std.sys.Env.var("ROUNDS") ?? "20") ?? return 1
+        let times: Vec<u64> = []
+        let records: u64 = 0
+        for _ in 0..rounds {
+            let start = std.sys.Clock.now()
+            let parsed = cs.bus_tracker.parse_body<cs.bus_tracker.Vehicle>(body.view_of(), "rt", 1_795_184_160_000_000) ?? return 1
+            times.push(std.sys.Clock.now() - start)
+            records = parsed.records.len()
+        }
+        times.sort()
+        std.sys.Stdio.write_out("${times[times.len() / 2] / 1000} $records\n") ?? return 1
+        0
+    }
+}

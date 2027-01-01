@@ -1,0 +1,210 @@
+/// `Redis.Live`, the real client over a simulated network, against a Redis that hangs up on it.
+namespace cs.ingest
+
+const PORT: u16 = 6379
+
+/// What the server does to one request: runs it or not, and answers or hangs up.
+@derive(Copy, Eq, Show)
+enum Fate { Answers, HangsUpBefore, HangsUpAfter }
+
+/// Runs the server as far as what has arrived allows.
+shareable service Server {
+    fn serve();
+    fn entries(stream: str) -> Vec<str>;
+    fn connections() -> u64;
+}
+
+linear struct Serving {
+    listener: std.os.Fd,
+    line: Option<std.os.Fd>,
+    store: Store,
+    fates: std.VecDeque<Fate>,
+    queued: Option<Vec<Command>>,
+    connections: u64,
+}
+
+fn listening(move listener: std.os.Fd, move fates: Vec<Fate>) -> Mutex<Serving> {
+    let queue: std.VecDeque<Fate> = std.VecDeque.new()
+    for fate in move fates { queue.push_back(fate) }
+    Mutex.new(Serving {
+        listener,
+        line: .None,
+        store: Store { streams: Map.new(), hashes: Map.new(), texts: Map.new() },
+        fates: queue,
+        queued: .None,
+        connections: 0,
+    })
+}
+
+fn stop_serving(move held: Mutex<Serving>) needs { std.sys.Net } {
+    let Serving { listener, line, .. } = held.into_inner()
+    std.sys.Net.close_quiet(listener)
+    if move line is .Some(fd) { std.sys.Net.close_quiet(fd) }
+}
+
+/// The number after the type byte at `at`, and `at` moved past its line.
+fn number_at(bytes: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    at += 1
+    while bytes[at] != 13 {
+        n = n * 10 + (bytes[at] - 48).to_u64()
+        at += 1
+    }
+    at += 2
+    n
+}
+
+/// The commands in `bytes`, each an array of bulk strings.
+fn commands_in(bytes: [u8]) -> Vec<Command> {
+    let commands: Vec<Command> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let args: Vec<Vec<u8>> = []
+        for _ in 0..number_at(bytes, mut at) {
+            let size = number_at(bytes, mut at)
+            args.push(bytes[at..at + size].to_vec())
+            at += size + 2
+        }
+        commands.push(Command { args })
+    }
+    commands
+}
+
+fn write_value(mut out: str, value: redis.Value) {
+    match value {
+        .Int(n) => out.push(":$n\r\n"),
+        .SimpleString(s) => out.push("+$s\r\n"),
+        .Bulk(b) => {
+            let text = std.bytes.to_str(b.view_of()) ?? "?"
+            out.push("$$${text.len()}\r\n$text\r\n")
+        },
+        .Array(items) => {
+            out.push("*${items.len()}\r\n")
+            for item in items { write_value(mut out, item) }
+        },
+        _ => assert false,
+    }
+}
+
+fn Serving.answer(mut s: Serving, command: Command) -> str {
+    let verb = std.bytes.to_str(command.args[0].view_of()) ?? "?"
+    let out = ""
+    if verb == "HELLO" { return "%2\r\n+version\r\n+8.0.0\r\n+id\r\n:${s.connections}\r\n" }
+    if verb == "MULTI" {
+        s.queued = .Some([])
+        return "+OK\r\n"
+    }
+    if verb == "EXEC" {
+        let values: Vec<redis.Value> = []
+        for each in s.queued.take() ?? [] { values.push(s.store.run(each) ?? .Null) }
+        write_value(mut out, .Array(values))
+        return out
+    }
+    if s.queued.take() is .Some(before) {
+        let queue = before
+        queue.push(command.clone())
+        s.queued = .Some(queue)
+        return "+QUEUED\r\n"
+    }
+    write_value(mut out, s.store.run(command) ?? .Null)
+    out
+}
+
+fn Serving.hang_up(mut s: Serving) needs { std.sys.Net } {
+    if s.line.take() is .Some(fd) { std.sys.Net.close_quiet(fd) }
+    s.queued = .None
+}
+
+fn Serving.step(mut s: Serving) needs { std.sys.Net } {
+    if (try std.sys.Net.accept_nonblocking(s.listener)) is .Ok(fd) {
+        s.hang_up()
+        s.connections += 1
+        if std.mem.replace<Option<std.os.Fd>>(mut s.line, .Some(fd)) is .Some(old) { std.sys.Net.close_quiet(old) }
+    }
+    let got = std.bytes.Bytes.new()
+    if s.line is .Some(fd) {
+        while (std.sys.Net.readable(fd) ?? 0) > 0 {
+            if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 { break }
+        }
+    }
+    let commands = commands_in(got.view_of())
+    if commands.len() == 0 { return }
+    let greeting = commands[0].args[0] == std.bytes.of_str("HELLO")
+    let fate: Fate = if greeting { .Answers } else { s.fates.pop_front() ?? .Answers }
+    if fate == .HangsUpBefore { return s.hang_up() }
+    let out = ""
+    for command in commands { out.push(s.answer(command)) }
+    if fate == .HangsUpAfter { return s.hang_up() }
+    if s.line is .Some(fd) { let _ = try std.sys.Net.send(fd, std.bytes.of_str(out)) }
+}
+
+layer Server.Scripted(move listener: std.os.Fd, move fates: Vec<Fate>): Server needs { std.sys.Net } {
+    let held: Mutex<Serving> = listening(listener, fates)
+    defer stop_serving(move held)
+    fn serve() { held.with({ mut s: Serving => s.step() }) }
+    fn entries(stream: str) -> Vec<str> {
+        held.with({ mut s: Serving =>
+            let found: Vec<str> = []
+            for each in s.store.streams.get(stream) ?? [] { found.push(std.bytes.to_str(each.fields[1].view_of()) ?? "?") }
+            found
+        })
+    }
+    fn connections() -> u64 { held.with({ mut s: Serving => s.connections }) }
+}
+
+/// A wait for the network, in which the server has its turn first: one thread plays both ends.
+layer TakingTurns: std.sys.Poll needs { std.sys.Poll, Server } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        Server.serve()
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+layer SimulatedNetwork = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom,
+    std.sys.Dns.Memory, std.sys.TlsRoots.Live, tls.Disabled,
+}
+
+fn sent(add: Command, atomic: bool) -> bool needs { Redis } {
+    if atomic { (try Redis.atomically([add.clone()])) is .Ok(_) } else { (try Redis.run(add.clone())) is .Ok(_) }
+}
+
+test "wherever Redis hangs up, a request sent until it's taken is on the stream, in order, repeated only next to itself" (seed: u64, mut t: std.Tape) {
+    let fates: Vec<Fate> = []
+    for _ in 0..t.pick(30) { fates.push([Fate.Answers, .HangsUpBefore, .HangsUpAfter][t.pick(3)]) }
+    let losses = fates.count({ each => each != .Answers })
+    let atomic = t.bool()
+    provide { SimulatedNetwork } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions { backlog: 4 })?
+        provide { Server.Scripted(listener, fates) } {
+            provide { TakingTurns } {
+                provide { Redis.Live(redis_config("redis://127.0.0.1:6379/0")?) } {
+                    for i in 0..10u64 {
+                        let add = command(["XADD", "s", "*", "n", "$i"])
+                        let tries: u64 = 1
+                        while !sent(add, atomic) {
+                            tries += 1
+                            assert tries < 40
+                        }
+                    }
+                }
+            }
+            let distinct: Vec<str> = []
+            for n in Server.entries("s") {
+                if distinct.len() == 0 || distinct[distinct.len() - 1] != n { distinct.push(n.clone()) }
+            }
+            assert distinct == ["$i" for i in 0..10u64]
+            // A connection is opened again only after it's lost.
+            assert Server.connections() <= losses + 1
+        }
+    }
+}

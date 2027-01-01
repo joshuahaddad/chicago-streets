@@ -1,0 +1,222 @@
+/// The message between the poller and the writer: one polled request as JSON, byte for byte what the Python
+/// poller writes, so either language's writer reads either language's poller.
+namespace cs.ingest
+
+/// One request of a poll. `request_number` is its attempt number within the poll's call, from 1.
+pub struct Polled {
+    pub poll_id: std.Uuid,
+    pub request_number: i64,
+    pub record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Vehicle>,
+}
+
+/// Bytes that `encode` doesn't write.
+@derive(Copy)
+pub struct NotAnEntry {}
+
+/// A JSON object being written as Python's `json.dumps` does: `", "` between members, `": "` after a name.
+struct Members { out: std.bytes.Bytes, first: bool = true }
+
+fn Members.name(mut m: Members, name: str) {
+    if !m.first { m.out.push_bytes(", ") }
+    m.first = false
+    m.out.push_bytes("\"")
+    m.out.push_bytes(name)
+    m.out.push_bytes("\": ")
+}
+
+fn Members.text(mut m: Members, name: str, value: str) {
+    m.name(name)
+    cs.bus_tracker.text.push_json(mut m.out, value)
+}
+
+fn Members.maybe_text(mut m: Members, name: str, value: Option<str>) {
+    if value is .Some(s) { m.text(name, s) } else { m.raw(name, "null") }
+}
+
+/// A value that is JSON already.
+fn Members.raw(mut m: Members, name: str, value: str) {
+    m.name(name)
+    m.out.push_bytes(value)
+}
+
+fn Members.maybe_int(mut m: Members, name: str, value: Option<i64>) {
+    if value is .Some(n) { m.raw(name, "$n") } else { m.raw(name, "null") }
+}
+
+fn Members.float(mut m: Members, name: str, value: f64) {
+    let text = ""
+    cs.bus_tracker.text.push_float(mut text, value)
+    m.raw(name, text)
+}
+
+fn push_vehicle(mut out: std.bytes.Bytes, v: cs.bus_tracker.Vehicle) {
+    let m = Members { out: std.bytes.Bytes.new() }
+    m.text("vid", v.vid)
+    m.text("tmstmp", cs.bus_tracker.text.iso(v.tmstmp))
+    m.float("lat", v.lat)
+    m.float("lon", v.lon)
+    m.raw("hdg", "${v.hdg}")
+    m.raw("pid", "${v.pid}")
+    m.text("rt", v.rt)
+    m.text("des", v.des)
+    m.raw("pdist", "${v.pdist}")
+    m.raw("dly", "${v.dly}")
+    m.maybe_int("spd", v.spd)
+    m.text("tatripid", v.tatripid)
+    m.text("tablockid", v.tablockid)
+    m.text("origtatripno", v.origtatripno)
+    m.maybe_text("zone", v.zone)
+    m.raw("mode", "${v.mode}")
+    m.maybe_text("psgld", v.psgld)
+    m.maybe_text("stopid", v.stopid)
+    m.maybe_int("stopstatus", v.stopstatus)
+    m.maybe_int("timepointid", v.timepointid)
+    m.maybe_int("sequence", v.sequence)
+    m.maybe_int("gtfsseq", v.gtfsseq)
+    m.maybe_text("srvtmstmp", v.srvtmstmp.map({ move at => cs.bus_tracker.text.iso(at) }))
+    m.maybe_int("blk", v.blk)
+    m.maybe_int("stst", v.stst)
+    m.maybe_text("stsd", v.stsd.map({ move day => cs.bus_tracker.text.date(day) }))
+    out.push_bytes("{")
+    out.push_bytes(m.out.view_of())
+    out.push_bytes("}")
+}
+
+/// Query parameters as a JSON object, in order.
+pub fn params_json(params: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("{")
+    for i in 0..params.len() {
+        if i > 0 { out.push_bytes(", ") }
+        let (name, value) = params[i].clone()
+        cs.bus_tracker.text.push_json(mut out, name)
+        out.push_bytes(": ")
+        cs.bus_tracker.text.push_json(mut out, value)
+    }
+    out.push_bytes("}")
+    out.to_str() ?? ""
+}
+
+pub fn encode(polled: Polled) -> str {
+    let record = polled.record
+    let m = Members { out: std.bytes.Bytes.new() }
+    m.out.push_bytes("{")
+    m.text("poll_id", polled.poll_id.text())
+    m.raw("request_number", "${polled.request_number}")
+    m.text("call", record.request.call)
+    m.raw("params", params_json(record.request.params))
+    match record.raw {
+        .Some(raw) => m.text("raw", std.enc.base64_str(raw, .Standard)),
+        .None => m.raw("raw", "null"),
+    }
+    m.maybe_int("http_status", record.http_status)
+    m.maybe_text("error", record.error)
+    m.text("request_start_time", cs.bus_tracker.text.iso(record.started_at))
+    m.text("request_end_time", cs.bus_tracker.text.iso(record.ended_at))
+    m.name("parsed")
+    m.out.push_bytes("[")
+    for i in 0..record.parsed.len() {
+        if i > 0 { m.out.push_bytes(", ") }
+        push_vehicle(mut m.out, record.parsed[i])
+    }
+    m.out.push_bytes("]}")
+    m.out.to_str() ?? ""
+}
+
+fn part(entry: std.json.DocNode, name: str) -> std.json.DocNode from { entry } fails { NotAnEntry } {
+    entry.get(name) ?? fail NotAnEntry {}
+}
+
+fn text(entry: std.json.DocNode, name: str) -> str fails { NotAnEntry } {
+    part(entry, name)?.as_str() ?? fail NotAnEntry {}
+}
+
+fn maybe_text(entry: std.json.DocNode, name: str) -> Option<str> fails { NotAnEntry } {
+    let value = part(entry, name)?
+    if value.is_null() { return .None }
+    .Some(value.as_str() ?? fail NotAnEntry {})
+}
+
+fn int(entry: std.json.DocNode, name: str) -> i64 fails { NotAnEntry } {
+    part(entry, name)?.as_i64() ?? fail NotAnEntry {}
+}
+
+fn maybe_int(entry: std.json.DocNode, name: str) -> Option<i64> fails { NotAnEntry } {
+    let value = part(entry, name)?
+    if value.is_null() { return .None }
+    .Some(value.as_i64() ?? fail NotAnEntry {})
+}
+
+fn float(entry: std.json.DocNode, name: str) -> f64 fails { NotAnEntry } {
+    part(entry, name)?.as_f64() ?? fail NotAnEntry {}
+}
+
+fn time(s: str) -> i64 fails { NotAnEntry } { cs.bus_tracker.text.parse_iso(s) ?? fail NotAnEntry {} }
+
+fn vehicle(entry: std.json.DocNode) -> cs.bus_tracker.Vehicle fails { NotAnEntry } {
+    let served = maybe_text(entry, "srvtmstmp")?
+    let service_day = maybe_text(entry, "stsd")?
+    cs.bus_tracker.Vehicle {
+        vid: text(entry, "vid")?,
+        tmstmp: time(text(entry, "tmstmp")?)?,
+        lat: float(entry, "lat")?,
+        lon: float(entry, "lon")?,
+        hdg: int(entry, "hdg")?,
+        pid: int(entry, "pid")?,
+        rt: text(entry, "rt")?,
+        des: text(entry, "des")?,
+        pdist: int(entry, "pdist")?,
+        dly: part(entry, "dly")?.as_bool() ?? fail NotAnEntry {},
+        spd: maybe_int(entry, "spd")?,
+        tatripid: text(entry, "tatripid")?,
+        tablockid: text(entry, "tablockid")?,
+        origtatripno: text(entry, "origtatripno")?,
+        zone: maybe_text(entry, "zone")?,
+        mode: int(entry, "mode")?,
+        psgld: maybe_text(entry, "psgld")?,
+        stopid: maybe_text(entry, "stopid")?,
+        stopstatus: maybe_int(entry, "stopstatus")?,
+        timepointid: maybe_int(entry, "timepointid")?,
+        sequence: maybe_int(entry, "sequence")?,
+        gtfsseq: maybe_int(entry, "gtfsseq")?,
+        srvtmstmp: if served is .Some(s) { .Some(time(s)?) } else { .None },
+        blk: maybe_int(entry, "blk")?,
+        stst: maybe_int(entry, "stst")?,
+        stsd: if service_day is .Some(s) { .Some(cs.bus_tracker.text.parse_date(s) ?? fail NotAnEntry {}) } else { .None },
+    }
+}
+
+/// The polled request `encode` wrote.
+pub fn decode(data: [u8]) -> Polled fails { NotAnEntry } {
+    let doc = std.json.Doc.parse_bytes(data) ?? fail NotAnEntry {}
+    let entry = doc.root()
+    let params: Vec<(str, str)> = []
+    let listed = part(entry, "params")?
+    if !listed.is_object() { fail NotAnEntry {} }
+    let each = listed.fields()
+    while each.next(listed) is .Some(field) {
+        params.push((field.key_str(), field.value.as_str() ?? fail NotAnEntry {}))
+    }
+    let raw: Option<Vec<u8>> = match maybe_text(entry, "raw")? {
+        .Some(s) => .Some(std.enc.base64_decode_vec(s, .Standard) ?? fail NotAnEntry {}),
+        .None => .None,
+    }
+    let parsed: Vec<cs.bus_tracker.Vehicle> = []
+    let vehicles = part(entry, "parsed")?
+    if !vehicles.is_array() { fail NotAnEntry {} }
+    let elems = vehicles.elems()
+    while elems.next(vehicles) is .Some(item) { parsed.push(vehicle(item)?) }
+    Polled {
+        poll_id: std.Uuid.parse(text(entry, "poll_id")?) ?? fail NotAnEntry {},
+        request_number: int(entry, "request_number")?,
+        record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Vehicle> {
+            request: cs.bus_tracker.RequestArgs { call: text(entry, "call")?, params },
+            raw,
+            http_status: maybe_int(entry, "http_status")?,
+            error: maybe_text(entry, "error")?,
+            started_at: time(text(entry, "request_start_time")?)?,
+            ended_at: time(text(entry, "request_end_time")?)?,
+            parsed,
+        },
+    }
+}

@@ -1,0 +1,257 @@
+/// The poller in virtual time: a day of polls takes milliseconds, and every run is one of many interleavings.
+namespace cs.ingest
+
+/// 2026-11-20 14:16 UTC, a Friday morning in Chicago, in nanoseconds since the epoch.
+const FRIDAY: u64 = 1_795_184_160_000_000_000
+const SECONDS: u64 = 1_000_000_000
+
+/// What the test's Bus Tracker does with a poll of routes, by the first one's name.
+fn fleet_body(route: str, at: i64) -> str {
+    if route == "empty" { return "{\"bustime-response\": {\"error\": [{\"rt\": \"empty\", \"msg\": \"No data found for parameter\"}]}}" }
+    if route == "rejected" { return "{\"bustime-response\": {\"error\": [{\"msg\": \"Invalid API access key supplied\"}]}}" }
+    if route == "limit" { return "{\"bustime-response\": {\"error\": [{\"msg\": \"Transaction limit for current day has been exceeded.\"}]}}" }
+    let local = cs.bus_tracker.text.iso((at + cs.core.chicago_offset(at)) / cs.core.SECOND * cs.core.SECOND)
+    let tmstmp = "${local[0..4]}${local[5..7]}${local[8..10]} ${local[11..19]}"
+    "{\"bustime-response\": {\"vehicle\": [{\"vid\": \"v$route\", \"tmstmp\": \"$tmstmp\", \"lat\": \"41.9\", \"lon\": \"-87.6\", \"hdg\": \"90\", \"pid\": 954, \"rt\": \"$route\", \"des\": \"Loop\", \"pdist\": 120, \"dly\": false, \"tatripid\": \"1\", \"tablockid\": \"2\", \"origtatripno\": \"3\", \"zone\": \"\", \"mode\": 1, \"psgld\": \"N/A\"}]}}"
+}
+
+/// One poll the test's Bus Tracker answered: its routes, and when it was asked and had answered, on the wall clock.
+@derive(Eq, Show)
+struct Poll { routes: str, from: i64, to: i64 }
+
+shareable service FleetControl {
+    fn polls() -> Vec<Poll>;
+}
+
+fn no_polls() -> Mutex<Vec<Poll>> { Mutex.new([]) }
+
+layer Fleet(slow_ns: u64): cs.bus_tracker.Cta, FleetControl needs { std.sys.Clock } {
+    let seen: Mutex<Vec<Poll>> = no_polls()
+    fn get(request: cs.bus_tracker.RequestArgs, timeout_ns: u64) -> cs.bus_tracker.Reply fails { cs.bus_tracker.NoResponse } {
+        let (_, routes) = request.params[0].clone()
+        let from = cs.bus_tracker.now()
+        if routes == "slow" { std.sys.Clock.sleep(std.time.nanos(slow_ns)) }
+        let to = cs.bus_tracker.now()
+        let body = fleet_body(routes, to)
+        seen.with({ mut list: Vec<Poll> => list.push(Poll { routes, from, to }) })
+        cs.bus_tracker.Reply { status: 200, body: std.bytes.of_str(body) }
+    }
+    fn polls() -> Vec<Poll> { seen.with({ mut list: Vec<Poll> => list.clone() }) }
+}
+
+layer Timetable.Fixed(departs_in_s: Option<i64>, down: bool): Timetable {
+    fn bus_routes(day: i64, at: i64) -> Vec<str> fails { DatabaseError } {
+        if down { fail DatabaseError.Down { name: "Io" } }
+        ["22", "66"]
+    }
+    fn next_departure(routes: [str], after: i64) -> Option<i64> fails { DatabaseError } {
+        if down { fail DatabaseError.Down { name: "Io" } }
+        departs_in_s.map({ move s => after + s * cs.core.SECOND })
+    }
+}
+
+layer VirtualTime = { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.Log.Null }
+
+fn let_pass(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+
+fn start_on_friday(seed: u64) needs { std.sys.Clock } {
+    std.tasks.fiber_seed(seed)
+    std.sys.Clock.sleep(std.time.nanos(FRIDAY - std.sys.Clock.now()))
+}
+
+/// The poll ID, request number and routes of each entry on the stream.
+fn on_stream() -> Vec<(str, str)> needs { RedisControl } {
+    let found: Vec<(str, str)> = []
+    for entry in RedisControl.entries(STREAM) {
+        let polled = decode(entry.polled() ?? continue) ?? continue
+        found.push(("${polled.poll_id.text()} ${polled.request_number}", cs.bus_tracker.text.iso(polled.record.started_at)))
+    }
+    found
+}
+
+fn polls_of(routes: str) -> Vec<Poll> needs { FleetControl } {
+    let found: Vec<Poll> = []
+    for each in FleetControl.polls() { if each.routes == routes { found.push(each.clone()) } }
+    found
+}
+
+test "every group is polled once in 30 s, and every request reaches the stream" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(0), Timetable.Fixed(.None, false), Redis.Memory, Stop.After(175 * SECONDS) } {
+            let ended = poll_groups([["22"], ["66"]])
+            assert ended == Ended { key_rejected: false, unsent: 0 }
+            for routes in ["22", "66"] {
+                let polls = polls_of(routes)
+                assert polls.len() == 6
+                for i in 1..polls.len() { assert polls[i].from - polls[i - 1].from == MIN_GAP }
+            }
+            assert on_stream().len() == 12
+            assert RedisControl.text_at("bus_tracker:requests:2026-11-20") == .Some("12")
+            assert RedisControl.hash_at(LAST_REQUEST, "22") == .Some("2026-11-20T14:18:30")
+        }
+    }
+}
+
+test "a slow group is never polled twice at once, and holds up no other" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(45 * SECONDS), Timetable.Fixed(.None, false), Redis.Memory, Stop.After(170 * SECONDS) } {
+            let _ = poll_groups([["slow"], ["22"]])
+            let slow = polls_of("slow")
+            assert slow.len() == 3
+            for i in 1..slow.len() { assert slow[i].from >= slow[i - 1].to }
+            assert polls_of("22").len() == 6
+            // The last slow poll was in flight at the stop, and still reached the stream.
+            assert on_stream().len() == 9
+        }
+    }
+}
+
+test "through any Redis outage no poll is lost or made twice, and the stream keeps their order" (seed: u64, mut t: std.Tape) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(0), Timetable.Fixed(.None, false), Redis.Memory, Stop.After(300 * SECONDS) } {
+            let start = std.sys.Clock.now()
+            // Every outage is over by 325 s: the buffer has until 30 s after the stop.
+            for _ in 0..t.pick(5) {
+                let begins = t.pick(270_000)
+                let from = start + begins * 1_000_000
+                let loss: Loss = if t.pick(2) == 0 { .Request } else { .Answer }
+                RedisControl.fail_between(from, from + t.pick(std.num.min<u64>(120_000, 325_000 - begins)) * 1_000_000, loss)
+            }
+            let ended = poll_groups([["22"], ["66"], ["slow"]])
+            assert ended == Ended { key_rejected: false, unsent: 0 }
+            let polls = FleetControl.polls()
+            for routes in ["22", "66", "slow"] {
+                let made = polls_of(routes)
+                for i in 1..made.len() { assert made[i].from - made[i - 1].from >= MIN_GAP }
+            }
+            // Each request is there, repeated only next to itself: a try whose answer was lost.
+            let distinct: Vec<str> = []
+            let times: Vec<str> = []
+            for (id, at) in on_stream() {
+                if distinct.len() > 0 && distinct[distinct.len() - 1] == id { continue }
+                assert !distinct.contains(id)
+                distinct.push(id.clone())
+                times.push(at.clone())
+            }
+            assert distinct.len() == polls.len()
+            for i in 1..times.len() { assert times[i - 1] <= times[i] }
+        }
+    }
+}
+
+test "a stop while Redis is down gives the buffer 30 s, and counts what it didn't take" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(0), Timetable.Fixed(.None, false), Redis.Memory, Stop.After(100 * SECONDS) } {
+            let start = std.sys.Clock.now()
+            RedisControl.fail_between(start + 50 * SECONDS, start + 10_000 * SECONDS, .Request)
+            let ended = poll_groups([["22"], ["66"]])
+            // Polls at 0 and 30 s are in Redis; those at 60 and 90 s aren't.
+            assert ended == Ended { key_rejected: false, unsent: 4 }
+            assert std.sys.Clock.now() - start <= 131 * SECONDS
+            assert on_stream().len() == 4
+        }
+    }
+}
+
+test "a poller restarted keeps each group's 30 s from its last request" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(0), Timetable.Fixed(.None, false), Redis.Memory } {
+            provide { Stop.After(40 * SECONDS) } { let _ = poll_groups([["22"]]) }
+            provide { Stop.After(40 * SECONDS) } { let _ = poll_groups([["22"]]) }
+            let polls = polls_of("22")
+            assert polls.len() == 3
+            for i in 1..polls.len() { assert polls[i].from - polls[i - 1].from >= MIN_GAP }
+        }
+    }
+}
+
+test "a rejected key ends polling with exit 1, and a poller restarted with it waits without polling" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        let ring = log.Ring.Buffer.new(64)
+        defer ring.close()
+        provide { log.Ring(ring), Fleet(0), Redis.Memory, Timetable.Fixed(.None, false) } {
+            let key = std.Redacted.new("a-made-up-key")
+            provide { Stop.After(500 * SECONDS) } {
+                assert poll_groups([["22"], ["rejected"]]) == Ended { key_rejected: true, unsent: 0 }
+                assert FleetControl.polls().len() == 2
+                remember_rejection(key, cs.bus_tracker.now())
+            }
+            provide { Stop.After(500 * SECONDS) } { assert serve(key) == 1 }
+            assert FleetControl.polls().len() == 2
+            assert RedisControl.hash_at(KEY_REJECTED, "key") == .Some(key_fingerprint(key))
+            provide { Stop.After(40 * SECONDS) } { assert serve(std.Redacted.new("another-key")) == 0 }
+            assert FleetControl.polls().len() > 2
+        }
+        let stops: Vec<str> = []
+        for record in ring.snapshot() {
+            if record.msg.starts_with("stop: ") { stops.push(record.msg.clone()) }
+            assert !record.msg.contains("made-up")
+        }
+        assert stops[0] == "stop: stop requested while waiting for a new key; nothing polled; exit 1"
+        assert stops[1] == "stop: stop requested; every request sent to the stream; exit 0"
+    }
+}
+
+test "the daily limit blocks every group until midnight in Chicago, a restart included" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(0), Timetable.Fixed(.None, false), Redis.Memory } {
+            provide { Stop.After(200 * SECONDS) } { let _ = poll_groups([["limit"], ["22"]]) }
+            assert FleetControl.polls().len() == 2
+            assert RedisControl.text_at(BLOCKED_UNTIL) == .Some("2026-11-21T06:00:00")
+            let_pass((15 * 60 + 35) * 60)
+            provide { Stop.After(900 * SECONDS) } { let _ = poll_groups([["22"]]) }
+            let polls = FleetControl.polls()
+            assert cs.bus_tracker.text.iso(polls[2].from)[0..16] == "2026-11-21T06:00"
+        }
+    }
+}
+
+test "an empty group waits for its next departure, an hour with none, 30 s when the schedule can't be read" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        let cases: [(Option<i64>, bool, i64); 4] = [(.Some(1200), false, 1200), (.Some(5), false, 30), (.None, false, 3600), (.None, true, 30)]
+        for (departs, down, gap) in cases {
+            provide { Fleet(0), Timetable.Fixed(departs, down), Redis.Memory, Stop.After((gap.to_u64() + 5) * SECONDS) } {
+                let _ = poll_groups([["empty"]])
+                let polls = polls_of("empty")
+                assert polls[1].from - polls[0].from == gap * cs.core.SECOND
+            }
+        }
+    }
+}
+
+test "groups wait for a schedule, and a stop ends the wait" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Timetable.Fixed(.None, true), Stop.After(100 * SECONDS) } { assert load_groups() == [] }
+        provide { Timetable.Fixed(.None, false), Stop.After(100 * SECONDS) } { assert load_groups() == [["22", "66"]] }
+    }
+}
+
+test "a poll's ID is the one Python gives it" {
+    let id = poll_id(VEHICLE_POLLS, ["22", "66"], 1_795_184_160_000_000)
+    assert id.version() == 5
+    assert id.text() == "6801f310-3429-50eb-a77c-6a79d1fd82d1"
+}
+
+test "with the buffer full no group is polled" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Fleet(0), Timetable.Fixed(.None, false), Redis.Memory, Stop.After(600 * SECONDS) } {
+            // Nothing takes from it.
+            let buffer = Buffer { capacity: 4, requests: std.sync.Channel.new<Polled>(4), unsent: std.sync.Atomic.new<u64>(0) }
+            assert !poll_until_stopped([["22"]], buffer)
+            assert FleetControl.polls().len() == 4
+            let Buffer { requests, .. } = buffer
+            requests.close()
+            requests.release()
+        }
+    }
+}

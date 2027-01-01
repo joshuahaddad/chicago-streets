@@ -1,0 +1,218 @@
+/// The stream's message, and the writer against a Redis and a Postgres in memory.
+namespace cs.ingest
+
+/// The rows the writer committed, by poll ID, request number and vehicle.
+shareable service RowsControl {
+    fn rows() -> Vec<str>;
+    /// The next writes fail as `failures` say; `.None` lets one through.
+    fn fail_next(move failures: Vec<Option<DatabaseError>>);
+    /// Whether Postgres answers at all.
+    fn set_up(up: bool);
+}
+
+struct Table { rows: Vec<str>, failures: std.VecDeque<Option<DatabaseError>>, up: bool = true }
+
+fn empty_table() -> Mutex<Table> { Mutex.new(Table { rows: [], failures: std.VecDeque.new() }) }
+
+/// Refuses a vehicle with a NUL byte in its route, as Postgres does, on every attempt.
+fn write_rows(mut t: Table, polled: Polled) fails { DatabaseError } {
+    if t.failures.pop_front() is .Some(.Some(failure)) { fail failure }
+    for v in polled.record.parsed { if v.rt.contains("\0") { fail DatabaseError.Refused { name: "22021" } } }
+    let request = "${polled.poll_id.text()} ${polled.request_number}"
+    let rows: Vec<str> = [request.clone()]
+    for v in polled.record.parsed { rows.push("$request ${v.vid}") }
+    for row in rows { if !t.rows.contains(row) { t.rows.push(row.clone()) } }
+}
+
+layer Rows.Memory: Rows, RowsControl {
+    let table: Mutex<Table> = empty_table()
+    fn ready() fails { DatabaseError } { if !table.with({ mut t: Table => t.up }) { fail DatabaseError.Down { name: "Io" } } }
+    fn set_up(up: bool) { table.with({ mut t: Table => t.up = up }) }
+    fn write(polled: Polled) fails { DatabaseError } { table.with({ mut t: Table => write_rows(mut t, polled)? }) }
+    fn rows() -> Vec<str> { table.with({ mut t: Table => t.rows.clone() }) }
+    fn fail_next(move failures: Vec<Option<DatabaseError>>) {
+        table.with({ mut t: Table => for each in move failures { t.failures.push_back(each) } })
+    }
+}
+
+fn a_vehicle(vid: str, rt: str) -> cs.bus_tracker.Vehicle {
+    cs.bus_tracker.Vehicle {
+        vid: vid.clone(), tmstmp: 1_795_184_160_000_000, lat: 41.9, lon: -87.6, hdg: 90, pid: 954, rt: rt.clone(), des: "Loop", pdist: 120,
+        dly: false, spd: .None, tatripid: "1", tablockid: "2", origtatripno: "3", zone: .None, mode: 1, psgld: .None, stopid: .None,
+        stopstatus: .None, timepointid: .None, sequence: .None, gtfsseq: .None, srvtmstmp: .None, blk: .None, stst: .None, stsd: .None,
+    }
+}
+
+fn a_poll(number: u64, move vehicles: Vec<cs.bus_tracker.Vehicle>) -> Polled {
+    Polled {
+        poll_id: std.Uuid { hi: 7, lo: number },
+        request_number: 1,
+        record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Vehicle> {
+            request: cs.bus_tracker.RequestArgs { call: "getvehicles", params: [("rt", "22"), ("format", "json")] },
+            raw: .Some(std.bytes.of_str("{}")), http_status: .Some(200), error: .None,
+            started_at: 1_795_184_160_000_000, ended_at: 1_795_184_160_250_000, parsed: vehicles,
+        },
+    }
+}
+
+fn draw_vehicle(mut t: std.Tape) -> cs.bus_tracker.Vehicle {
+    let v = a_vehicle(t.utf8(8), t.utf8(4))
+    v.lat = t.int_span(-90_000_000, 90_000_000).to_f64() / 1_000_000.0
+    v.lon = t.int_span(-180_000_000, 180_000_000).to_f64() / 1_000_000.0
+    v.dly = t.bool()
+    if t.bool() {
+        v.spd = .Some(t.int_span(0, 99))
+        v.zone = .Some(t.utf8(6))
+        v.psgld = .Some("FULL")
+        v.stopid = .Some(t.utf8(6))
+        v.stopstatus = .Some(1)
+        v.timepointid = .Some(2)
+        v.sequence = .Some(3)
+        v.gtfsseq = .Some(4)
+        v.srvtmstmp = .Some(t.int_span(0, 4_000_000_000_000_000))
+        v.blk = .Some(5)
+        v.stst = .Some(6)
+        v.stsd = .Some(t.int_span(0, 40_000))
+    }
+    v
+}
+
+test "any polled request survives the stream's encoding unchanged" (seed: u64, mut t: std.Tape) {
+    for i in 0..20u64 {
+        let vehicles: Vec<cs.bus_tracker.Vehicle> = []
+        for _ in 0..t.pick(4) { vehicles.push(draw_vehicle(mut t)) }
+        let polled = a_poll(i, vehicles)
+        if t.bool() {
+            polled.record.raw = .Some(t.bytes(40))
+            polled.record.request.params.push((t.utf8(5), t.utf8(5)))
+        } else {
+            polled.record.raw = .None
+            polled.record.http_status = .None
+            polled.record.error = .Some("Transient")
+        }
+        let encoded = encode(polled)
+        let again = decode(std.bytes.of_str(encoded))?
+        assert again.poll_id == polled.poll_id
+        assert again.record.request == polled.record.request
+        assert again.record.raw == polled.record.raw
+        assert again.record.parsed == polled.record.parsed
+        assert encode(again) == encoded
+    }
+}
+
+test "bytes that are no message are refused, and never trap" (seed: u64, mut t: std.Tape) {
+    let good = std.bytes.of_str(encode(a_poll(1, [a_vehicle("8123", "22")])))
+    for _ in 0..40 {
+        let cut = good.clone()
+        for _ in 0..1 + t.pick(3) { cut[t.pick(cut.len())] = t.pick(256).to_u8() }
+        let _ = try decode(cut)
+        cut.truncate(t.pick(good.len()))
+        assert (try decode(cut)) is .Err(_)
+    }
+}
+
+test "an added request is written once and leaves the stream" {
+    provide { std.sys.Clock.Test, std.Log.Null, Redis.Memory, Rows.Memory } {
+        ensure_group()?
+        ensure_group()?
+        add(a_poll(1, [a_vehicle("8123", "22"), a_vehicle("8124", "22")]))?
+        // A writer that died between its commit and its XACK: the entry is still pending on restart.
+        let taken = read_entry(">", 0)?
+        assert taken is .Some(_)
+        Rows.write(a_poll(1, [a_vehicle("8123", "22"), a_vehicle("8124", "22")]))?
+        assert consume(0)? == 1
+        assert RowsControl.rows().len() == 3
+        assert RedisControl.entries(STREAM).len() == 0
+        assert consume(0)? == 0
+    }
+}
+
+test "an entry that never writes is set aside after 5 deliveries and the rest go on" {
+    for poison in ["not json", encode(a_poll(1, [a_vehicle("8123", "2\u{0}2")]))] {
+        provide { std.sys.Clock.Test, std.Log.Null, Redis.Memory, Rows.Memory } {
+            ensure_group()?
+            let _ = Redis.run(command(["XADD", STREAM, "*", FIELD, poison.clone()]))?
+            add(a_poll(2, [a_vehicle("9999", "22")]))?
+            // The poison entry is delivered once per pass; the good one lands on the second.
+            let passes: Vec<u64> = []
+            for _ in 0..MAX_DELIVERIES { passes.push(consume(0)?) }
+            assert passes == [0, 1, 0, 0, 0]
+            assert RowsControl.rows().len() == 2
+            assert RedisControl.entries(STREAM).len() == 0
+            let dead = RedisControl.entries(DEAD_STREAM)
+            assert dead.len() == 1
+            let error = if poison == "not json" { "NotAnEntry" } else { "22021" }
+            assert dead[0].fields == [std.bytes.of_str(s) for s in [FIELD, poison.clone(), "error", error, "source_id", "1-0"]]
+        }
+    }
+}
+
+test "a full Redis leaves an entry due to be set aside pending, and the rest go on" {
+    provide { std.sys.Clock.Test, std.Log.Null, Redis.Memory, Rows.Memory } {
+        ensure_group()?
+        let _ = Redis.run(command(["XADD", STREAM, "*", FIELD, "not json"]))?
+        for _ in 0..MAX_DELIVERIES - 1 { let _ = consume(0)? }
+        add(a_poll(2, [a_vehicle("9999", "22")]))?
+        RedisControl.set_room(0)
+        assert consume(0)? == 1
+        assert RedisControl.entries(STREAM).len() == 1
+        assert RedisControl.entries(DEAD_STREAM).len() == 0
+        RedisControl.set_room(10)
+        assert consume(0)? == 0
+        assert RedisControl.entries(STREAM).len() == 0
+        assert RedisControl.entries(DEAD_STREAM).len() == 1
+    }
+}
+
+test "whatever fails between Redis, the writer and Postgres, each request's rows are there once" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.SimClock, std.Log.Null, Redis.Memory, Rows.Memory } {
+        let want: Vec<str> = []
+        for i in 0..1 + t.pick(8) {
+            add(a_poll(i, [a_vehicle("8123", "22")]))?
+            let id = a_poll(i, []).poll_id.text()
+            want.push("$id 1")
+            want.push("$id 1 8123")
+        }
+        let losses: Vec<Option<Loss>> = []
+        for _ in 0..t.pick(20) { losses.push(match t.pick(3) { 0 => .Some(.Request), 1 => .Some(.Answer), _ => .None }) }
+        RedisControl.fail_next(losses)
+        let failures: Vec<Option<DatabaseError>> = []
+        for _ in 0..t.pick(10) { failures.push(if t.bool() { .Some(.Down { name: "Io" }) } else { .None }) }
+        RowsControl.fail_next(failures)
+        provide { Stop.After(300 * 1_000_000_000) } {
+            // No wait for a new entry in this Redis: a pass takes no time, so each is followed by a second's sleep.
+            while !Stop.wait(1_000_000_000) {
+                let _ = try ensure_group()
+                let _: Option<u64> = try consume(0)
+            }
+        }
+        assert RowsControl.rows().len() == want.len()
+        for row in want { assert RowsControl.rows().contains(row) }
+        assert RedisControl.entries(STREAM).len() == 0
+        assert RedisControl.entries(DEAD_STREAM).len() == 0
+    }
+}
+
+test "an outage of Postgres counts against no entry, however long" {
+    provide { std.sys.Clock.Test, std.Log.Null, Redis.Memory, Rows.Memory } {
+        ensure_group()?
+        add(a_poll(1, [a_vehicle("8123", "22")]))?
+        RowsControl.set_up(false)
+        for _ in 0..8 { assert !passes() }
+        assert deliveries("1-0")? == 0
+        RowsControl.set_up(true)
+        // Lost in the middle of a write, again and again.
+        let losses: Vec<Option<DatabaseError>> = [.Some(.Down { name: "Io" }) for _ in 0..8]
+        RowsControl.fail_next(losses)
+        for _ in 0..8 { assert !passes() }
+        assert RedisControl.entries(DEAD_STREAM).len() == 0
+        assert passes()
+        assert RowsControl.rows().len() == 2
+    }
+}
+
+/// Whether a pass got to its end.
+fn passes() -> bool needs { Redis, Rows, std.Log } {
+    let written: Option<u64> = try consume(0)
+    written is .Some(_)
+}

@@ -1,0 +1,117 @@
+/// The one connection to Redis a service holds, opened when first used and opened again after it's lost.
+namespace cs.ingest
+
+/// One command: its name and arguments, as bytes.
+@derive(Eq, Show)
+pub struct Command { pub args: Vec<Vec<u8>> }
+
+pub fn command(args: [str]) -> Command {
+    let bytes: Vec<Vec<u8>> = []
+    for arg in args { bytes.push(std.bytes.of_str(arg)) }
+    Command { args: bytes }
+}
+
+/// Redis, one command or one transaction at a time.
+pub shareable service Redis {
+    fn run(move command: Command) -> redis.Value fails { redis.Error };
+    /// The commands between MULTI and EXEC, sent together: all of them happen, or none.
+    fn atomically(move commands: Vec<Command>) -> Vec<redis.Value> fails { redis.Error };
+}
+
+/// The name of an error, for a log: the message of a connection error could hold the address.
+pub fn redis_error_name(e: redis.Error) -> str {
+    match e {
+        .Config(_) => "Config",
+        .Io(_) => "Io",
+        .Timeout(_) => "Timeout",
+        .Protocol(_) => "Protocol",
+        .Server(s) => s.code(),
+        .Auth(_) => "Auth",
+        .Tls(_) => "Tls",
+        .TypeMismatch { .. } => "TypeMismatch",
+        .Closed => "Closed",
+        .BufferLimit(_) => "BufferLimit",
+        .Unsupported(_) => "Unsupported",
+    }
+}
+
+/// Whether a full Redis refused the command.
+pub fn is_full(e: redis.Error) -> bool {
+    match e {
+        .Server(s) => s.code() == "OOM",
+        _ => false,
+    }
+}
+
+fn args_of(move command: Command) -> Vec<redis.Arg> {
+    let args: Vec<redis.Arg> = []
+    for arg in move command.args { args.push(.Bytes(arg)) }
+    args
+}
+
+fn exchange(mut client: redis.Client, commands: [Command], atomic: bool) -> Vec<redis.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { redis.Error }
+{
+    if !atomic { return [client.cmd(args_of(commands[0].clone()))?] }
+    let batch = redis.Pipeline.new()
+    batch.cmd_strs(["MULTI"])
+    for command in commands { batch.cmd(args_of(command.clone())) }
+    batch.cmd_strs(["EXEC"])
+    let replies = client.exec_pipeline(move batch)?
+    let last: redis.Value = .Null
+    for reply in move replies {
+        // The first refusal is the one that says why: EXEC only answers that the transaction was discarded.
+        last = match move reply {
+            .Ok(value) => value,
+            .Err(e) => fail redis.Error.Server(e),
+        }
+    }
+    last.into_array()?
+}
+
+fn close_line(move held: Mutex<Option<redis.Client>>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if held.into_inner() is .Some(client) { client.close() }
+}
+
+fn use_line(mut held: Option<redis.Client>, config: redis.Config, commands: [Command], atomic: bool) -> Vec<redis.Value>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { redis.Error }
+{
+    // Redis may have closed a connection that sat idle, or restarted: one that was open already gets a second
+    // try on a new one. The first try may have arrived, so a command can run twice, as with redis-py.
+    let again = held is .Some(_)
+    loop {
+        let client = match held.take() {
+            .Some(open) => open,
+            .None => redis.Client.connect(config)?,
+        }
+        let answer = try exchange(mut client, commands, atomic)
+        let lost = client.is_closed()
+        if lost {
+            client.close()
+        } else if std.mem.replace<Option<redis.Client>>(mut held, .Some(client)) is .Some(other) {
+            other.close()
+        }
+        match move answer {
+            .Ok(values) => return values,
+            .Err(e) => if !(lost && again) { fail e },
+        }
+        again = false
+    }
+}
+
+/// Redis over its one connection, which callers take in turn.
+pub layer Redis.Live(move config: redis.Config): Redis
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+{
+    let held: Mutex<Option<redis.Client>> = Mutex.new(.None)
+    defer close_line(move held)
+    fn run(move command: Command) -> redis.Value fails { redis.Error } {
+        let values = held.with({ mut client: Option<redis.Client> => use_line(mut client, config, [command], false)? })
+        values.pop() ?? .Null
+    }
+    fn atomically(move commands: Vec<Command>) -> Vec<redis.Value> fails { redis.Error } {
+        held.with({ mut client: Option<redis.Client> => use_line(mut client, config, commands, true)? })
+    }
+}
