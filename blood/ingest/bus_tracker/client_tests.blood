@@ -1,0 +1,196 @@
+namespace cs.bus_tracker
+
+fn vehicle(vid: str, rt: str) -> str { bus("\"vid\":\"$vid\",\"rt\":\"$rt\"") }
+
+fn error(msg: str, rt: str) -> str { if rt == "" { "{\"msg\":\"$msg\"}" } else { "{\"rt\":\"$rt\",\"msg\":\"$msg\"}" } }
+
+fn answer(records: [str], errors: str) -> Scripted { Scripted.ok(vehicles_body(records, errors)) }
+
+fn vids(got: Collected<Vehicle>) -> Vec<str> { [got.at(i).vid.clone() for i in 0..got.kept.len()] }
+
+fn errors_of(got: Collected<Vehicle>) -> Vec<str> { [r.error.clone() ?? "-" for r in got.requests] }
+
+fn routes_asked() -> Vec<str> needs { ScriptControl } { [a.request.params[0].1.clone() for a in ScriptControl.asked()] }
+
+/// Settings that leave room for all four attempts to time out.
+const PATIENT: RetrySettings = RetrySettings { deadline_ns: 60_000_000_000 }
+const SECOND_NS: u64 = 1_000_000_000
+
+test "a call that works first time asks once with every parameter" {
+    let steps: Vec<Scripted> = [answer([vehicle("1", "22"), vehicle("2", "36")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22", "36"], RetrySettings {})
+        let request = RequestArgs { call: "getvehicles", params: [("rt", "22,36"), ("format", "json"), ("tmres", "s")] }
+        assert ScriptControl.asked() == [Asked { request, timeout_ns: 5 * SECOND_NS }]
+        assert vids(got) == ["1", "2"]
+        assert got.empty.len() == 0 && got.failed.len() == 0 && got.dropped == 0 && got.refused == .None
+        assert got.requests[0].http_status == .Some(200) && got.requests[0].error == .None
+    }
+}
+
+test "only pending routes are asked again, and the results merge" {
+    let first = answer([vehicle("1", "22")], "${error(SERVER_ERROR, "36")},${error(NO_DATA, "8")}")
+    let steps: Vec<Scripted> = [move first, answer([vehicle("2", "36")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22", "36", "8"], RetrySettings {})
+        assert routes_asked() == ["22,36,8", "36"]
+        assert vids(got) == ["1", "2"]
+        assert got.empty == ["8"] && got.failed.len() == 0
+    }
+}
+
+test "a retried route replaces its earlier vehicles, and each record keeps what its own body held" {
+    let bad = bus("\"rt\":\"36\",\"lat\":\"north\"")
+    let steps: Vec<Scripted> = [answer([vehicle("2", "36"), bad], ""), answer([vehicle("2", "36"), vehicle("3", "36")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["36"], RetrySettings {})
+        assert vids(got) == ["2", "3"]
+        assert got.dropped == 0
+        assert [r.parsed.len() for r in got.requests] == [1, 2]
+    }
+}
+
+test "every request sent gets a record, and the waits double" {
+    let steps: Vec<Scripted> = [Scripted.lost(), Scripted.status(503, "<html>"), Scripted.status(429, ""), answer([vehicle("1", "22")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22"], PATIENT)
+        assert errors_of(got) == ["Transient", "Transient", "Transient", "-"]
+        assert [r.http_status for r in got.requests] == [.None, .Some(503), .Some(429), .Some(200)]
+        assert got.requests[0].raw == .None
+        assert got.requests[1].raw == .Some(std.bytes.of_str("<html>"))
+        let starts = [(r.started_at - got.requests[0].started_at) / cs.core.SECOND for r in got.requests]
+        // The lost request takes its 5 s timeout, then the waits are 1, 2 and 4 s.
+        assert starts == [0, 6, 8, 12]
+        assert vids(got) == ["1"]
+    }
+}
+
+test "a route still failing at the end is listed, and its valid vehicles kept" {
+    let bad = bus("\"vid\":\"3\",\"lat\":\"north\"")
+    let steps: Vec<Scripted> = [answer([vehicle("1", "22"), bad.clone()], "") for _ in 0..4]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22"], PATIENT)
+        assert vids(got) == ["1"]
+        assert (got.dropped, got.failed.clone(), got.requests.len()) == (1, ["22"], 4)
+    }
+}
+
+test "no route answered is unavailable, with a record for every request" {
+    let steps: Vec<Scripted> = [Scripted.status(503, "x"), Scripted.lost(), answer([], error(SERVER_ERROR, "22")), Scripted.ok("<html>")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22"], PATIENT)
+        assert got.refused == .Some(Refused { why: .Unavailable, message: "rt: no answer for 22 after 4 attempts" })
+        assert errors_of(got) == ["Transient", "Transient", "-", "MalformedResponse"]
+    }
+}
+
+test "the deadline stops retrying, and cuts the last timeout to the time left" {
+    let lost: Vec<Scripted> = [Scripted.lost() for _ in 0..4]
+    provide { std.sys.Clock.Test, Cta.Script(move lost) } {
+        let got = get_vehicles(["22"], RetrySettings { deadline_ns: 12 * SECOND_NS })
+        // 5 s, a 1 s wait, 5 s: 11 s. A 2 s wait would pass 12 s.
+        assert got.requests.len() == 2
+    }
+    let slow: Vec<Scripted> = [Scripted { reply: .None, takes_ns: 9 * SECOND_NS }, Scripted.lost()]
+    provide { std.sys.Clock.Test, Cta.Script(move slow) } {
+        let _ = get_vehicles(["22"], RetrySettings { attempts: 2, deadline_ns: 12 * SECOND_NS })
+        assert [a.timeout_ns for a in ScriptControl.asked()] == [5 * SECOND_NS, 2 * SECOND_NS]
+    }
+}
+
+test "a final answer stops at once, whatever came before, and keeps every record" {
+    for (last, why) in [
+        (answer([vehicle("1", "22")], error(DAILY_LIMIT, "")), Refusal.DailyLimitExceeded),
+        (answer([vehicle("1", "22")], error("Invalid API access key supplied", "")), Refusal.KeyRejected),
+        (answer([vehicle("1", "22")], error("A message nobody has seen before", "22")), Refusal.RequestRejected),
+        (Scripted.status(404, ""), Refusal.RequestRejected),
+    ] {
+        let parsed: u64 = if last.reply is .Some(r) && r.status == 200 { 1 } else { 0 }
+        let steps: Vec<Scripted> = [Scripted.status(503, ""), last.clone(), answer([vehicle("1", "22")], "")]
+        provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+            let got = get_vehicles(["22"], RetrySettings {})
+            assert got.refused is .Some(refused) && refused.why == why
+            assert errors_of(got) == ["Transient", why.name()]
+            assert got.requests[1].parsed.len() == parsed
+            assert got.kept.len() == 0
+        }
+    }
+}
+
+test "a report is read against the request's end in the repeated hour" {
+    // The request runs from 07:30:00 to 07:30:03 UTC, in the second 01:00 to 02:00. Against its start, the report
+    // at 01:30:02 would be read as the first pass's: an hour early.
+    let begin = at("2026-11-01T07:30:00")
+    let body = vehicles_body([bus("\"tmstmp\":\"20261101 01:30:02\"")], "")
+    let steps: Vec<Scripted> = [Scripted { takes_ns: 3 * SECOND_NS, ..Scripted.ok(body) }]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        std.sys.Clock.TestControl.advance(std.time.nanos(begin.to_u64() * 1000))
+        let got = get_vehicles(["22"], RetrySettings {})
+        assert got.at(0).tmstmp == at("2026-11-01T07:30:02")
+    }
+}
+
+test "predictions ask by stop or by vehicle, in unix time" {
+    for (by, param) in [(PredictionKey.Stop, "stpid"), (PredictionKey.Vehicle, "vid")] {
+        let steps: Vec<Scripted> = [Scripted.ok("{\"bustime-response\":{}}")]
+        provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+            let got = get_predictions(by, ["9101"], RetrySettings {})
+            assert got.empty == ["9101"]
+            assert ScriptControl.asked()[0].request.params == [(param.clone(), "9101"), ("unixTime", "true"), ("format", "json"), ("tmres", "s")]
+        }
+    }
+}
+
+// --- what one answer means for each ID ---
+
+fn said(ids: [str], move dropped: Vec<Option<str>>, move errors: Vec<ErrorEntry>) -> Answer {
+    Answer { ids: [id.clone() for id in ids], dropped_ids: dropped, errors }
+}
+
+test "each route is done, empty or pending" {
+    let errors: Vec<ErrorEntry> = [ErrorEntry { msg: NO_DATA, about: .Some("8") }, ErrorEntry { msg: NO_ARRIVALS, about: .Some("7") }, ErrorEntry { msg: SERVER_ERROR, about: .Some("9") }]
+    let got = classify(said(["22", "36"], [.Some("36")], move errors), ["22", "36", "8", "7", "9"])?
+    assert [(r.id.clone(), r.status) for r in got] == [("22", .Done), ("36", .Pending), ("8", .Empty), ("7", .Empty), ("9", .Pending)]
+    assert (got[1].records.clone(), got[1].dropped) == ([1u64], 1)
+    assert [answered(r) for r in got] == [true, true, true, true, false]
+}
+
+test "a failure that names no route leaves every route pending" {
+    for answer in [said(["22"], [.None], []), said(["22"], [], [ErrorEntry { msg: SERVER_ERROR, about: .None }])] {
+        let got = classify(answer, ["22", "36"])?
+        assert got.all({ r => r.status == .Pending })
+        assert got[0].records == [0]
+    }
+}
+
+/// An answer drawn from a few routes, so records, drops and errors often name the same one.
+fn draw_answer(mut t: std.Tape) -> Answer {
+    let answer = said([], [], [])
+    for _ in 0..t.pick(5) { answer.ids.push("${t.pick(5)}") }
+    for _ in 0..t.pick(3) { answer.dropped_ids.push(if t.pick(6) == 0 { .None } else { .Some("${t.pick(5)}") }) }
+    for _ in 0..t.pick(4) {
+        let msg = match t.pick(3) { 0 => NO_DATA, 1 => NO_ARRIVALS, _ => SERVER_ERROR }
+        answer.errors.push(ErrorEntry { msg, about: if t.pick(6) == 0 { .None } else { .Some("${t.pick(5)}") } })
+    }
+    answer
+}
+
+test "classify keeps every record once, and settles no route that lost one" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let answer = draw_answer(mut t)
+        let asked = ["0", "1", "2"]
+        let got = classify(answer, asked)?
+        assert [r.id.clone() for r in got][0..3] == asked
+        let kept: Vec<u64> = []
+        for r in got {
+            for i in r.records {
+                assert answer.ids[i] == r.id
+                kept.push(i)
+            }
+            let lost = answer.dropped_ids.any({ d => d is .None || (d is .Some(id) && id == r.id) })
+            assert !(lost && r.status != .Pending)
+        }
+        kept.sort()
+        assert kept == [i for i in 0..answer.ids.len()]
+    }
+}

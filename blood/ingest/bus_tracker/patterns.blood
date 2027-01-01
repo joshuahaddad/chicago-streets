@@ -1,0 +1,77 @@
+/// `getpatterns`: a pattern, the path a bus follows, and its points.
+namespace cs.bus_tracker
+
+/// What a stop has that a waypoint doesn't. `pdist` is feet from the pattern's start.
+@derive(Eq, Show)
+pub struct Stop {
+    pub stpid: str,
+    pub stpnm: str,
+    pub pdist: f64,
+}
+
+/// One point of a pattern: a stop (`typ` "S"), or a waypoint ("W") when `stop` is `.None`.
+@derive(Eq, Show)
+pub struct PatternPoint {
+    pub seq: i64,
+    pub lat: f64,
+    pub lon: f64,
+    pub stop: Option<Stop>,
+}
+
+/// The point's `typ`, as CTA sends it.
+pub fn PatternPoint.typ(p: PatternPoint) -> str { if p.stop is .Some(_) { "S" } else { "W" } }
+
+/// One pattern. `dtrid` and `detour_points` (`dtrpt`, the original path) are set only for one a detour created.
+@derive(Eq, Show)
+pub struct Pattern {
+    pub pid: i64,
+    pub ln: f64,
+    pub rtdir: str,
+    pub dtrid: Option<str>,
+    pub points: Vec<PatternPoint>,
+    pub detour_points: Vec<PatternPoint>,
+}
+
+/// Every point of the list `field`. One malformed point drops the pattern: a path with a point missing would
+/// place a vehicle's `pdist` on the wrong line.
+fn points_of(record: std.json.DocNode, field: str) -> Vec<PatternPoint> fails { Malformed } {
+    let entries = member(record, field)?
+    if !entries.is_array() { fail Malformed { field: field.clone() } }
+    let points: Vec<PatternPoint> = []
+    points.reserve(entries.len())
+    let each = entries.elems()
+    while each.next(entries) is .Some(entry) {
+        let typ = member(entry, "typ")?.as_str() ?? ""
+        points.push(PatternPoint {
+            seq: int_field(entry, "seq")?,
+            lat: float_field(entry, "lat")?,
+            lon: float_field(entry, "lon")?,
+            stop: match typ {
+                "S" => .Some(Stop {
+                    stpid: text_field(entry, "stpid")?,
+                    stpnm: text_field(entry, "stpnm")?,
+                    pdist: float_field(entry, "pdist")?,
+                }),
+                "W" => .None,
+                _ => fail Malformed { field: "typ" },
+            },
+        })
+    }
+    points
+}
+
+impl Record for Pattern {
+    fn entries() -> str { "ptr" }
+    fn read(record: std.json.DocNode, _polled_at: i64) -> Pattern fails { Malformed } {
+        let points = points_of(record, "pt")?
+        if points.len() == 0 { fail Malformed { field: "pt" } }
+        Pattern {
+            pid: int_field(record, "pid")?,
+            ln: float_field(record, "ln")?,
+            rtdir: text_field(record, "rtdir")?,
+            dtrid: optional_text(record, "dtrid")?,
+            points,
+            detour_points: if record.get("dtrpt") is .None { [] } else { points_of(record, "dtrpt")? },
+        }
+    }
+}

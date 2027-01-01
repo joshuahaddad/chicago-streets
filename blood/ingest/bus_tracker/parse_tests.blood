@@ -1,0 +1,156 @@
+namespace cs.bus_tracker
+
+const POLLED_AT: i64 = 1795184160000000
+
+/// One vehicle as the v3 JSON sends it, with `more` members after its own: a later one of the same name wins.
+fn bus(more: str) -> str {
+    let record = "{\"vid\":\"8123\",\"tmstmp\":\"20261120 08:15:30\",\"lat\":\"41.88\",\"lon\":\"-87.63\",\"hdg\":\"358\",\"pid\":5432,\"rt\":\"22\",\"des\":\"Howard\",\"pdist\":12400,\"dly\":false,\"spd\":14,\"tatripid\":\"1001\",\"tablockid\":\"22 -701\",\"origtatripno\":\"260001\",\"zone\":\"\",\"mode\":1,\"psgld\":\"HALF_EMPTY\",\"stst\":29700,\"stsd\":\"2026-11-20\""
+    if more.len() > 0 {
+        record.push(",")
+        record.push(more)
+    }
+    record.push("}")
+    record
+}
+
+fn vehicles_body(records: [str], errors: str) -> str {
+    let list = cs.bus_tracker.text.join(records, ",")
+    "{\"bustime-response\":{\"vehicle\":[$list],\"error\":[$errors]}}"
+}
+
+fn at(iso: str) -> i64 { cs.bus_tracker.text.parse_iso(iso) ?? 0 }
+
+test "a well-formed vehicle parses into our types" {
+    let got = parse_body<Vehicle>(vehicles_body([bus("")], ""), "rt", POLLED_AT)?
+    assert got.records == [Vehicle {
+        vid: "8123", tmstmp: at("2026-11-20T14:15:30"), lat: 41.88, lon: -87.63, hdg: 358, pid: 5432, rt: "22",
+        des: "Howard", pdist: 12400, dly: false, spd: .Some(14), tatripid: "1001", tablockid: "22 -701",
+        origtatripno: "260001", zone: .None, mode: 1, psgld: .Some("HALF_EMPTY"), stopid: .None, stopstatus: .None,
+        timepointid: .None, sequence: .None, gtfsseq: .None, srvtmstmp: .None, blk: .None, stst: .Some(29700),
+        stsd: .Some(20777),
+    }]
+    assert got.answer == Answer { ids: ["22"], dropped_ids: [], errors: [] }
+}
+
+test "a malformed vehicle is dropped under its route, and the rest kept" {
+    for bad in [
+        "\"lat\":\"north\"",
+        "\"lat\":null",
+        "\"tmstmp\":\"2026-11-20T08:15:30\"",
+        "\"tmstmp\":\"20261131 08:15:30\"",
+        "\"dly\":\"false\"",
+        "\"des\":null",
+        "\"stst\":null",
+        "\"stsd\":\"soon\"",
+    ] {
+        let got = parse_body<Vehicle>(vehicles_body([bus("\"vid\":\"1\""), bus("\"rt\":\"36\",$bad"), bus("\"vid\":\"3\"")], ""), "rt", POLLED_AT)?
+        assert [v.vid.clone() for v in got.records] == ["1", "3"]
+        assert got.answer.dropped_ids == [.Some("36")]
+    }
+}
+
+test "numbers come as text or as numbers, and an unknown load is none" {
+    let got = parse_body<Vehicle>(vehicles_body([bus("\"rt\":22,\"hdg\":358.9,\"pid\":\" 54 \",\"psgld\":\"N/A\",\"zone\":null")], ""), "rt", POLLED_AT)?
+    let v = got.records[0].clone()
+    assert (v.rt, v.hdg, v.pid) == ("22", 358, 54)
+    assert v.psgld == .None && v.zone == .None
+}
+
+test "a dropped record whose route can't be read names no route" {
+    for entry in [bus("\"rt\":null"), "\"not a vehicle\"", "7"] {
+        assert parse_body<Vehicle>(vehicles_body([entry.clone()], ""), "rt", POLLED_AT)?.answer.dropped_ids == [.None]
+    }
+}
+
+test "an error entry names the ID the call asked by, or none" {
+    let got = parse_body<Vehicle>(vehicles_body([], "{\"rt\":\"8\",\"msg\":\"a\"},{\"stpid\":\"9\",\"msg\":\"b\"}"), "rt", POLLED_AT)?
+    assert got.answer.errors == [ErrorEntry { msg: "a", about: .Some("8") }, ErrorEntry { msg: "b", about: .None }]
+}
+
+test "a body that isn't a Bus Tracker response is malformed" {
+    for raw in [
+        "<html>502 Bad Gateway</html>",
+        "",
+        "[]",
+        "{\"something-else\":{}}",
+        "{\"bustime-response\":[]}",
+        "{\"bustime-response\":{\"error\":[{\"rt\":\"8\"}]}}",
+        "{\"bustime-response\":{\"vehicle\":null}}",
+    ] {
+        let malformed = try { let _ = parse_body<Vehicle>(raw, "rt", POLLED_AT)?; false } catch { MalformedResponse {} => true }
+        assert malformed
+    }
+}
+
+test "the repeated hour takes the later reading not after the poll" {
+    let local = "20261101 01:30:15"
+    assert to_utc(local, at("2026-11-01T07:30:40")) == .Some(at("2026-11-01T07:30:15"))
+    assert to_utc(local, at("2026-11-01T07:00:00")) == .Some(at("2026-11-01T06:30:15"))
+    assert to_utc(local, at("2026-11-01T06:00:00")) == .Some(at("2026-11-01T06:30:15"))
+}
+
+test "a time skipped in March is read as standard time" {
+    assert to_utc("20270314 02:30:00", at("2027-03-14T08:31:00")) == .Some(at("2027-03-14T08:30:00"))
+}
+
+test "a local time reads back as itself" (seed: u64, mut t: std.Tape) {
+    for _ in 0..50 {
+        let utc = at("2007-04-01T00:00:00") + t.pick(1_500_000_000).to_i64() * cs.core.SECOND
+        let wall = utc + cs.core.chicago_offset(utc)
+        let days = cs.core.floor_div(wall, cs.core.DAY)
+        let iso = cs.bus_tracker.text.iso(wall)
+        let local = "${iso[0..4]}${iso[5..7]}${iso[8..10]} ${iso[11..19]}"
+        // Polled as it was reported, either reading of a repeated hour is the right one.
+        assert to_utc(local, utc) == .Some(utc)
+        assert cs.bus_tracker.text.parse_date(cs.bus_tracker.text.date(days)) == .Some(days)
+        assert at(cs.bus_tracker.text.iso(utc + 7)) == utc + 7
+    }
+}
+
+test "prediction times keep their milliseconds" {
+    let record = "{\"tmstmp\":\"1795891271000\",\"typ\":\"A\",\"stpnm\":\"Example & First\",\"stpid\":\"9101\",\"vid\":\"9001\",\"dstp\":300,\"rt\":\"22\",\"rtdd\":\"22\",\"rtdir\":\"Southbound\",\"des\":\"T\",\"prdtm\":\"1795891310250\",\"tablockid\":\"22 -901\",\"tatripid\":\"1\",\"origtatripno\":\"2\",\"dly\":false,\"dyn\":0,\"prdctdn\":\"DUE\",\"zone\":\"\",\"psgld\":\"\",\"flagstop\":0}"
+    let got = parse_body<Prediction>("{\"bustime-response\":{\"prd\":[$record]}}", "vid", 0)?
+    assert got.answer.ids == ["9001"]
+    assert got.records[0].prdtm == at("2026-11-28T18:41:50.250000")
+    assert got.records[0].psgld == .None
+}
+
+const STOP_POINT: str = "{\"seq\":1,\"lat\":41.9,\"lon\":-87.7,\"typ\":\"S\",\"stpid\":\"9101\",\"stpnm\":\"First\",\"pdist\":461.7126}"
+
+fn pattern_body(points: str, more: str) -> str {
+    "{\"bustime-response\":{\"ptr\":[{\"pid\":9002,\"ln\":89371.52,\"rtdir\":\"East\",\"pt\":[$points]$more}]}}"
+}
+
+test "a waypoint has no distance, though CTA sends zero" {
+    let way = "{\"seq\":2,\"lat\":41.9,\"lon\":-87.6,\"typ\":\"W\",\"pdist\":0.0}"
+    let got = parse_body<Pattern>(pattern_body("$STOP_POINT,$way", ",\"dtrid\":\"D-1\",\"dtrpt\":[$way]"), "pid", 0)?
+    let p = got.records[0].clone()
+    assert [x.typ() for x in p.points] == ["S", "W"]
+    assert p.points[0].stop == .Some(Stop { stpid: "9101", stpnm: "First", pdist: 461.7126 })
+    assert (p.ln, p.dtrid.clone(), p.detour_points.len()) == (89371.52, .Some("D-1"), 1)
+}
+
+test "one malformed point drops the whole pattern under its pid" {
+    for bad in [
+        "{\"seq\":2,\"lon\":-87.6,\"typ\":\"W\"}",
+        "{\"seq\":\"two\",\"lat\":41.9,\"lon\":-87.6,\"typ\":\"W\"}",
+        "{\"seq\":2,\"lat\":41.9,\"lon\":-87.6,\"typ\":\"S\",\"stpid\":\"1\",\"stpnm\":\"x\"}",
+        "{\"seq\":2,\"lat\":41.9,\"lon\":-87.6,\"typ\":\"X\"}",
+    ] {
+        for body in [pattern_body("$STOP_POINT,$bad", ""), pattern_body(STOP_POINT, ",\"dtrpt\":[$bad]")] {
+            let got = parse_body<Pattern>(body, "pid", 0)?
+            assert got.records.len() == 0
+            assert got.answer.dropped_ids == [.Some("9002")]
+        }
+    }
+    assert parse_body<Pattern>(pattern_body("", ""), "pid", 0)?.answer.dropped_ids == [.Some("9002")]
+}
+
+test "a float prints as Python's repr prints it" {
+    for (x, shown) in [(1500.0f64, "1500.0"), (1e16, "1e+16"), (1e15, "1000000000000000.0"), (1.5e300, "1.5e+300"),
+                       (0.0001, "0.0001"), (0.00001, "1e-05"), (5e-324, "5e-324"), (-87.63, "-87.63"), (-0.0, "-0.0")] {
+        let out = ""
+        cs.bus_tracker.text.push_float(mut out, x)
+        assert out == shown
+    }
+}

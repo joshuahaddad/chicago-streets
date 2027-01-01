@@ -1,0 +1,22 @@
+/// What one request to Bus Tracker asked and what came back: a `RequestRecord` for every request sent.
+namespace cs.bus_tracker
+
+/// What one request asked: the endpoint, such as `getvehicles`, and its query parameters, never the key.
+@derive(Eq, Show)
+pub struct RequestArgs {
+    pub call: str,
+    pub params: Vec<(str, str)>,
+}
+
+/// One request sent, a timeout included. `raw` and `http_status` are `.None` when no response came back, and
+/// `error` names what went wrong, as `request_log.error` stores it. `ended_at` is the time the parser reads a
+/// repeated hour against. `parsed` is every record the body held, whatever the client then decided about its IDs.
+pub struct RequestRecord<R> {
+    pub request: RequestArgs,
+    pub raw: Option<Vec<u8>>,
+    pub http_status: Option<i64>,
+    pub error: Option<str>,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub parsed: Vec<R>,
+}

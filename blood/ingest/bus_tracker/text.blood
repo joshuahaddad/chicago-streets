@@ -1,0 +1,134 @@
+/// The text forms the Python services store and hash: ISO times, and JSON exactly as `json.dumps` writes it.
+namespace cs.bus_tracker.text
+
+/// A time that isn't written as Python's `datetime.isoformat()` writes a naive one.
+@derive(Copy, Eq, Show)
+pub struct BadTime {}
+
+fn push_digits(mut out: str, n: i64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+}
+
+/// Days since the epoch as `2026-11-20`.
+pub fn push_date(mut out: str, days: i64) {
+    let (year, month, day) = cs.core.civil_from_days(days)
+    push_digits(mut out, year, 4)
+    out.push("-")
+    push_digits(mut out, month, 2)
+    out.push("-")
+    push_digits(mut out, day, 2)
+}
+
+pub fn date(days: i64) -> str {
+    let out = ""
+    push_date(mut out, days)
+    out
+}
+
+/// A time as `2026-11-20T14:16:00`, with microseconds only when there are any, as Python's `isoformat`.
+pub fn push_iso(mut out: str, at: i64) {
+    push_date(mut out, cs.core.floor_div(at, cs.core.DAY))
+    let time = cs.core.floor_mod(at, cs.core.DAY)
+    let seconds = time / cs.core.SECOND
+    out.push("T")
+    push_digits(mut out, seconds / 3600, 2)
+    out.push(":")
+    push_digits(mut out, seconds / 60 % 60, 2)
+    out.push(":")
+    push_digits(mut out, seconds % 60, 2)
+    let micros = time % cs.core.SECOND
+    if micros > 0 {
+        out.push(".")
+        push_digits(mut out, micros, 6)
+    }
+}
+
+pub fn iso(at: i64) -> str {
+    let out = ""
+    push_iso(mut out, at)
+    out
+}
+
+/// The digits in `b[from..to]` as a number, or `.None` if any byte isn't a digit.
+pub fn digits(b: [u8], from: u64, to: u64) -> Option<i64> {
+    if to > b.len() || from >= to { return .None }
+    let n: i64 = 0
+    for i in from..to {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        n = n * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// Days since the epoch of a calendar date, or `.None` for a day the calendar doesn't have.
+pub fn civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let days = cs.core.days_from_civil(year, month, day)
+    let (_, back, _) = cs.core.civil_from_days(days)
+    if back == month { .Some(days) } else { .None }
+}
+
+/// `2026-11-20` as days since the epoch.
+pub fn parse_date(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() != 10 || b[4] != '-' || b[7] != '-' { return .None }
+    civil(digits(b, 0, 4)?, digits(b, 5, 7)?, digits(b, 8, 10)?)
+}
+
+/// `14:16:00` in `b[from..from + 8]` as seconds of the day.
+pub fn clock_time(b: [u8], from: u64) -> Option<i64> {
+    if from + 8 > b.len() || b[from + 2] != ':' || b[from + 5] != ':' { return .None }
+    let hour = digits(b, from, from + 2)?
+    let minute = digits(b, from + 3, from + 5)?
+    let second = digits(b, from + 6, from + 8)?
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(hour * 3600 + minute * 60 + second)
+}
+
+fn iso_micros(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() != 19 && b.len() != 26 { return .None }
+    if b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != ' ') { return .None }
+    let days = civil(digits(b, 0, 4)?, digits(b, 5, 7)?, digits(b, 8, 10)?)?
+    let seconds = clock_time(b, 11)?
+    let micros = if b.len() == 19 { 0 } else if b[19] == '.' { digits(b, 20, 26)? } else { return .None }
+    .Some(days * cs.core.DAY + seconds * cs.core.SECOND + micros)
+}
+
+/// The time `push_iso` wrote.
+pub fn parse_iso(s: str) -> i64 fails { BadTime } {
+    iso_micros(s) ?? fail BadTime {}
+}
+
+/// A float as Python's `repr` writes it: Blood's shortest digits, but `1e-05` and `1e+16` for `1e-5` and `1e16`.
+pub fn push_float(mut out: str, x: f64) {
+    let shown = "$x"
+    let b: [u8] = shown
+    for i in 0..b.len() {
+        if b[i] != 'e' { continue }
+        let negative = b[i + 1] == '-'
+        let from = if negative { i + 2 } else { i + 1 }
+        out.push(shown[0..i])
+        out.push(if negative { "e-" } else { "e+" })
+        if b.len() - from < 2 { out.push("0") }
+        out.push(shown[from..])
+        return
+    }
+    out.push(shown)
+}
+
+/// A JSON string as `json.dumps` writes it: everything past ASCII as `\uXXXX`.
+pub fn push_json(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_non_ascii: true, escape_del: true })
+}
+
+pub fn join(parts: [str], between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(between) }
+        out.push(parts[i])
+    }
+    out
+}

@@ -1,0 +1,55 @@
+/// A Bus Tracker that answers from a script, for tests: no HTTP, and time passes only as the script says.
+namespace cs.bus_tracker
+
+/// What the script does with one request: answer, or lose it, after `takes_ns`.
+pub struct Scripted {
+    pub reply: Option<Reply>,
+    pub takes_ns: u64 = 0,
+}
+
+/// An HTTP 200 with `body`, at once.
+pub fn Scripted.ok(body: str) -> Scripted { Scripted.status(200, body) }
+
+pub fn Scripted.status(status: i64, body: str) -> Scripted {
+    Scripted { reply: .Some(Reply { status, body: std.bytes.of_str(body) }) }
+}
+
+/// A request that got no answer in the usual 5 s timeout.
+pub fn Scripted.lost() -> Scripted { Scripted { reply: .None, takes_ns: 5_000_000_000 } }
+
+/// One request the client made, and the timeout it gave it.
+@derive(Eq, Show)
+pub struct Asked {
+    pub request: RequestArgs,
+    pub timeout_ns: u64,
+}
+
+/// What a scripted Bus Tracker was asked.
+pub shareable service ScriptControl {
+    fn asked() -> Vec<Asked>;
+}
+
+struct ScriptState {
+    steps: std.VecDeque<Scripted>,
+    asked: Vec<Asked>,
+}
+
+/// Answers each request with the next of `steps`. A request past the end gets no answer.
+pub layer Cta.Script(move steps: Vec<Scripted>): Cta, ScriptControl needs { std.sys.Clock } {
+    let state: Mutex<ScriptState> = script_state(move steps)
+    fn get(request: RequestArgs, timeout_ns: u64) -> Reply fails { NoResponse } {
+        let step = state.with({ mut s: ScriptState =>
+            s.asked.push(Asked { request: request.clone(), timeout_ns })
+            s.steps.pop_front()
+        }) ?? fail NoResponse {}
+        if step.takes_ns > 0 { std.sys.Clock.sleep(std.time.nanos(step.takes_ns)) }
+        step.reply ?? fail NoResponse {}
+    }
+    fn asked() -> Vec<Asked> { state.with({ mut s: ScriptState => s.asked.clone() }) }
+}
+
+fn script_state(move steps: Vec<Scripted>) -> Mutex<ScriptState> {
+    let queue: std.VecDeque<Scripted> = std.VecDeque.new()
+    for step in move steps { queue.push_back(step) }
+    Mutex.new(ScriptState { steps: queue, asked: [] })
+}

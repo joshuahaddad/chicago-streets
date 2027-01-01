@@ -1,0 +1,64 @@
+/// `getpredictions`: the prediction record, from a call made with `unixTime=true`.
+namespace cs.bus_tracker
+
+/// One prediction, its fields as in the v3 guide's schema (p.28). `prdctdn` is text: minutes, or "DUE".
+@derive(Eq, Show)
+pub struct Prediction {
+    pub tmstmp: i64,
+    pub typ: str,
+    pub stpnm: str,
+    pub stpid: str,
+    pub vid: str,
+    pub dstp: i64,
+    pub rt: str,
+    pub rtdd: str,
+    pub rtdir: str,
+    pub des: str,
+    pub prdtm: i64,
+    pub tablockid: str,
+    pub tatripid: str,
+    pub origtatripno: str,
+    pub dly: bool,
+    pub dyn_code: i64,
+    pub prdctdn: str,
+    pub zone: Option<str>,
+    pub psgld: Option<str>,
+    pub gtfsseq: Option<i64>,
+    pub nbus: Option<str>,
+    pub stst: Option<i64>,
+    pub stsd: Option<i64>,
+    pub flagstop: i64,
+}
+
+impl Record for Prediction {
+    fn entries() -> str { "prd" }
+    fn read(record: std.json.DocNode, _polled_at: i64) -> Prediction fails { Malformed } {
+        Prediction {
+            tmstmp: unix_ms(record, "tmstmp")?,
+            typ: text_field(record, "typ")?,
+            stpnm: text_field(record, "stpnm")?,
+            stpid: text_field(record, "stpid")?,
+            vid: text_field(record, "vid")?,
+            dstp: int_field(record, "dstp")?,
+            rt: text_field(record, "rt")?,
+            rtdd: text_field(record, "rtdd")?,
+            rtdir: text_field(record, "rtdir")?,
+            des: text_field(record, "des")?,
+            prdtm: unix_ms(record, "prdtm")?,
+            tablockid: text_field(record, "tablockid")?,
+            tatripid: text_field(record, "tatripid")?,
+            origtatripno: text_field(record, "origtatripno")?,
+            dly: delayed(record)?,
+            // `dyn` is a keyword.
+            dyn_code: int_field(record, "dyn")?,
+            prdctdn: text_field(record, "prdctdn")?,
+            zone: zone_field(record)?,
+            psgld: load_field(record)?,
+            gtfsseq: optional_int(record, "gtfsseq")?,
+            nbus: optional_text(record, "nbus")?,
+            stst: optional_int(record, "stst")?,
+            stsd: service_date(record)?,
+            flagstop: int_field(record, "flagstop")?,
+        }
+    }
+}

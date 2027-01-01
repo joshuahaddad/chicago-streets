@@ -1,0 +1,156 @@
+/// Reading one field of a record: Bus Tracker's two time formats, its sentinels, and JSON values converted as
+/// Python's `int()`, `float()` and `str()` convert them, since CTA sends numbers both as numbers and as text. Times
+/// are microseconds since the epoch, UTC, as in `cs.core`.
+namespace cs.bus_tracker
+
+/// A record with a field missing or malformed. The record is dropped and counted.
+pub struct Malformed { pub field: str }
+
+/// The member `field` of a record, which must be there. A record that isn't an object has no members.
+pub fn member(record: std.json.DocNode, field: str) -> std.json.DocNode from { record } fails { Malformed } {
+    record.get(field) ?? fail Malformed { field: field.clone() }
+}
+
+fn truncated(x: f64) -> Option<i64> {
+    if x > -9.2e18 && x < 9.2e18 { .Some(x.to_i64()) } else { .None }
+}
+
+fn int_text(s: str) -> Option<i64> {
+    let trimmed = s.trim()
+    let b: [u8] = trimmed
+    let signed = b.len() > 0 && (b[0] == '-' || b[0] == '+')
+    let from: u64 = if signed { 1 } else { 0 }
+    if b.len() > from + 18 { return .None }
+    let n = cs.bus_tracker.text.digits(b, from, b.len())?
+    .Some(if signed && b[0] == '-' { -n } else { n })
+}
+
+fn int_of(n: std.json.DocNode) -> Option<i64> {
+    if n.is_number() {
+        return match n.as_i64() {
+            .Some(i) => .Some(i),
+            .None => truncated(n.as_f64()?),
+        }
+    }
+    if n.is_str() { return int_text(n.as_str()?) }
+    if n.as_bool()? { .Some(1) } else { .Some(0) }
+}
+
+fn float_of(n: std.json.DocNode) -> Option<f64> {
+    let x = if n.is_number() {
+        n.as_f64()?
+    } else if n.as_bool() is .Some(b) {
+        if b { 1.0 } else { 0.0 }
+    } else {
+        let s = n.as_str()?
+        std.num.parse_f64(s.trim()) ?? return .None
+    }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// A value as Python's `str` shows it. An object, an array or a null has no text.
+fn text_of(n: std.json.DocNode) -> Option<str> {
+    if n.is_str() { return n.as_str() }
+    if n.as_bool() is .Some(b) { return .Some(if b { "True" } else { "False" }) }
+    if !n.is_number() { return .None }
+    if n.as_i64() is .Some(i) { return .Some("$i") }
+    let out = ""
+    cs.bus_tracker.text.push_float(mut out, n.as_f64()?)
+    .Some(out)
+}
+
+pub fn int_field(record: std.json.DocNode, field: str) -> i64 fails { Malformed } {
+    int_of(member(record, field)?) ?? fail Malformed { field: field.clone() }
+}
+
+/// An integer field that may be absent. One that is there and null is malformed.
+pub fn optional_int(record: std.json.DocNode, field: str) -> Option<i64> fails { Malformed } {
+    if record.get(field) is .None { .None } else { .Some(int_field(record, field)?) }
+}
+
+pub fn float_field(record: std.json.DocNode, field: str) -> f64 fails { Malformed } {
+    float_of(member(record, field)?) ?? fail Malformed { field: field.clone() }
+}
+
+/// A required field as text. A null is malformed, not the text "None".
+pub fn text_field(record: std.json.DocNode, field: str) -> str fails { Malformed } {
+    text_of(member(record, field)?) ?? fail Malformed { field: field.clone() }
+}
+
+/// A text field that may be absent or null.
+pub fn optional_text(record: std.json.DocNode, field: str) -> Option<str> fails { Malformed } {
+    match record.get(field) {
+        .None => .None,
+        .Some(n) => if n.is_null() { .None } else { .Some(text_field(record, field)?) },
+    }
+}
+
+/// `zone`: required, and blank or null when there is none.
+pub fn zone_field(record: std.json.DocNode) -> Option<str> fails { Malformed } {
+    let n = member(record, "zone")?
+    if n.is_null() { return .None }
+    let zone = text_field(record, "zone")?
+    if zone.len() == 0 { .None } else { .Some(zone) }
+}
+
+/// `psgld`: CTA sends "" for predictions and "N/A" for vehicles when the load is unknown.
+pub fn load_field(record: std.json.DocNode) -> Option<str> fails { Malformed } {
+    let load = text_field(record, "psgld")?
+    if load == "" || load == "N/A" { .None } else { .Some(load) }
+}
+
+/// `dly`: missing means not delayed. Anything but a JSON boolean is malformed.
+pub fn delayed(record: std.json.DocNode) -> bool fails { Malformed } {
+    match record.get("dly") {
+        .None => false,
+        .Some(n) => n.as_bool() ?? fail Malformed { field: "dly" },
+    }
+}
+
+/// `stsd`, the service date, in days since the epoch, when the record has one.
+pub fn service_date(record: std.json.DocNode) -> Option<i64> fails { Malformed } {
+    match record.get("stsd") {
+        .None => .None,
+        .Some(n) => {
+            let s = n.as_str() ?? fail Malformed { field: "stsd" }
+            .Some(cs.bus_tracker.text.parse_date(s) ?? fail Malformed { field: "stsd" })
+        },
+    }
+}
+
+/// The ID a record names in `field`, as text, or `.None` for one that isn't an object or lacks it.
+pub fn field_id(record: std.json.DocNode, field: str) -> Option<str> { text_of(record.get(field)?) }
+
+/// A Bus Tracker local timestamp, `20261120 08:15:30`, as UTC.
+///
+/// In the hour that repeats when clocks go back a local time has two readings. This takes the later one that
+/// isn't after `polled_at`, since a bus can't report from the future, and otherwise the earlier. A time skipped
+/// when clocks go forward is read as from a clock that hadn't switched yet.
+pub fn to_utc(local: str, polled_at: i64) -> Option<i64> {
+    let b: [u8] = local
+    if b.len() != 17 || b[8] != ' ' { return .None }
+    let days = cs.bus_tracker.text.civil(
+        cs.bus_tracker.text.digits(b, 0, 4)?,
+        cs.bus_tracker.text.digits(b, 4, 6)?,
+        cs.bus_tracker.text.digits(b, 6, 8)?,
+    )?
+    let wall = days * cs.core.DAY + cs.bus_tracker.text.clock_time(b, 9)? * cs.core.SECOND
+    let first = cs.core.chicago_to_utc(wall)
+    let second = wall + 6 * cs.core.HOUR
+    let repeats = second > first && cs.core.chicago_offset(second) == -6 * cs.core.HOUR
+    .Some(if repeats && second <= polled_at { second } else { first })
+}
+
+/// A required local timestamp (`to_utc`). Only text is one.
+pub fn local_time(record: std.json.DocNode, field: str, polled_at: i64) -> i64 fails { Malformed } {
+    let s = member(record, field)?.as_str() ?? fail Malformed { field: field.clone() }
+    to_utc(s, polled_at) ?? fail Malformed { field: field.clone() }
+}
+
+/// A time sent with `unixTime=true`: milliseconds since the epoch, as text or a number.
+pub fn unix_ms(record: std.json.DocNode, field: str) -> i64 fails { Malformed } {
+    let ms = int_field(record, field)?
+    // Past the year 9999 there is no such date in Python, nor in the request's log.
+    if ms < -62_135_596_800_000 || ms > 253_402_300_799_999 { fail Malformed { field: field.clone() } }
+    ms * 1000
+}

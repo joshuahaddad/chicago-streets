@@ -1,4 +1,7 @@
 Workspace {
-    members: ["core"]
+    members: ["core", "ingest/bus_tracker", "ingest/services"]
     toolchain: "0.0.30"
+    grants: [
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }
