@@ -1,0 +1,9 @@
+namespace cs.sources
+
+test "an unreachable database fails as its source, without the URL" {
+    let url = cs.database.Url.new("postgresql://user:made-up-for-this-test@127.0.0.1:1/db?connect_timeout=1")
+    provide { cs.database.Crypto, std.sys.Host, Pings(url), DayLabels(url), DayPredictions(url), RouteSpeedTable(url) } {
+        let read = try cs.datasets.Pings.known(cs.pipeline.Span { start: 0, end: 1 })
+        assert read.err() == .Some(cs.datasets.Unread { source: "positions", reason: "it can't be reached" })
+    }
+}

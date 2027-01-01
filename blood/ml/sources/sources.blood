@@ -1,0 +1,128 @@
+namespace cs.sources
+
+/// A text that doesn't fit a `cs.frame.Id`. It fails the read: cut short, it could match another row's.
+@derive(Eq)
+pub struct BadId { pub column: str, pub text: str }
+
+impl Show for BadId {
+    fn show(x: Self, mut s: str) { s.push("${x.column}: '${x.text}' doesn't fit an id") }
+}
+
+/// Makes ids of a result's texts, and keeps the one that couldn't be.
+priv struct Ids { bad: Option<BadId> = .None }
+
+@inline
+priv fn Ids.of<K>(mut ids: Ids, column: str, text: [u8]) -> cs.frame.Id<K> fails { cs.database.Error } {
+    cs.frame.Id.of<K>(text) catch {
+        cs.frame.NotAnId { text: long } => {
+            ids.bad = .Some(BadId { column: column.clone(), text: long })
+            fail cs.database.Error.Mistyped
+        }
+    }
+}
+
+/// Fails with the bad id, when that is what ended the read, or with the read's own error.
+priv fn Ids.settle(move ids: Ids, read: Result<u64, cs.database.Error>) fails { cs.database.Error, BadId } {
+    if move ids.bad is .Some(bad) { fail bad }
+    if read is .Err(error) { fail error }
+}
+
+/// The pings known in `span`, in no order.
+pub fn pings(mut c: cs.database.Conn, span: cs.pipeline.Span) -> cs.datasets.PingTable
+    needs { cs.database.Live } fails { cs.database.Error, BadId }
+{
+    let t = cs.datasets.PingTable.empty()
+    let ids = Ids {}
+    let read: Result<u64, cs.database.Error> = try c.read(
+        cs.datasets.PINGS_QUERY, [.Time(span.start - cs.datasets.MAX_LAG), .Time(span.start), .Time(span.end)],
+        [.Text, .Text, .Date, .Integer, .Integer, .Integer, .Time, .Time],
+    ) { mut r => try {
+        t.vid.push(ids.of("vid", r.text()?)?)
+        t.rt.push(ids.of("rt", r.text()?)?)
+        t.stsd.push(r.date()?.to_i32())
+        t.stst.push(r.integer()?)
+        t.pid.push(r.integer()?)
+        t.pdist.push(r.integer()?)
+        t.tmstmp.us.push(r.time()?)
+        t.known_at.us.push(r.time()?)
+    } }
+    ids.settle(read)?
+    t
+}
+
+/// The labels of service day `stsd`, in no order.
+pub fn labels(mut c: cs.database.Conn, stsd: i64) -> cs.datasets.Labels
+    needs { cs.database.Live } fails { cs.database.Error, BadId }
+{
+    let t = cs.datasets.Labels {
+        stop: [], departed_at: .{ us: [] }, arrived_at: cs.frame.Nullable.with_capacity<i64>(0),
+        bracket_s: cs.frame.Nullable.with_capacity<f64>(0), pattern_gap_s: cs.frame.Nullable.with_capacity<f64>(0),
+    }
+    let ids = Ids {}
+    let read: Result<u64, cs.database.Error> = try c.read(
+        cs.datasets.LABELS_QUERY, [.Date(stsd)], [.Date, .Text, .Integer, .Text, .Time, .Time, .Double, .Double],
+    ) { mut r => try {
+        let day = r.date()?.to_i32()
+        let vid: cs.frame.Id<cs.datasets.Bus> = ids.of("vid", r.text()?)?
+        let stst = r.integer()?
+        t.stop.push(cs.datasets.RunStop { stsd: day, stst, vid, stpid: ids.of("stpid", r.text()?)? })
+        t.departed_at.us.push(r.time()?)
+        t.arrived_at.push(r.maybe_time()?)
+        t.bracket_s.push(r.maybe_double()?)
+        t.pattern_gap_s.push(r.maybe_double()?)
+    } }
+    ids.settle(read)?
+    t
+}
+
+/// CTA's predictions for the runs of service day `stsd`, in no order.
+pub fn cta_predictions(mut c: cs.database.Conn, stsd: i64) -> cs.datasets.Predictions
+    needs { cs.database.Live } fails { cs.database.Error, BadId }
+{
+    let t = cs.datasets.Predictions { stop: [], rt: [], made_at: .{ us: [] }, predicted_at: [] }
+    let start = cs.core.stop_time_utc(stsd, 0)
+    let ids = Ids {}
+    let read: Result<u64, cs.database.Error> = try c.read(
+        cs.datasets.CTA_PREDICTIONS_QUERY, [.Time(start), .Time(start + cs.core.DAY_WINDOW), .Date(stsd)],
+        [.Time, .Text, .Date, .Integer, .Text, .Text, .Time],
+    ) { mut r => try {
+        t.made_at.us.push(r.time()?)
+        let vid: cs.frame.Id<cs.datasets.Bus> = ids.of("vid", r.text()?)?
+        let day = r.date()?.to_i32()
+        let stst = r.integer()?
+        t.stop.push(cs.datasets.RunStop { stsd: day, stst, vid, stpid: ids.of("stpid", r.text()?)? })
+        t.rt.push(ids.of("rt", r.text()?)?)
+        t.predicted_at.push(r.time()?)
+    } }
+    ids.settle(read)?
+    t
+}
+
+/// The builds in `route_speed` known in `span`, in no order.
+pub fn route_speed(mut c: cs.database.Conn, span: cs.pipeline.Span) -> cs.features.RouteSpeedBuilds
+    needs { cs.database.Live } fails { cs.database.Error, BadId }
+{
+    let t = cs.features.RouteSpeedBuilds { stsd: [], rt: [], route_fps: [], known_at: .{ us: [] } }
+    let ids = Ids {}
+    let read: Result<u64, cs.database.Error> = try c.read(
+        cs.features.ROUTE_SPEED_QUERY, [.Time(span.start), .Time(span.end)], [.Date, .Text, .Double, .Time],
+    ) { mut r => try {
+        let stsd = r.date()?
+        let rt: cs.frame.Id<cs.datasets.Route> = ids.of("rt", r.text()?)?
+        let fps = r.double()?
+        t.add(stsd, rt, fps, r.time()?)
+    } }
+    ids.settle(read)?
+    t
+}
+
+priv fn unread(source: str, move reason: str) -> cs.datasets.Unread {
+    cs.datasets.Unread { source: source.clone(), reason }
+}
+
+/// A connection to read `source` on.
+priv fn open(url: cs.database.Url, source: str) -> cs.database.Conn
+    needs { cs.database.Live } fails { cs.datasets.Unread }
+{
+    cs.database.connect(url) catch { e => fail unread(source, "$e") }
+}

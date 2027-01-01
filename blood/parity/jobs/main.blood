@@ -1,0 +1,72 @@
+/// Prints a dataset as its live layer reads it, for `jobs.py` to compare with Python's.
+///
+///     load (pings | labels | cta_predictions | route_speed) YYYY-MM-DD
+///
+/// A line is a row: dates as days, times as microseconds, a float as its bits, and a null as `-`.
+namespace cs.parity.jobs
+
+@derive(Show)
+struct Usage { what: str }
+
+fn nullable(x: Option<i64>) -> str { if x is .Some(n) { "$n" } else { "-" } }
+fn bits(x: Option<f64>) -> str { if x is .Some(f) { "${f.to_bits()}" } else { "-" } }
+
+fn load(source: str, day: i64) -> Vec<str>
+    needs { cs.datasets.Pings, cs.datasets.DayLabels, cs.datasets.DayPredictions, cs.features.RouteSpeedTable }
+    fails { Usage, cs.datasets.Unread }
+{
+    match source {
+        "pings" => {
+            let t = cs.datasets.Pings.known(cs.features.day_span(day))?
+            Vec.from_fn(t.len()) { i =>
+                "${t.vid[i]} ${t.rt[i]} ${t.stsd[i]} ${t.stst[i]} ${t.pid[i]} ${t.pdist[i]} ${t.tmstmp.us[i]} ${t.known_at.us[i]}"
+            }
+        }
+        "labels" => {
+            let t = cs.datasets.DayLabels.of_day(day)?
+            Vec.from_fn(t.stop.len()) { i =>
+                let s = t.stop[i]
+                let times = "${t.departed_at.us[i]} ${nullable(t.arrived_at.at(i))}"
+                "${s.stsd} ${s.vid} ${s.stst} ${s.stpid} $times ${bits(t.bracket_s.at(i))} ${bits(t.pattern_gap_s.at(i))}"
+            }
+        }
+        "cta_predictions" => {
+            let t = cs.datasets.DayPredictions.of_day(day)?
+            Vec.from_fn(t.stop.len()) { i =>
+                let s = t.stop[i]
+                "${t.made_at.us[i]} ${s.vid} ${s.stsd} ${s.stst} ${s.stpid} ${t.rt[i]} ${t.predicted_at[i]}"
+            }
+        }
+        "route_speed" => {
+            let t = cs.features.RouteSpeedTable.known(cs.pipeline.Span { start: 0, end: 200 * 366 * cs.core.DAY })?
+            Vec.from_fn(t.rt.len()) { i =>
+                "${t.stsd[i]} ${t.rt[i]} ${t.route_fps[i].to_bits()} ${t.known_at.us[i]}"
+            }
+        }
+        _ => fail Usage { what: "no dataset is called $source" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { cs.database.Crypto, std.sys.Host } {
+        let args = std.os.args()
+        let url = cs.database.Url.new(std.sys.Env.var(cs.database.URL_VARIABLE) ?? "")
+        provide {
+            cs.sources.Pings(url), cs.sources.DayLabels(url), cs.sources.DayPredictions(url),
+            cs.sources.RouteSpeedTable(url),
+        } {
+            try {
+                if args.len() != 3 || args[0] != "load" { fail Usage { what: "load DATASET DAY" } }
+                let .Some(day) = cs.daily.parse_day(args[2]) else { fail Usage { what: "${args[2]} is no date" } }
+                let out = std.text.join(load(args[1], day)?, "\n")
+                out.push("\n")
+                std.sys.Stdio.write_out(out)?
+                0
+            } catch {
+                Usage { what } => { std.sys.Stdio.eprintln("parity: $what"); 2 }
+                cs.datasets.Unread { source, reason } => { std.sys.Stdio.eprintln("parity: $source: $reason"); 1 }
+                std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity: $path: $kind"); 1 }
+            }
+        }
+    }
+}

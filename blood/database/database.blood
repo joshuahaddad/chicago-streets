@@ -10,9 +10,10 @@ pub const URL_VARIABLE: str = "DATABASE_URL"
 /// AWS-LC, for the login and TLS. A `main` or a test provides it beside `std.sys.Host`.
 pub layer Crypto = { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }
 
-/// Everything a connection uses.
+/// Everything a connection uses. The C libraries under `Crypto` aren't named here: a layer that needs one of those can
+/// only be provided by a package that links C itself.
 pub layer Live = {
-    Crypto,
+    crypto.awslc.Live, tls.awslc.Live,
     std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
 }
 
@@ -29,6 +30,8 @@ pub enum Error {
     Refused(SqlState)
     /// A result isn't the type it was read as.
     Mistyped
+    /// A result is null where a value is read.
+    Null
     /// The transaction can't commit, because a statement in it failed.
     Undone
 }
@@ -41,6 +44,7 @@ impl std.Show for Error {
             .Lost => s.push("the connection was lost")
             .Refused(state) => s.push("it refused a statement with SQLSTATE $state")
             .Mistyped => s.push("a result has another type than it was read as")
+            .Null => s.push("a result is null that can't be")
             .Undone => s.push("a transaction was undone by a statement that failed in it")
         }
     }

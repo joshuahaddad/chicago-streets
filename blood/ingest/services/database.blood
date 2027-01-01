@@ -20,12 +20,13 @@ pub fn DatabaseError.name(e: DatabaseError) -> str {
 /// The SQLSTATE classes of a server that can't serve for now: the ones psycopg calls an `OperationalError`.
 const DOWN: str = "08 27 28 2F 38 39 3B 40 53 54 55 57 58"
 
+fn state_error(code: str) -> DatabaseError {
+    if code.len() == 5 && DOWN.contains(code[0..2]) { .Down { name: code.clone() } } else { .Refused { name: code.clone() } }
+}
+
 pub fn database_error(e: pg.Error) -> DatabaseError {
     match e {
-        .Server(s) => {
-            let down = s.code.len() == 5 && DOWN.contains(s.code[0..2])
-            if down { .Down { name: s.code.clone() } } else { .Refused { name: s.code.clone() } }
-        },
+        .Server(s) => state_error(s.code),
         .Io(_) => .Down { name: "Io" },
         .Closed => .Down { name: "Closed" },
         .Protocol(_) => .Down { name: "Protocol" },

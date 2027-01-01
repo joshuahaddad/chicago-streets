@@ -9,6 +9,7 @@ Workspace {
         "ml/features",
         "ml/evaluation",
         "ml/parity",
+        "ml/sources",
         "lab/kernels",
         "lab/timing",
         "lab/train",
@@ -18,7 +19,10 @@ Workspace {
         "database",
         "gtfs",
         "gtfs_fetch",
+        "daily",
+        "jobs",
         "parity/gtfs",
+        "parity/jobs",
         "ingest/bus_tracker",
         "ingest/services",
     ]

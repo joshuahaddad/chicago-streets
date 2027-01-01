@@ -84,6 +84,11 @@ pub fn RowWriter.text(mut w: RowWriter, text: [u8]) {
     w.out.push_bytes(text)
 }
 
+pub fn RowWriter.boolean(mut w: RowWriter, x: bool) {
+    w.out.push_u32_be(1)
+    w.out.push_byte(if x { 1 } else { 0 })
+}
+
 pub fn RowWriter.smallint(mut w: RowWriter, n: i16) {
     w.out.push_u32_be(2)
     w.out.push_u16_be(n.to_u16())

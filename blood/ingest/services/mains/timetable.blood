@@ -15,7 +15,7 @@ pub fn main() -> u8 {
     provide { cs.ingest.Machine } {
         let settings = cs.ingest.read_settings() ?? return 1
         let input = std.sys.Stdio.read_all_bytes(1 << 30) ?? return 1
-        provide { cs.ingest.Timetable.Postgres(settings.postgres) } {
+        provide { cs.ingest.Timetable.Postgres(settings.schedule) } {
             for line in (input.to_str() ?? return 1).lines() { std.sys.Stdio.write_out("${answer(line) ?? return 1}\n") ?? return 1 }
         }
         0

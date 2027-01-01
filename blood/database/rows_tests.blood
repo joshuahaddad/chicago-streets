@@ -1,0 +1,106 @@
+namespace cs.database
+
+test "a statement's literals take the place of its parameters, and of nothing else with a dollar sign" {
+    let sql = with_literals("$$1 $$2,$$3::timestamp $$4 $$5 '$$.\"a\"' '^x$$' $$1", [
+        .Text("it's \\ $$2"), .Date(-1), .Time(-1), .Null, .Int(-5),
+    ])?
+    assert sql == r#"E'it''s \\ $2' '1969-12-31','1969-12-31T23:59:59.999999Z'::timestamp NULL '-5' '$."a"' '^x$' E'it''s \\ $2'"#
+}
+
+/// A value of each `Kind`.
+struct Stored { text: str, small: i16, whole: i32, real: f64, flag: bool, date: i64, time: i64 }
+
+const COLUMNS: str = "a text, b smallint, c integer, d double precision, e boolean, f date, g timestamp"
+const KINDS: [Kind; 7] = [.Text, .Smallint, .Integer, .Double, .Boolean, .Date, .Time]
+
+@tag("postgres")
+test "COPY reads back each type as it was written" {
+    provide { Crypto, std.sys.Host } {
+        testing.with_database() { mut c, _ =>
+            c.run("CREATE TABLE t ($COLUMNS)")?
+            let t = std.rand.seeded(7)
+            let rows: Vec<Stored> = []
+            for _ in 0..500 {
+                rows.push(Stored {
+                    text: "é".repeat(t.below(9)), small: t.range_i64(-32768, 32767).to_i16(),
+                    whole: t.range_i64(-2147483648, 2147483647).to_i32(),
+                    real: t.range_i64(-1000000000, 1000000000).to_f64() / 7.0, flag: t.below(2) == 1,
+                    date: t.range_i64(-50000, 50000), time: t.range_i64(-2000000000000000, 2000000000000000),
+                })
+            }
+            let w = c.copy_rows("t", ["a", "b", "c", "d", "e", "f", "g"])?
+            for r in rows {
+                w.row(7)
+                w.text(r.text)
+                w.smallint(r.small)
+                w.integer(r.whole)
+                w.double(r.real)
+                w.boolean(r.flag)
+                w.date(r.date)
+                w.time(r.time)
+            }
+            let _ = w.finish(mut c)?
+            let at: u64 = 0
+            let read = c.read("SELECT * FROM t", [], KINDS) { mut r => try {
+                let want = rows[at]
+                at += 1
+                assert r.text()?.eq(std.bytes.of_str(want.text).view_of()) && r.smallint()? == want.small
+                assert r.integer()? == want.whole && r.double()?.to_bits() == want.real.to_bits()
+                assert r.boolean()? == want.flag && r.date()? == want.date && r.time()? == want.time
+            } }?
+            assert read == 500 && at == 500
+            // As Postgres itself has them, and not only as this package writes them.
+            let _ = c.read("SELECT 'x', 2::smallint, -3, 41.88::float8, true, $$1::date, $$2::timestamp", [
+                .Text("2026-11-29"), .Text("2026-11-28 14:00:01.000002"),
+            ], KINDS) { mut r => try {
+                assert r.text()?.eq(b"x") && r.smallint()? == 2 && r.integer()? == -3 && r.double()? == 41.88
+                assert r.boolean()? && r.date()? == 20786 && r.time()? == 1795874401000002
+            } }?
+        }?
+    }
+}
+
+@tag("postgres")
+test "a null is read only where one may be, and a result of another type fails before its first row" {
+    provide { Crypto, std.sys.Host } {
+        testing.with_database() { mut c, _ =>
+            let nulls = "SELECT NULL::integer, NULL::float8, NULL::timestamp, 5, 1.5::float8, $$1::timestamp"
+            let kinds: [Kind] = [.Integer, .Double, .Time, .Integer, .Double, .Time]
+            let _ = c.read(nulls, [.Time(8)], kinds) { mut r => try {
+                assert r.maybe_integer()? is .None && r.maybe_double()? is .None && r.maybe_time()? is .None
+                assert r.maybe_integer()? == .Some(5) && r.maybe_double()? == .Some(1.5) && r.maybe_time()? == .Some(8)
+            } }?
+            let null: Result<u64, Error> = try c.read(nulls, [.Time(8)], kinds) { mut r => try { let _ = r.integer()? } }
+            assert null.err() == .Some(Error.Null)
+            // These are as long as what they are read as.
+            let rows: u64 = 0
+            for sql in ["SELECT 5::bigint", "SELECT now()", "SELECT 1.5::float8", "SELECT now()::timestamp, 1"] {
+                let other: Result<u64, Error> = try c.read(sql, [], [.Time]) { mut _ => rows += 1; .Ok(()) }
+                assert other.err() == .Some(Error.Mistyped)
+            }
+            assert rows == 0
+        }?
+    }
+}
+
+@tag("postgres")
+test "a read that stops early, or that Postgres refuses, leaves the connection working" {
+    provide { Crypto, std.sys.Host } {
+        testing.with_database() { mut c, _ =>
+            let last: i32 = 0
+            let stopped: Result<u64, Error> = try c.read("SELECT n FROM generate_series(1, 200000) AS n", [], [
+                .Integer,
+            ]) { mut r => try {
+                last = r.integer()?
+                if last == 1000 { fail Error.Undone }
+            } }
+            assert stopped.err() == .Some(Error.Undone) && last == 1000
+            let refused: Result<u64, Error> = try c.read("SELECT 1 / (n - 5000) FROM generate_series(1, 9000) AS n", [], [
+                .Integer,
+            ]) { mut _ => .Ok(()) }
+            assert refused.err() == .Some(Error.Refused(SqlState.of("22012")))
+            let none = c.read("SELECT 1 WHERE false", [], [.Integer]) { mut _ => assert false; .Ok(()) }?
+            assert none == 0 && c.query("SELECT 1", [])?.int(0, 0)? == 1
+        }?
+    }
+}

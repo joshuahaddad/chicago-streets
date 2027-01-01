@@ -1,0 +1,108 @@
+namespace cs.daily
+
+/// `stop known_at departed_at` for each row, in the order it became known.
+fn seen(mut c: cs.database.Conn) -> Vec<str> needs { cs.database.Live } fails { cs.database.Error } {
+    texts(mut c, "SELECT concat_ws(' ', stpid, known_at::time, coalesce(departed_at::time::text, '-'), pattern_gap_s, pattern_backfilled)
+                  FROM departure_seen ORDER BY known_at, seq, stpid")?
+}
+
+fn rebuild(url: cs.database.Url) -> cs.gtfs.DayResult
+    needs { cs.database.Live, std.tasks.Tasks } fails { cs.database.Error, cs.labels.BodyUnreadable }
+{
+    rebuild_departures(url, DAY)?.0
+}
+
+@tag("postgres")
+test "a departure is stored once, at the commit of the ping that revealed it, and a rebuild replaces only its day" {
+    provide { cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks } {
+        cs.database.testing.with_database() { mut c, url =>
+            store_day(mut c)?
+            c.run("INSERT INTO departure_seen (stsd, vid, stst, stpid, visit, known_at)
+                   VALUES ('2026-12-15', '8001', 25200, '9101', 1, '2026-12-15 13:00')")?
+            assert rebuild(url)? == cs.gtfs.DayResult { runs: 1, rows: 4 }
+            let rows = seen(mut c)?
+            assert rows == [
+                "9101 13:00:00 -",
+                "9101 13:01:14 13:00:30 14400 f", "9102 13:01:44 13:01:15 14400 f",
+                "9103 13:02:14 13:01:55.714286 14400 f", "9104 13:02:44 13:02:27 14400 f",
+            ]
+            assert rebuild(url)?.rows == 4 && seen(mut c)? == rows
+        }?
+    }
+}
+
+@tag("postgres")
+test "a ping committed late revises the departures beside it as later rows" {
+    provide { cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks } {
+        cs.database.testing.with_database() { mut c, url =>
+            store_day(mut c)?
+            c.run("UPDATE positions SET inserted_at = inserted_at + interval '10 minutes' WHERE pdist = 600")?
+            assert rebuild(url)?.rows == 6
+            let rows = texts(mut c, "SELECT concat_ws(' ', stpid, known_at::time, departed_at::time) FROM departure_seen ORDER BY known_at, seq")?
+            assert rows == [
+                "9101 13:01:44 13:00:30", "9102 13:01:44 13:01:12.857143", "9103 13:02:14 13:01:55.714286",
+                "9104 13:02:44 13:02:27", "9101 13:11:14 13:00:30", "9102 13:11:14 13:01:15",
+            ]
+        }?
+    }
+}
+
+@tag("postgres")
+test "a version fetched later withdraws the departures of pings in its gap, as rows with no values" {
+    provide { cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks } {
+        cs.database.testing.with_database() { mut c, url =>
+            store_day(mut c)?
+            run_sql(mut c, "UPDATE pattern_version SET last_seen = $$1", [.Time(at(13, 1, 10))])?
+            store_version(mut c, at(13, 20), at(16, 0))?
+            assert rebuild(url)?.rows == 7
+            let gone = texts(mut c, "SELECT concat_ws(' ', stpid, known_at::time) FROM departure_seen WHERE departed_at IS NULL ORDER BY 1")?
+            assert gone == ["9102 13:20:00", "9103 13:20:00", "9104 13:20:00"]
+        }?
+    }
+}
+
+@tag("postgres")
+test "a fetch counts when its body holds the pattern, however far from the day it is" {
+    provide { cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks } {
+        cs.database.testing.with_database() { mut c, url =>
+            store_version(mut c, at(11, 0), at(16, 0))?
+            store_run(mut c, "8001")?
+            let whole = body([pattern(PID)])
+            fetch(mut c, at(-49, 0), "$PID", .Some("{\"bustime-response\": "))? // Not JSON.
+            fetch(mut c, at(-48, 0), "$PID,77", .Some(whole.clone()))?
+            fetch(mut c, at(-47, 0), "$PID,77", .Some(body([pattern(77)])))? // The pid asked for isn't there.
+            // In the day's window, and none holds the pattern.
+            fetch(mut c, at(12, 0), "$PID", .Some(whole.clone()), .Some("Transient"))?
+            fetch(mut c, at(12, 10), "$PID", .None)?
+            fetch(mut c, at(12, 20), "$PID", .Some(body([pattern(PID).replace("\"typ\": \"S\"", "\"typ\": \"X\"")])))?
+            fetch(mut c, at(12, 30), "$PID", .Some("{\"bustime-response\": {\"ptr\": [${pattern(PID)}], \"error\": [{}]}}"))?
+            fetch(mut c, at(14, 0), "$PID", .Some("<html>502 Bad Gateway</html>"))?
+            fetch(mut c, at(40, 0), "$PID", .Some(body([])))? // After the window.
+            fetch(mut c, at(41, 0), "$PID", .Some(whole.clone()))?
+            assert rebuild(url)?.rows == 4
+            let gaps = texts(mut c, "SELECT DISTINCT concat_ws(' ', pattern_gap_s / 3600, pattern_backfilled) FROM departure_seen")?
+            assert gaps == ["89 f"]
+            c.run("DELETE FROM raw_body WHERE body = convert_to('', 'UTF8') OR poll_id IN (SELECT poll_id FROM request_log
+                   WHERE request_start_time = '2026-12-14')")?
+            assert rebuild(url)?.rows == 4
+            // Now the first fetch that holds it is after the run.
+            let after = texts(mut c, "SELECT DISTINCT concat_ws(' ', coalesce(pattern_gap_s::text, '-'), pattern_backfilled) FROM departure_seen")?
+            assert after == ["- t"]
+        }?
+    }
+}
+
+test "a body that isn't a Bus Tracker response holds no pattern, and neither does a pattern with a malformed point" {
+    assert pids_held(body([pattern(1), pattern(2).replace("\"seq\": 3", "\"seq\": null"), pattern(3)])) == [1, 3]
+    for text in ["", "[]", "{\"bustime-response\": []}", "{\"bustime-response\": {\"ptr\": 5}}"] {
+        assert pids_held(text) == []
+    }
+    assert pids_held([0xff, 0xfe]) == []
+}
+
+test "asking for a body that wasn't read is an error, not an empty body" {
+    let request = cs.labels.Request { poll_id: "made-up", number: 1 }
+    provide { Read(Held { by_request: Map.new() }) } {
+        assert (try cs.labels.Bodies.holds(request, 1)).is_err()
+    }
+}
