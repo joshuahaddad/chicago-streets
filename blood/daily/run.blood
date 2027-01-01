@@ -10,8 +10,9 @@ pub const GIVE_UP: u8 = 2
 
 priv const USAGE: str = "usage: (departure_seen | run_trip | route_speed) YYYY-MM-DD"
 
-/// Whether the same statement can succeed later. The classes of SQLSTATE are a lost or refused connection, a login that
-/// Postgres can't check, an undone transaction, too few resources, a server that is stopping, and a system's error.
+/// Whether the same statement can succeed later. The classes of SQLSTATE are a lost or refused connection (08), an undone
+/// transaction (40), too few resources (53), a lock that isn't free (55), a server that is stopping (57) and a system's
+/// error (58). A refused login (28) isn't one.
 pub fn passing(error: cs.database.Error) -> bool {
     match error {
         .Unreachable | .Lost => true
