@@ -1,0 +1,10 @@
+/// Kernels for Python: `blood build lab.ffi --emit cdylib -o liblab.so`, then `compare/interop.py`.
+Package {
+    name: "lab.ffi"
+    caps: []
+    ffi: Ffi { symbols: ["lab_*"] }
+    deps: [
+        Dep { name: "blas", source: .Blood }
+        Dep { name: "lab.kernels" }
+    ]
+}

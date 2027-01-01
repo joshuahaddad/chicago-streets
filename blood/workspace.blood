@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "lab/kernels", "lab/timing", "lab/train", "lab/types"]
+    members: ["core", "lab/kernels", "lab/timing", "lab/train", "lab/types", "lab/ffi", "lab/accel"]
     toolchain: "0.0.30"
 }

@@ -1,0 +1,9 @@
+namespace lab.ffi
+
+test "a reading loses half its weight in a half-life" {
+    let out = [0.0f64; 3]
+    decay([0, 10, 20], [1.0, 1.0, 4.0], 10.0, mut out)
+    assert out[0] == 1.0
+    assert out[1] == 1.0
+    assert out[2] == (0.25 + 0.5 + 4.0) / 1.75
+}
