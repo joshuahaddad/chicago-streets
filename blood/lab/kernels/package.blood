@@ -1,0 +1,6 @@
+/// Numeric kernels written several ways, to see what the compiler makes of each.
+Package {
+    name: "lab.kernels"
+    caps: [.Process, .Stdio]
+    deps: [Dep { name: "blas", source: .Blood }]
+}

@@ -1,0 +1,39 @@
+namespace lab.kernels
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol * (1.0 + b.abs()) }
+
+priv fn uniform(mut r: std.rand.Rng, n: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _ in 0..n { v.push(r.range_f64(-1.0, 1.0)) }
+    v
+}
+
+test "every dot product agrees with the naive one, at any length" (seed: u64, mut random: std.Tape) {
+    let r = std.rand.seeded(random.pick(1000000))
+    let n = random.pick(100)
+    let a = uniform(mut r, n)
+    let b = uniform(mut r, n)
+    let want = dot_naive(a, b)
+    assert dot_requires(a, b) == want
+    assert close(dot_simd1(a, b), want, 1.0e-13)
+    assert close(dot_simd4(a, b), want, 1.0e-13)
+}
+
+test "every matrix product agrees with BLAS's reference" (seed: u64, mut random: std.Tape) {
+    let r = std.rand.seeded(random.pick(1000000))
+    let m = random.pick(12) + 1
+    let k = random.pick(12) + 1
+    let n = random.pick(12) + 1
+    let a = uniform(mut r, m * k)
+    let b = uniform(mut r, k * n)
+    let want = Vec.filled(m * n, 0.0f64)
+    provide { blas.Ref } { blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a, k, b, n, 0.0, mut want, n)? }
+    let ijk = Vec.filled(m * n, 0.0f64)
+    let ikj = Vec.filled(m * n, 0.0f64)
+    matmul_ijk(a, b, mut ijk, m, k, n)
+    matmul_ikj(a, b, mut ikj, m, k, n)
+    for i in 0..m * n {
+        assert close(ijk[i], want[i], 1.0e-13)
+        assert close(ikj[i], want[i], 1.0e-13)
+    }
+}

@@ -1,0 +1,22 @@
+namespace lab.kernels
+
+/// Row-major `c = a b` with `a` m by k and `b` k by n, each output a dot product down a column of `b`.
+pub fn matmul_ijk(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    for i in 0..m {
+        for j in 0..n {
+            let acc: f64 = 0.0
+            for p in 0..k { acc += a[i * k + p] * b[p * n + j] }
+            c[i * n + j] = acc
+        }
+    }
+}
+
+/// The same product with the loops reordered so the inner one is `axpy_naive` on two rows.
+pub fn matmul_ikj(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64)
+    requires a.len() == m * k && b.len() == k * n && c.len() == m * n {
+    for i in 0..m {
+        for j in 0..n { c[i * n + j] = 0.0 }
+        for p in 0..k { axpy_naive(a[i * k + p], b[p * n..(p + 1) * n], mut c[i * n..(i + 1) * n]) }
+    }
+}

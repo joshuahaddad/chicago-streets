@@ -1,0 +1,80 @@
+namespace lab.kernels
+
+priv fn uniform_f64(mut r: std.rand.Rng, n: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(r.range_f64(-1.0, 1.0)) }
+    v
+}
+
+/// The fastest and the median nanoseconds a call of `f` takes, over `runs` timings of `reps` calls.
+priv fn per_call(runs: u64, reps: u64, f: () -> f64) -> (f64, f64) {
+    let times: Vec<f64> = []
+    for _ in 0..runs {
+        let from = std.perf.now_ns()
+        for _ in 0..reps { let _ = f().black_box() }
+        times.push((std.perf.now_ns() - from).to_f64() / reps.to_f64())
+    }
+    times.sort()
+    (times[0], times[runs / 2])
+}
+
+priv fn report(name: str, n: u64, t: (f64, f64)) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$name\t$n\t${t.0}\t${t.1}\n")?
+}
+
+priv fn time_dots(mut r: std.rand.Rng, n: u64, reps: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = uniform_f64(mut r, n)
+    let b = uniform_f64(mut r, n)
+    let a32: Vec<f32> = [x.to_f32() for x in a]
+    let b32: Vec<f32> = [x.to_f32() for x in b]
+    let y = b.clone()
+    let words: Vec<u64> = [i for i in 0..n]
+    let at: Vec<u32> = [r.below(n).to_u32() for _ in 0..n]
+    report("dot_naive", n, per_call(21, reps, { => dot_naive(a, b) }))?
+    report("dot_requires", n, per_call(21, reps, { => dot_requires(a, b) }))?
+    report("dot_simd1", n, per_call(21, reps, { => dot_simd1(a, b) }))?
+    report("dot_simd4", n, per_call(21, reps, { => dot_simd4(a, b) }))?
+    report("dot_blas_ref", n, per_call(21, reps, { =>
+        provide { blas.Ref } { blas.Blas.ddot(n, a, 1, b, 1) ?? 0.0 }
+    }))?
+    report("dot32_naive", n, per_call(21, reps, { => dot32_naive(a32, b32).to_f64() }))?
+    report("dot32_simd4", n, per_call(21, reps, { => dot32_simd4(a32, b32).to_f64() }))?
+    report("axpy_naive", n, per_call(21, reps, { =>
+        axpy_naive(1.0e-9, a, mut y)
+        y[0]
+    }))?
+    report("sum_checked", n, per_call(21, reps, { => sum_checked(words).to_f64() }))?
+    report("sum_wrapping", n, per_call(21, reps, { => sum_wrapping(words).to_f64() }))?
+    report("gather_checked", n, per_call(21, reps, { => gather_checked(a, at) }))?
+}
+
+priv fn time_matmuls(mut r: std.rand.Rng, n: u64, reps: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = uniform_f64(mut r, n * n)
+    let b = uniform_f64(mut r, n * n)
+    let c = Vec.filled(n * n, 0.0f64)
+    report("matmul_ijk", n, per_call(5, reps, { =>
+        matmul_ijk(a, b, mut c, n, n, n)
+        c[0]
+    }))?
+    report("matmul_ikj", n, per_call(5, reps, { =>
+        matmul_ikj(a, b, mut c, n, n, n)
+        c[0]
+    }))?
+    report("matmul_blas_ref", n, per_call(5, reps, { =>
+        provide { blas.Ref } { blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, a, n, b, n, 0.0, mut c, n) ?? () }
+        c[0]
+    }))?
+}
+
+/// Times every kernel: name, size, fastest and median nanoseconds a call.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let r = std.rand.seeded(1)
+        time_dots(mut r, 1024, 2000)?
+        time_dots(mut r, 1000000, 3)?
+        time_matmuls(mut r, 64, 50)?
+        time_matmuls(mut r, 256, 3)?
+        time_matmuls(mut r, 512, 1)?
+    }
+    0
+}
