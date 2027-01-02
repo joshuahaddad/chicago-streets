@@ -1,0 +1,229 @@
+namespace cs.bus_tracker
+
+fn vehicle(vid: str, rt: str) -> str { bus("\"vid\":\"$vid\",\"rt\":\"$rt\"") }
+
+fn error(msg: str, rt: str) -> str { if rt == "" { "{\"msg\":\"$msg\"}" } else { "{\"rt\":\"$rt\",\"msg\":\"$msg\"}" } }
+
+fn answer(records: [str], errors: str) -> Scripted { Scripted.ok(vehicles_body(records, errors)) }
+
+fn vids(got: Collected<Vehicle>) -> Vec<str> { [got.at(i).vid.clone() for i in 0..got.kept.len()] }
+
+fn errors_of(got: Collected<Vehicle>) -> Vec<str> { [r.error.clone() ?? "-" for r in got.requests] }
+
+fn routes_asked() -> Vec<str> needs { ScriptControl } { [a.request.params[0].1.clone() for a in ScriptControl.asked()] }
+
+/// Settings that leave room for all four attempts to time out.
+const PATIENT: RetrySettings = RetrySettings { deadline_ns: 60_000_000_000 }
+
+const SECOND_NS: u64 = 1_000_000_000
+
+test "a call that works first time asks once with every parameter" {
+    let steps: Vec<Scripted> = [answer([vehicle("1", "22"), vehicle("2", "36")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22", "36"], RetrySettings {})
+        let request = RequestArgs { call: "getvehicles", params: [("rt", "22,36"), ("format", "json"), ("tmres", "s")] }
+        assert ScriptControl.asked() == [Asked { request, timeout_ns: 5 * SECOND_NS }]
+        assert vids(got) == ["1", "2"]
+        assert got.empty.len() == 0 && got.failed.len() == 0 && got.dropped == 0 && got.refused == .None
+        assert got.requests[0].http_status == .Some(200) && got.requests[0].error == .None
+    }
+}
+
+test "only pending routes are asked again, and the results merge" {
+    let first = answer([vehicle("1", "22")], "${error(SERVER_ERROR, "36")},${error(NO_DATA, "8")}")
+    let steps: Vec<Scripted> = [move first, answer([vehicle("2", "36")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22", "36", "8"], RetrySettings {})
+        assert routes_asked() == ["22,36,8", "36"]
+        assert vids(got) == ["1", "2"]
+        assert got.empty == ["8"] && got.failed.len() == 0
+    }
+}
+
+test "a retried route replaces its earlier vehicles, and each record keeps what its own body held" {
+    let bad = bus("\"rt\":\"36\",\"lat\":\"north\"")
+    let steps: Vec<Scripted> = [answer([vehicle("2", "36"), bad], ""), answer([vehicle("2", "36"), vehicle("3", "36")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["36"], RetrySettings {})
+        assert vids(got) == ["2", "3"]
+        assert got.dropped == 0
+        assert [r.parsed.len() for r in got.requests] == [1, 2]
+    }
+}
+
+test "every request sent gets a record, and the waits double" {
+    let steps: Vec<Scripted> = [Scripted.lost(), Scripted.status(503, "<html>"), Scripted.status(429, ""), answer([vehicle("1", "22")], "")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22"], PATIENT)
+        assert errors_of(got) == ["Transient", "Transient", "Transient", "-"]
+        assert [r.http_status for r in got.requests] == [.None, .Some(503), .Some(429), .Some(200)]
+        assert got.requests[0].raw == .None
+        assert got.requests[1].raw == .Some(std.bytes.of_str("<html>"))
+        let starts = [(r.started_at - got.requests[0].started_at) / cs.core.SECOND for r in got.requests]
+        // The lost request takes its 5 s timeout, then the waits are 1, 2 and 4 s.
+        assert starts == [0, 6, 8, 12]
+        assert vids(got) == ["1"]
+    }
+}
+
+test "a route still failing at the end is listed, and its valid vehicles kept" {
+    let bad = bus("\"vid\":\"3\",\"lat\":\"north\"")
+    let steps: Vec<Scripted> = [answer([vehicle("1", "22"), bad.clone()], "") for _ in 0..4]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22"], PATIENT)
+        assert vids(got) == ["1"]
+        assert (got.dropped, got.failed.clone(), got.requests.len()) == (1, ["22"], 4)
+    }
+}
+
+test "no route answered is unavailable, with a record for every request" {
+    let steps: Vec<Scripted> = [Scripted.status(503, "x"), Scripted.lost(), answer([], error(SERVER_ERROR, "22")), Scripted.ok("<html>")]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        let got = get_vehicles(["22"], PATIENT)
+        assert got.refused == .Some(Refused { why: .Unavailable, message: "rt: no answer for 22 after 4 attempts" })
+        assert errors_of(got) == ["Transient", "Transient", "-", "MalformedResponse"]
+    }
+}
+
+test "the deadline stops retrying, and cuts the last timeout to the time left" {
+    let lost: Vec<Scripted> = [Scripted.lost() for _ in 0..4]
+    provide { std.sys.Clock.Test, Cta.Script(move lost) } {
+        let got = get_vehicles(["22"], RetrySettings { deadline_ns: 12 * SECOND_NS })
+        // 5 s, a 1 s wait, 5 s: 11 s. A 2 s wait would pass 12 s.
+        assert got.requests.len() == 2
+    }
+    let slow: Vec<Scripted> = [Scripted { reply: .None, takes_ns: 9 * SECOND_NS }, Scripted.lost()]
+    provide { std.sys.Clock.Test, Cta.Script(move slow) } {
+        let _ = get_vehicles(["22"], RetrySettings { attempts: 2, deadline_ns: 12 * SECOND_NS })
+        assert [a.timeout_ns for a in ScriptControl.asked()] == [5 * SECOND_NS, 2 * SECOND_NS]
+    }
+}
+
+test "a final answer stops at once, whatever came before, and keeps every record" {
+    for (last, why) in [
+        (answer([vehicle("1", "22")], error(DAILY_LIMIT, "")), Refusal.DailyLimitExceeded),
+        (answer([vehicle("1", "22")], error("Invalid API access key supplied", "")), Refusal.KeyRejected),
+        (answer([vehicle("1", "22")], error("A message nobody has seen before", "22")), Refusal.RequestRejected),
+        (Scripted.status(404, ""), Refusal.RequestRejected),
+    ] {
+        let parsed: u64 = if last.reply is .Some(r) && r.status == 200 { 1 } else { 0 }
+        let steps: Vec<Scripted> = [Scripted.status(503, ""), last.clone(), answer([vehicle("1", "22")], "")]
+        provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+            let got = get_vehicles(["22"], RetrySettings {})
+            assert got.refused is .Some(refused) && refused.why == why
+            assert errors_of(got) == ["Transient", why.name()]
+            assert got.requests[1].parsed.len() == parsed
+            assert got.kept.len() == 0
+        }
+    }
+}
+
+test "a report is read against the request's end in the repeated hour" {
+    // The request runs from 07:30:00 to 07:30:03 UTC, in the second 01:00 to 02:00. Against its start, the report
+    // at 01:30:02 would be read as the first pass's: an hour early.
+    let begin = at("2026-11-01T07:30:00")
+    let body = vehicles_body([bus("\"tmstmp\":\"20261101 01:30:02\"")], "")
+    let steps: Vec<Scripted> = [Scripted { takes_ns: 3 * SECOND_NS, ..Scripted.ok(body) }]
+    provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+        std.sys.Clock.TestControl.advance(std.time.nanos(begin.to_u64() * 1000))
+        let got = get_vehicles(["22"], RetrySettings {})
+        assert got.at(0).tmstmp == at("2026-11-01T07:30:02")
+    }
+}
+
+test "predictions ask by stop or by vehicle, in unix time" {
+    for (by, param) in [(PredictionKey.Stop, "stpid"), (PredictionKey.Vehicle, "vid")] {
+        let steps: Vec<Scripted> = [Scripted.ok("{\"bustime-response\":{}}")]
+        provide { std.sys.Clock.Test, Cta.Script(move steps) } {
+            let got = get_predictions(by, ["9101"], RetrySettings {})
+            assert got.empty == ["9101"]
+            assert ScriptControl.asked()[0].request.params == [(param.clone(), "9101"), ("unixTime", "true"), ("format", "json"), ("tmres", "s")]
+        }
+    }
+}
+
+/// The API key stays out of everything a failed call leaves behind: records, refusals, logs, and what a value shows.
+namespace cs.ingest
+
+const SECRET: str = "a made-up key+1"
+
+/// Whether `s` holds the key, as it is or as the URL escapes it.
+fn has_key(s: str) -> bool { s.contains("made-up") || s.contains("key%2B1") }
+
+fn stub(move reply: http.StubReply) -> http.ClientStubConfig { http.ClientStubConfig { default_reply: .Some(reply) } }
+
+fn secret() -> std.Redacted<str> { std.Redacted.new(SECRET.clone()) }
+
+layer OneSecond = { std.sys.Clock.Test, std.Log.Null }
+
+test "the HTTP client's error holds the key in its URL, and nothing that leaves the Bus Tracker client does" {
+    let kinds: Vec<http.RequestError> = [.Timeout { phase: .Connect }, .Transport { detail: "reset by $SECRET" }, .InvalidUrl { detail: SECRET.clone() }]
+    for kind in kinds {
+        provide { OneSecond, http.Client.Stub(stub(.Err { kind: kind.clone() })) } {
+            provide { cs.bus_tracker.Cta.Http("https://bus.example/api/v3", secret()) } {
+                let got = cs.bus_tracker.get_vehicles(["22", "66"], cs.bus_tracker.RetrySettings {})
+                assert got.refused is .Some(_)
+                assert got.requests.len() == 4
+                let sent = http.ClientStubCtrl.requests()
+                assert sent[0].url == "https://bus.example/api/v3/getvehicles?key=a%20made-up%20key%2B1&rt=22%2C66&format=json&tmres=s"
+                let failure = try http.Client.get(sent[0].url)
+                match move failure {
+                    .Err(e) => assert has_key(e.describe()),
+                    .Ok(_) => assert false,
+                }
+                assert !has_key("${got.refused}")
+                for record in got.requests {
+                    assert !has_key("${record.request} ${record.error}")
+                    assert record.raw is .None && record.http_status is .None
+                }
+            }
+        }
+    }
+}
+
+test "a poll logs, stores and sends nothing with the key, whatever Bus Tracker answers" {
+    let replies: Vec<http.StubReply> = [
+        .Err { kind: .Timeout { phase: .Connect } },
+        .Ok { status: 503, body: [] },
+        .Ok { status: 403, body: std.bytes.of_str("no") },
+        .Ok { status: 200, body: std.bytes.of_str(fleet_body("rejected", 0)) },
+        .Ok { status: 200, body: std.bytes.of_str(fleet_body("limit", 0)) },
+        .Ok { status: 200, body: std.bytes.of_str("not json") },
+    ]
+    for reply in replies {
+        let ring = log.Ring.Buffer.new(256)
+        defer ring.close()
+        provide { OneSecond } {
+            provide { log.Ring(ring), http.Client.Stub(stub(reply.clone())), Redis.Memory, Timetable.Fixed(.None, false) } {
+                provide { cs.bus_tracker.Cta.Http("https://bus.example/api/v3", secret()) } {
+                    let buffer = Buffer { capacity: 10, requests: std.sync.Channel.new<Polled>(10), unsent: std.sync.Atomic.new<u64>(0) }
+                    std.Log.with_span("poll", []) { let _ = poll(["22"], "22", 1_795_184_160_000_000, buffer) }
+                    remember_rejection(secret(), 0)
+                    let Buffer { requests, .. } = buffer
+                    requests.close()
+                    let sent: u64 = 0
+                    while (try requests.recv()) is .Ok(polled) {
+                        sent += 1
+                        assert !has_key(encode(polled))
+                    }
+                    requests.release()
+                    assert sent > 0
+                    assert !has_key(RedisControl.hash_at(KEY_REJECTED, "key") ?? "")
+                }
+            }
+        }
+        let logged: u64 = 0
+        for record in ring.snapshot() {
+            logged += 1
+            assert !has_key("$record")
+        }
+        // The span, and a line for the failure.
+        assert logged >= 3
+    }
+}
+
+test "a key shows as redacted wherever it is printed" {
+    assert !has_key("${secret()}")
+    assert !has_key(std.text.show(secret()))
+    assert key_fingerprint(secret()).len() == 16
+}

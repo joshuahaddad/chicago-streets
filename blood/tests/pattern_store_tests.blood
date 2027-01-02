@@ -1,0 +1,10 @@
+namespace cs.ingest
+
+test "a changed pattern is a new version, the same one is seen again, and a late one is stale" {
+    let latest = Latest { first_seen: 10, last_seen: 20, hash: "a" }
+    assert versioned(.None, "a", 30) == .First
+    assert versioned(.Some(latest.clone()), "a", 30) == .Seen
+    assert versioned(.Some(latest.clone()), "a", 5) == .Seen
+    assert versioned(.Some(latest.clone()), "b", 21) == .Changed
+    assert versioned(.Some(latest), "b", 20) == .Stale
+}

@@ -1,0 +1,79 @@
+/// Features joined to asks, as known at `made_at`.
+namespace cs.pipeline
+
+/// The feature's row for each ask, as known at its `made_at`: its key's newest with `known_at` at or before, or
+/// `cs.frame.NONE` when there is none or it is over `max_age` old.
+pub fn as_of<K: std.Copy + Eq + Hash, F: Feature + Keyed<K>>(feature: F, asks: [K], made_at: Times<Asked>) -> Vec<u32>
+    requires asks.len() == made_at.us.len()
+{
+    let known_at = feature.known_at()
+    let line = cs.frame.Timeline.build(known_at.us.len(), { row => feature.key(row) }, { row => known_at.us[row] })
+    let max_age = Feature.max_age<F>()
+    let out: Vec<u32> = Vec.with_capacity<u32>(asks.len())
+    for i in 0..asks.len() { out.push(line.before(asks[i], made_at.us[i], max_age)) }
+    out
+}
+
+namespace cs.features
+
+/// The asks, in their order, with each feature's value as known at `made_at`.
+pub struct Joined {
+    pub asks: Asks
+    pub recent_fps: cs.frame.Nullable<f64>
+    pub route_fps: cs.frame.Nullable<f64>
+}
+
+/// The asks with the features a model reads. A source is read once, only as far back as the features need.
+pub fn join_features(move asked: Asks) -> Joined
+    needs { RecentSpeeds, RouteSpeeds }
+    fails { cs.datasets.Unread, cs.pipeline.Broken, cs.pipeline.NoAsks }
+{
+    let asks = cs.pipeline.checked(move asked)?
+    let span = cs.pipeline.Span.of(asks.made_at)?
+    let bus_rows = cs.pipeline.rows_for<RecentSpeed>(span)
+    let route_rows = cs.pipeline.rows_for<RouteSpeed>(span)
+    RecentSpeeds.want(bus_rows)
+    RouteSpeeds.want(route_rows)
+    let buses = cs.pipeline.checked(RecentSpeeds.known(bus_rows)?)?
+    let routes = cs.pipeline.checked(RouteSpeeds.known(route_rows)?)?
+    let recent_fps = buses.recent_fps.take(cs.pipeline.as_of(buses, asks.vid, asks.made_at))
+    let route_fps = routes.route_fps.take(cs.pipeline.as_of(routes, asks.rt, asks.made_at))
+    Joined { asks: move asks, recent_fps: move recent_fps, route_fps: move route_fps }
+}
+
+/// What tells two asks apart.
+priv fn Asks.keys(asks: Asks) -> Set<(cs.frame.Id<cs.datasets.Bus>, i64)> {
+    let keys: Set<(cs.frame.Id<cs.datasets.Bus>, i64)> = Set.with_capacity(asks.vid.len())
+    for row in 0..asks.vid.len() { keys.insert((asks.vid[row], asks.made_at.us[row])) }
+    keys
+}
+
+/// A saved join whose rows aren't the asks': an ask with no row would be missing from what a model says, where a
+/// feature with no value is only null.
+@derive(Copy, Eq, Show)
+pub struct NotTheAsks { pub asks_without_a_row: u64, pub rows_without_an_ask: u64 }
+
+/// The join, as a step that a model reads and that a saved training set can replace.
+pub service JoinedFeatures {
+    fn of(asks: Asks) -> Joined
+        fails { cs.datasets.Unread, cs.pipeline.Broken, cs.pipeline.NoAsks, NotTheAsks };
+}
+
+pub layer JoinedFeatures.Live: JoinedFeatures needs { RecentSpeeds, RouteSpeeds } {
+    fn of(asks: Asks) -> Joined fails { cs.datasets.Unread, cs.pipeline.Broken, cs.pipeline.NoAsks, NotTheAsks } {
+        join_features(asks.clone())?
+    }
+}
+
+/// A join saved before. It is given as it was saved, in its own order, and only for the asks it was made for.
+pub layer JoinedFeatures.Saved(move joined: Joined): JoinedFeatures {
+    fn of(asks: Asks) -> Joined fails { cs.datasets.Unread, cs.pipeline.Broken, cs.pipeline.NoAsks, NotTheAsks } {
+        cs.pipeline.checked(asks.clone())?
+        let saved = cs.pipeline.checked(joined.asks.clone())?
+        let (wanted, held) = (asks.keys(), saved.keys())
+        let shared = wanted.items_view().count({ k => held.contains(k) })
+        let (missing, extra) = (wanted.len() - shared, held.len() - shared)
+        if missing + extra > 0 { fail NotTheAsks { asks_without_a_row: missing, rows_without_an_ask: extra } }
+        joined.clone()
+    }
+}

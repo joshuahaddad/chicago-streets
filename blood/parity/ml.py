@@ -1,4 +1,4 @@
-"""The oracle for `blood/ml`: real inputs and what the Python code makes of them, as Arrow files Blood can read.
+"""The oracle for features, labels and metrics: real inputs, and what the Python code makes of them, as Arrow files.
 
     uv run --frozen python blood/parity/ml.py export OUT [DAY ...]   # inputs and expected outputs
     uv run --frozen python blood/parity/ml.py time OUT DAY RUNS text|numbers  # its times, a JSON line a run
@@ -134,7 +134,7 @@ def clock(work: Callable[[], object]) -> float:
 
 
 def numbered(*frames: pl.DataFrame) -> list[pl.DataFrame]:
-    """The frames with each text id as a small integer, as `blood/ml` keeps its ids: text costs polars more to match."""
+    """The frames with each text id as a small integer, as Blood keeps its ids: text costs polars more to match."""
     ids = ("vid", "rt", "stpid")
     texts = pl.concat([f.select(pl.col(c).alias("id")) for f in frames for c in ids if c in f.columns]).unique()
     number = dict(zip(texts["id"], range(texts.height), strict=True))

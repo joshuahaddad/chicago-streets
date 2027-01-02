@@ -1,0 +1,52 @@
+namespace cs.ingest
+
+/// What the two stores were asked to keep: for patterns the pids, for predictions the vehicles.
+shareable service Kept { fn writes() -> Vec<(str, str)>; fn releases() -> u64; }
+
+struct Writes { list: Vec<(str, str)>, releases: u64 = 0 }
+
+fn no_writes() -> Mutex<Writes> { Mutex.new(Writes { list: [] }) }
+
+fn asked_of(request: cs.bus_tracker.RequestArgs) -> str {
+    let (_, ids) = request.params[0].clone()
+    ids
+}
+
+/// `unknown_ids` have a position and no version; 1 and 2 have a version.
+layer PatternStore.Memory(move unknown_ids: Vec<i64>, down: bool): PatternStore, Kept needs { std.sys.Clock } {
+    let kept: Mutex<Writes> = no_writes()
+    fn unknown(since: Option<i64>) -> Vec<(i64, i64)> fails { DatabaseError } {
+        if down { fail DatabaseError.Down { name: "Io" } }
+        [(pid, 0) for pid in unknown_ids]
+    }
+    fn stored() -> Vec<i64> fails { DatabaseError } { [1, 2] }
+    fn write(poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Pattern>, first_positions: [(i64, i64)]) -> Vec<Versioned> fails { DatabaseError } {
+        kept.with({ mut w: Writes => w.list.push((cs.bus_tracker.text.iso(cs.bus_tracker.now()), asked_of(record.request))) })
+        []
+    }
+    fn release() { kept.with({ mut w: Writes => w.releases += 1 }) }
+    fn writes() -> Vec<(str, str)> { kept.with({ mut w: Writes => w.list.clone() }) }
+    fn releases() -> u64 { kept.with({ mut w: Writes => w.releases }) }
+}
+
+layer PredictionStore.Memory(buses: u64): PredictionStore, Kept needs { std.sys.Clock } {
+    let kept: Mutex<Writes> = no_writes()
+    fn in_service(since: i64) -> Vec<str> fails { DatabaseError } { ["${9000 + i}" for i in 0..buses] }
+    fn write(poll_id: std.Uuid, number: i64, record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Prediction>) fails { DatabaseError } {
+        kept.with({ mut w: Writes => w.list.push((cs.bus_tracker.text.iso(cs.bus_tracker.now()), asked_of(record.request))) })
+    }
+    fn release() { kept.with({ mut w: Writes => w.releases += 1 }) }
+    fn writes() -> Vec<(str, str)> { kept.with({ mut w: Writes => w.list.clone() }) }
+    fn releases() -> u64 { kept.with({ mut w: Writes => w.releases }) }
+}
+
+/// A Bus Tracker that has nothing for any ID, or answers everything with one error.
+layer Says(move msg: str): cs.bus_tracker.Cta {
+    fn get(request: cs.bus_tracker.RequestArgs, timeout_ns: u64) -> cs.bus_tracker.Reply fails { cs.bus_tracker.NoResponse } {
+        cs.bus_tracker.Reply { status: 200, body: std.bytes.of_str("{\"bustime-response\": {\"error\": [{\"msg\": \"$msg\"}]}}") }
+    }
+}
+
+const LIMIT: str = "Transaction limit for current day has been exceeded."
+
+fn times(writes: [(str, str)]) -> Vec<str> { [at[11..16].clone() for (at, _) in writes] }

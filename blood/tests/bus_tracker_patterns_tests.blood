@@ -1,0 +1,32 @@
+namespace cs.bus_tracker
+
+const STOP_POINT: str = "{\"seq\":1,\"lat\":41.9,\"lon\":-87.7,\"typ\":\"S\",\"stpid\":\"9101\",\"stpnm\":\"First\",\"pdist\":461.7126}"
+
+fn pattern_body(points: str, more: str) -> str {
+    "{\"bustime-response\":{\"ptr\":[{\"pid\":9002,\"ln\":89371.52,\"rtdir\":\"East\",\"pt\":[$points]$more}]}}"
+}
+
+test "a waypoint has no distance, though CTA sends zero" {
+    let way = "{\"seq\":2,\"lat\":41.9,\"lon\":-87.6,\"typ\":\"W\",\"pdist\":0.0}"
+    let got = parse_body<Pattern>(pattern_body("$STOP_POINT,$way", ",\"dtrid\":\"D-1\",\"dtrpt\":[$way]"), "pid", 0)?
+    let p = got.records[0].clone()
+    assert [x.typ() for x in p.points] == ["S", "W"]
+    assert p.points[0].stop == .Some(Stop { stpid: "9101", stpnm: "First", pdist: 461.7126 })
+    assert (p.ln, p.dtrid.clone(), p.detour_points.len()) == (89371.52, .Some("D-1"), 1)
+}
+
+test "one malformed point drops the whole pattern under its pid" {
+    for bad in [
+        "{\"seq\":2,\"lon\":-87.6,\"typ\":\"W\"}",
+        "{\"seq\":\"two\",\"lat\":41.9,\"lon\":-87.6,\"typ\":\"W\"}",
+        "{\"seq\":2,\"lat\":41.9,\"lon\":-87.6,\"typ\":\"S\",\"stpid\":\"1\",\"stpnm\":\"x\"}",
+        "{\"seq\":2,\"lat\":41.9,\"lon\":-87.6,\"typ\":\"X\"}",
+    ] {
+        for body in [pattern_body("$STOP_POINT,$bad", ""), pattern_body(STOP_POINT, ",\"dtrpt\":[$bad]")] {
+            let got = parse_body<Pattern>(body, "pid", 0)?
+            assert got.records.len() == 0
+            assert got.answer.dropped_ids == [.Some("9002")]
+        }
+    }
+    assert parse_body<Pattern>(pattern_body("", ""), "pid", 0)?.answer.dropped_ids == [.Some("9002")]
+}

@@ -1,0 +1,52 @@
+/// The moments a prediction is asked for, and how far back the features must be read for them.
+namespace cs.pipeline
+
+/// From `start` to `end`, both included.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: i64
+    pub end: i64
+}
+
+/// There are no asks to run a pipeline for.
+@derive(Copy, Eq, Show)
+pub struct NoAsks {}
+
+/// From the first ask to the last.
+pub fn Span.of(made_at: Times<Asked>) -> Span fails { NoAsks } {
+    if made_at.us.len() == 0 { fail NoAsks {} }
+    let span = Span.none()
+    for at in made_at.us { span = span.with(Span { start: at, end: at }) }
+    span
+}
+
+/// The span of nothing: it covers no other, and the widest of it and another is the other.
+pub fn Span.none() -> Span { Span { start: std.i64.MAX, end: std.i64.MIN } }
+
+pub fn Span.back(s: Span, by: i64) -> Span { Span { start: s.start - by, end: s.end } }
+
+pub fn Span.covers(s: Span, other: Span) -> bool { s.start <= other.start && other.end <= s.end }
+
+pub fn Span.with(s: Span, other: Span) -> Span {
+    Span { start: std.num.min(s.start, other.start), end: std.num.max(s.end, other.end) }
+}
+
+@inline
+pub fn Span.holds(s: Span, at: i64) -> bool { s.start <= at && at <= s.end }
+
+/// When the rows of `F` that `asked` can use are known.
+pub fn rows_for<F: Feature>(asked: Span) -> Span { asked.back(Feature.max_age<F>()) }
+
+/// When the inputs of these rows of `F` are known.
+pub fn inputs_for<F: Feature>(rows: Span) -> Span { rows.back(Feature.reach<F>()) }
+
+namespace cs.features
+
+/// The moments a prediction is asked for: a training set's, or a live request's one.
+@derive(cs.pipeline.Table)
+pub struct Asks {
+    @cs.pipeline.Table(key: true) pub vid: Vec<cs.frame.Id<cs.datasets.Bus>>
+    /// A bus's route doesn't tell two asks apart.
+    pub rt: Vec<cs.frame.Id<cs.datasets.Route>>
+    @cs.pipeline.Table(key: true) pub made_at: cs.pipeline.Times<cs.pipeline.Asked>
+}

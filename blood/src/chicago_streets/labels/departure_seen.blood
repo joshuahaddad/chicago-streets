@@ -1,0 +1,208 @@
+/// The rows of `departure_seen`: a service day's departures as they became known.
+///
+/// A departure's label is its newest row, when that isn't a withdrawal. `pattern_gap` and `pattern_backfilled` are
+/// read from the whole fetch history. They are there to choose which targets to train on, and were not known at
+/// `known_at`: a feature must not read them.
+namespace cs.labels
+
+/// How far past a service day's start its runs' positions are read: trips start up to about 26.6 h in.
+pub const WINDOW: i64 = cs.core.DAY_WINDOW
+
+/// One run of a service day and the positions it reported.
+pub struct Run {
+    pub vid: str
+    pub stst: i64
+    pub pings: Vec<Committed>
+}
+
+/// A departure's values in `departure_seen`.
+@derive(Eq, Show)
+pub struct Departure {
+    pub event: StopEvent
+    pub pattern_gap: Option<i64>
+    pub pattern_backfilled: bool
+}
+
+/// One row: what became known at `known_at` about a run's departure from a stop. A withdrawn one has no values.
+@derive(Eq, Show)
+pub struct DepartureSeen {
+    pub stsd: i64
+    pub vid: str
+    pub stst: i64
+    pub stpid: str
+    pub visit: u64
+    pub known_at: i64
+    pub values: Option<Departure>
+}
+
+/// Every run's `replay`, in the runs' order, on as many threads as `Tasks` has.
+pub fn replay_runs(runs: [Run], versions: Versions, patterns: Patterns) -> Vec<Vec<Seen>>
+    needs { std.tasks.Tasks }
+{
+    std.tasks.par_map_dynamic(runs, 16) { run => replay(run.pings, versions, patterns) }
+}
+
+/// The rows of service day `stsd` from its runs.
+pub fn day_rows(stsd: i64, runs: [Run], versions: Versions, patterns: Patterns, fetches: PatternFetches)
+    -> Vec<DepartureSeen>
+    needs { std.tasks.Tasks, Bodies }
+    fails { BodyUnreadable }
+{
+    let rows: Vec<DepartureSeen> = []
+    let at: u64 = 0
+    for changes in move replay_runs(runs, versions, patterns) {
+        let run = runs[at]
+        at += 1
+        for seen in move changes {
+            let Seen { known_at, departure, event } = move seen
+            let values: Option<Departure> = match move event {
+                .Some(event) => {
+                    let pattern_gap = fetches.pattern_gap(event.key.pid, event.departed_at)?
+                    let pattern_backfilled = fetches.backfilled(event.key.pid, event.departed_at)?
+                    .Some(Departure { event: move event, pattern_gap, pattern_backfilled })
+                },
+                .None => .None,
+            }
+            rows.push(DepartureSeen {
+                stsd,
+                vid: run.vid.clone(),
+                stst: run.stst,
+                stpid: departure.stpid,
+                visit: departure.visit,
+                known_at,
+                values: move values,
+            })
+        }
+    }
+    rows
+}
+
+priv const POSITIONS: str = """
+    SELECT vid, stst, tmstmp, inserted_at, pid, pdist, lat, lon FROM positions
+    WHERE tmstmp >= $$1 AND tmstmp < $$2 AND stsd = $$3 AND stst IS NOT NULL
+    ORDER BY vid COLLATE "C", stst
+    """
+
+priv const VERSIONS: str = "SELECT pid, first_seen, last_seen FROM pattern_version ORDER BY pid, first_seen"
+
+/// Every run of service day `stsd` with its positions.
+priv fn read_runs(mut c: cs.database.Conn, start: i64, stsd: i64) -> Vec<Run>
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    let runs: Vec<Run> = []
+    let _ = c.read(
+        POSITIONS, [.Time(start), .Time(start + WINDOW), .Date(stsd)],
+        [.Text, .Integer, .Time, .Time, .Integer, .Integer, .Double, .Double],
+    ) { mut r => try {
+        let vid = r.text()?.to_vec()
+        let stst = r.integer()?.to_i64()
+        let tmstmp = r.time()?
+        let known_at = r.time()?
+        let pid = r.integer()?.to_i64()
+        let pdist = r.integer()?.to_f64()
+        let ping = Committed { known_at, tmstmp, pid, pdist, lat: r.double()?, lon: r.double()? }
+        let last = runs.len()
+        if last > 0 && runs[last - 1].stst == stst && std.bytes.of_str(runs[last - 1].vid) == vid {
+            runs[last - 1].pings.push(ping)
+        } else {
+            runs.push(Run { vid: text(vid)?, stst, pings: [ping] })
+        }
+    } }?
+    runs
+}
+
+priv fn read_versions(mut c: cs.database.Conn) -> Versions
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    let versions = Versions.new()
+    let _ = c.read(VERSIONS, [], [.Integer, .Time, .Time]) { mut r => try {
+        let pid = r.integer()?.to_i64()
+        let first_seen = r.time()?
+        versions.add(pid, Version { first_seen, last_seen: r.time()? })
+    } }?
+    versions
+}
+
+priv fn write_day(mut c: cs.database.Conn, stsd: i64, rows: [DepartureSeen]) -> u64
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    c.tx() { mut c =>
+        let _ = c.query("DELETE FROM departure_seen WHERE stsd = $$1", [.Date(stsd)])?
+        let w = c.copy_rows("departure_seen", [
+            "stsd", "vid", "stst", "stpid", "visit", "known_at", "pid", "version_first_seen", "seq", "arrived_at",
+            "departed_at", "bracket_s", "pattern_gap_s", "pattern_backfilled",
+        ])?
+        let wrote: Result<(), cs.database.Error> = try {
+            for row in rows {
+                write_row(mut w, row)
+                w.flush()?
+            }
+        }
+        w.end(mut c, move wrote)?
+    }?
+}
+
+priv fn write_row(mut w: cs.database.RowWriter, row: DepartureSeen) {
+    w.row(14)
+    w.date(row.stsd)
+    w.text(row.vid)
+    w.integer(row.stst.to_i32())
+    w.text(row.stpid)
+    w.smallint(row.visit.to_i16())
+    w.time(row.known_at)
+    let .Some(d) = row.values else {
+        for _ in 0..8 { w.null() }
+        return
+    }
+    w.integer(d.event.key.pid.to_i32())
+    w.time(d.event.key.version)
+    w.integer(d.event.seq.to_i32())
+    if d.event.arrived_at is .Some(at) { w.time(at) } else { w.null() }
+    w.time(d.event.departed_at)
+    w.double(seconds(d.event.bracket))
+    if d.pattern_gap is .Some(gap) { w.double(seconds(gap)) } else { w.null() }
+    w.boolean(d.pattern_backfilled)
+}
+
+/// Milliseconds spent in each part of a rebuild. `bodies` has the parsing of the pattern bodies, and `replay` the
+/// lookup of each departure's pattern fetches.
+@derive(Copy, Eq, Show)
+pub struct Spent { pub read: u64, pub bodies: u64, pub replay: u64, pub write: u64 }
+
+/// Milliseconds since `started`, which it moves to now.
+priv fn lap(mut started: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ms = (now - started) / 1000000
+    started = now
+    ms
+}
+
+/// Replays every run of service day `stsd` and replaces that day in `departure_seen`, in one transaction.
+pub fn rebuild_departure_seen(url: cs.database.Url, stsd: i64) -> (DayResult, Spent)
+    needs { cs.database.Live, std.tasks.Tasks }
+    fails { cs.database.Error, BodyUnreadable }
+{
+    let clock = std.sys.Clock.now()
+    let start = cs.core.stop_time_utc(stsd, 0)
+    let c = cs.database.connect(url)?
+    defer c.close()
+    let runs = read_runs(mut c, start, stsd)?
+    let versions = read_versions(mut c)?
+    let patterns = read_patterns(mut c)?
+    let history = read_fetches(mut c)?
+    let read = lap(mut clock)
+    let pids: Set<i64> = Set.new()
+    for run in runs {
+        for ping in run.pings { pids.insert(ping.pid) }
+    }
+    let held = read_bodies(mut c, history, pids, start, start + WINDOW)?
+    let bodies = lap(mut clock)
+    let fetches = PatternFetches.new()
+    for f in history { fetches.add(f.at, f.request, f.asked) }
+    let rows = provide { Read(held) } {
+        day_rows(stsd, runs, versions, patterns, fetches)?
+    }
+    let replay = lap(mut clock)
+    let stored = write_day(mut c, stsd, rows)?
+    (DayResult { runs: runs.len(), rows: stored }, Spent { read, bodies, replay, write: lap(mut clock) })
+}

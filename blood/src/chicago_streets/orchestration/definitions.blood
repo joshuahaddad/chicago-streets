@@ -1,0 +1,132 @@
+/// The command line: one job for one service day. A scheduler, such as Dagster or cron, reads the exit status.
+namespace cs.orchestration
+
+/// The day's rows are stored.
+pub const DONE: u8 = 0
+
+/// The job failed, and may succeed if it is run again: Postgres can't be reached, or can't serve for now.
+pub const RETRY: u8 = 1
+
+/// The job failed, and will fail the same until something is changed: the command, the settings, the data or the code.
+pub const GIVE_UP: u8 = 2
+
+priv const USAGE: str = "usage: (departure_seen | run_trip | route_speed) YYYY-MM-DD"
+
+/// Whether the same statement can succeed later. The classes of SQLSTATE are a lost or refused connection (08), an undone
+/// transaction (40), too few resources (53), a lock that isn't free (55), a server that is stopping (57) and a system's
+/// error (58). A refused login (28) isn't one.
+pub fn passing(error: cs.database.Error) -> bool {
+    match error {
+        .Unreachable | .Lost => true
+        .Refused(state) => {
+            let code = "$state"
+            match code[0..2] {
+                "08" | "40" | "53" | "55" | "57" | "58" => true
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// The days since the epoch of a date written `YYYY-MM-DD`, or `.None` when `text` isn't one.
+pub fn parse_day(text: str) -> Option<i64> {
+    let b: [u8] = text
+    if b.len() != 10 || b[4] != '-' || b[7] != '-' { return .None }
+    let n: i64 = 0
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        if b[i] < '0' || b[i] > '9' { return .None }
+        n = n * 10 + (b[i] - '0').to_i64()
+    }
+    let date = (n / 10000, n / 100 % 100, n % 100)
+    if date.1 < 1 || date.1 > 12 || date.2 < 1 { return .None }
+    let day = cs.core.days_from_civil(date.0, date.1, date.2)
+    if cs.core.civil_from_days(day) == date { .Some(day) } else { .None }
+}
+
+/// Runs the job that `args` name on the database in the environment, logs what it did, and returns the exit status.
+pub fn run(args: [str]) -> u8
+    needs { cs.database.Live, std.Log, std.sys.Env, std.tasks.Tasks }
+{
+    if args.len() != 2 { return gave_up(USAGE) }
+    let (job, day) = (args[0].clone(), args[1].clone())
+    let .Some(stsd) = parse_day(day) else { return gave_up("'$day' is no date; $USAGE") }
+    let .Some(text) = std.sys.Env.var(cs.database.URL_VARIABLE) else {
+        return gave_up("${cs.database.URL_VARIABLE}: not set")
+    }
+    let url = cs.database.Url.new(move text)
+    let did = build(job, url, stsd) catch {
+        NoJob {} => return gave_up("no job is called '$job'; $USAGE")
+        cs.labels.BodyUnreadable { reason } => return failed("$job $day: Postgres: $reason", RETRY)
+        cs.datasets.BadId { column, text } => return gave_up("$job $day: ${cs.datasets.BadId { column, text }}")
+        cs.features.NotDue { stsd: _, due } => {
+            return gave_up("$job $day: it can't be built before ${cs.bus_tracker.text.iso(due)}, as its pings may not all be in")
+        }
+        cs.pipeline.Broken { table, reason } => return gave_up("$job $day: $table: $reason")
+        e => return failed("$job $day: Postgres: $e", if passing(e) { RETRY } else { GIVE_UP })
+    }
+    std.Log.info("$job $day: $did")
+    DONE
+}
+
+@derive(Copy)
+priv struct NoJob {}
+
+/// Runs one job, and says what it stored.
+priv fn build(job: str, url: cs.database.Url, stsd: i64) -> str
+    needs { cs.database.Live, std.tasks.Tasks }
+    fails {
+        NoJob, cs.database.Error, cs.labels.BodyUnreadable, cs.datasets.BadId, cs.features.NotDue, cs.pipeline.Broken
+    }
+{
+    match job {
+        "departure_seen" => {
+            let (day, ms) = cs.labels.rebuild_departure_seen(url, stsd)?
+            "read ${ms.read} ms, bodies ${ms.bodies} ms, replay ${ms.replay} ms, write ${ms.write} ms, runs=${day.runs} rows=${day.rows}"
+        }
+        "run_trip" => {
+            let c = cs.database.connect(url)?
+            defer c.close()
+            let day = cs.labels.rebuild_run_trip(mut c, stsd)?
+            "runs=${day.runs} rows=${day.rows}"
+        }
+        "route_speed" => "rows=${add_route_speed(url, stsd)?}"
+        _ => fail NoJob {}
+    }
+}
+
+priv fn failed(what: str, status: u8) -> u8 needs { std.Log } {
+    std.Log.error(what)
+    status
+}
+
+priv fn gave_up(what: str) -> u8 needs { std.Log } { failed(what, GIVE_UP) }
+
+/// Builds service day `stsd` from what was known when it was due, and returns how many rows it has.
+pub fn add_route_speed(url: cs.database.Url, stsd: i64) -> u64
+    needs { cs.database.Live }
+    fails { cs.database.Error, cs.datasets.BadId, cs.features.NotDue, cs.pipeline.Broken }
+{
+    let span = cs.features.day_span(stsd)
+    if std.sys.Clock.wall().ns / 1000 < span.end { fail cs.features.NotDue { stsd, due: span.end } }
+    let c = cs.database.connect(url)?
+    defer c.close()
+    let day = cs.pipeline.checked(cs.features.route_speed_day(cs.datasets.pings(mut c, span)?, stsd))?
+    cs.features.add_day(mut c, "route_speed", [
+        ("stsd", .Date([.Some(d) for d in day.stsd])),
+        ("rt", .Text([.Some(rt.text()) for rt in day.rt])),
+        ("route_fps", .Double([.Some(fps) for fps in day.route_fps])),
+    ])?
+}
+
+/// The daily jobs as a command: `blood run cs.jobs.main -- departure_seen 2026-12-15`, with the database's URL in
+/// `DATABASE_URL`. It logs to stderr, and exits 0 when the day is stored, 1 when trying again may help and 2 when it
+/// won't (`cs.orchestration.run`).
+namespace cs.jobs
+
+pub fn main() -> u8 {
+    provide {
+        cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}),
+    } { cs.orchestration.run(std.os.args()) }
+}

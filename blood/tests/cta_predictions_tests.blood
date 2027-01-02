@@ -1,0 +1,38 @@
+namespace cs.ingest
+
+test "predictions are asked for every 3 minutes, 10 buses a call, until the ceiling" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Says("No data found for parameter"), Redis.Memory, PredictionStore.Memory(25), Stop.After(600 * SECONDS) } {
+            count(91, cs.bus_tracker.now())
+            predict_until_stopped(100)
+            // 91 spent: three passes of 3 calls reach 100, and the fourth asks for nothing.
+            let writes = Kept.writes()
+            assert writes.len() == 9
+            assert times(writes) == ["14:16", "14:16", "14:16", "14:19", "14:19", "14:19", "14:22", "14:22", "14:22"]
+            assert RedisControl.text_at("bus_tracker:requests:2026-11-20") == .Some("100")
+        }
+    }
+}
+
+test "predictions stop when the count can't be read, and go on when it can" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Says("No data found for parameter"), Redis.Memory, PredictionStore.Memory(1), Stop.After(400 * SECONDS) } {
+            let start = std.sys.Clock.now()
+            RedisControl.fail_between(start, start + 200 * SECONDS, .Request)
+            predict_until_stopped()
+            assert times(Kept.writes()) == ["14:22"]
+        }
+    }
+}
+
+test "after the daily limit predictions wait for midnight in Chicago" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Says(LIMIT.clone()), Redis.Memory, PredictionStore.Memory(1), Stop.After(16 * 3600 * SECONDS) } {
+            predict_until_stopped()
+            assert times(Kept.writes()) == ["14:16", "06:00"]
+        }
+    }
+}

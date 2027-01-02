@@ -1,0 +1,55 @@
+namespace cs.bus_tracker
+
+// --- what one answer means for each ID ---
+
+fn said(ids: [str], move dropped: Vec<Option<str>>, move errors: Vec<ErrorEntry>) -> Answer {
+    Answer { ids: [id.clone() for id in ids], dropped_ids: dropped, errors }
+}
+
+/// An answer drawn from a few routes, so records, drops and errors often name the same one.
+fn draw_answer(mut t: std.Tape) -> Answer {
+    let answer = said([], [], [])
+    for _ in 0..t.pick(5) { answer.ids.push("${t.pick(5)}") }
+    for _ in 0..t.pick(3) { answer.dropped_ids.push(if t.pick(6) == 0 { .None } else { .Some("${t.pick(5)}") }) }
+    for _ in 0..t.pick(4) {
+        let msg = match t.pick(3) { 0 => NO_DATA, 1 => NO_ARRIVALS, _ => SERVER_ERROR }
+        answer.errors.push(ErrorEntry { msg, about: if t.pick(6) == 0 { .None } else { .Some("${t.pick(5)}") } })
+    }
+    answer
+}
+
+test "each route is done, empty or pending" {
+    let errors: Vec<ErrorEntry> = [ErrorEntry { msg: NO_DATA, about: .Some("8") }, ErrorEntry { msg: NO_ARRIVALS, about: .Some("7") }, ErrorEntry { msg: SERVER_ERROR, about: .Some("9") }]
+    let got = classify(said(["22", "36"], [.Some("36")], move errors), ["22", "36", "8", "7", "9"])?
+    assert [(r.id.clone(), r.status) for r in got] == [("22", .Done), ("36", .Pending), ("8", .Empty), ("7", .Empty), ("9", .Pending)]
+    assert (got[1].records.clone(), got[1].dropped) == ([1u64], 1)
+    assert [answered(r) for r in got] == [true, true, true, true, false]
+}
+
+test "a failure that names no route leaves every route pending" {
+    for answer in [said(["22"], [.None], []), said(["22"], [], [ErrorEntry { msg: SERVER_ERROR, about: .None }])] {
+        let got = classify(answer, ["22", "36"])?
+        assert got.all({ r => r.status == .Pending })
+        assert got[0].records == [0]
+    }
+}
+
+test "classify keeps every record once, and settles no route that lost one" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let answer = draw_answer(mut t)
+        let asked = ["0", "1", "2"]
+        let got = classify(answer, asked)?
+        assert [r.id.clone() for r in got][0..3] == asked
+        let kept: Vec<u64> = []
+        for r in got {
+            for i in r.records {
+                assert answer.ids[i] == r.id
+                kept.push(i)
+            }
+            let lost = answer.dropped_ids.any({ d => d is .None || (d is .Some(id) && id == r.id) })
+            assert !(lost && r.status != .Pending)
+        }
+        kept.sort()
+        assert kept == [i for i in 0..answer.ids.len()]
+    }
+}

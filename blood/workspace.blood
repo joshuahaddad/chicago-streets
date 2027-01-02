@@ -1,30 +1,12 @@
 Workspace {
     members: [
-        "core",
-        "labels",
-        "labels_parity",
-        "ml/frame",
-        "ml/pipeline",
-        "ml/datasets",
-        "ml/features",
-        "ml/evaluation",
-        "ml/parity",
-        "ml/sources",
+        ".",
+        "lab/accel",
+        "lab/ffi",
         "lab/kernels",
         "lab/timing",
         "lab/train",
         "lab/types",
-        "lab/ffi",
-        "lab/accel",
-        "database",
-        "gtfs",
-        "gtfs_fetch",
-        "daily",
-        "jobs",
-        "parity/gtfs",
-        "parity/jobs",
-        "ingest/bus_tracker",
-        "ingest/services",
     ]
     toolchain: "0.0.30"
     grants: [

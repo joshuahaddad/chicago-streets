@@ -1,6 +1,0 @@
-/// `cs.evaluation`: a predictor's error against what happened.
-Package {
-    name: "cs.evaluation"
-    caps: []
-    deps: [Dep { name: "cs.core" }, Dep { name: "cs.frame" }]
-}

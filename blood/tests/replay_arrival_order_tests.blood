@@ -1,0 +1,95 @@
+/// A model of how a run's data arrives: any of its pings can be committed next, and a new version of its pattern
+/// can be fetched at any point. Every order is walked, so for this run `replay` is checked on all of them.
+namespace cs.labels
+
+/// Inputs 0 to 4 are pings, committed in any order. Input 5 is the fetch of a second version of pid 1, which puts
+/// the pings after the first version's last fetch on no version.
+const INPUTS: u8 = 6
+
+const FETCH: u8 = 5
+
+@derive(Copy)
+priv struct Arrivals {
+    /// A planted bug: the rows that withdraw a departure are lost.
+    lose_withdrawals: bool
+}
+
+priv fn known(position: u64) -> i64 { 1000 + position.to_i64() }
+
+priv fn story(order: [u8]) -> Drawn {
+    let pings: Vec<Committed> = []
+    let versions = Versions.new()
+    let patterns = three_stops()
+    patterns.add(PatternKey { pid: 2, version: V1.version }, stops([("B", 50.0), ("D", 400.0)]))
+    versions.add(1, Version { first_seen: V1.version, last_seen: at(50) })
+    for i in 0..order.len() {
+        match order[i] {
+            0 => pings.push(heard_at(0, 800.0, known(i))),
+            1 => pings.push(heard_at(30, 1100.0, known(i))),
+            2 => pings.push(heard_at(60, 1900.0, known(i))),
+            3 => pings.push(heard_at(90, 300.0, known(i), 2)),
+            4 => pings.push(heard_at(120, 900.0, known(i), 2)),
+            _ => {
+                versions.add(1, Version { first_seen: at(known(i)), last_seen: at(known(i) + 60) })
+                patterns.add(PatternKey { pid: 1, version: at(known(i)) }, stops([("A", 1000.0)]))
+            },
+        }
+    }
+    versions.add(2, Version { first_seen: V1.version, last_seen: at(0) })
+    Drawn { pings, versions, patterns, times: [] }
+}
+
+priv fn rows(m: Arrivals, order: [u8]) -> Vec<Seen> {
+    let run = story(order)
+    let seen = replay(run.pings, run.versions, run.patterns)
+    if m.lose_withdrawals { seen.retain { s => s.event is .Some(_) } }
+    seen
+}
+
+impl verify.Named<u8> for Arrivals {
+    fn action_name(_m: Self, a: u8) -> str { if a == FETCH { "fetch" } else { "commit $a" } }
+}
+
+impl verify.Model<Vec<u8>, u8> for Arrivals {
+    fn init(_m: Self, mut out: Vec<Vec<u8>>) { out.push([]) }
+
+    fn actions(_m: Self, order: Vec<u8>, mut out: Vec<u8>) {
+        for a: u8 in 0..INPUTS {
+            if !order.contains(a) { out.push(a) }
+        }
+    }
+
+    fn step(_m: Self, order: Vec<u8>, a: u8) -> Option<Vec<u8>> {
+        if order.contains(a) { return .None }
+        let next = order.clone()
+        next.push(a)
+        .Some(next)
+    }
+
+    fn check(m: Self, order: Vec<u8>, mut broken: Vec<verify.FailureId>) {
+        if order.len() == 0 { return }
+        let run = story(order)
+        let seen = rows(m, order)
+        let now = at(known(order.len() - 1))
+        if as_of(seen, now) != by_departure(known_events(run.pings, run.versions, run.patterns, now)) {
+            broken.push(verify.FailureId.invariant("read", .Custom("not what was known")))
+        }
+        // What arrives now only adds rows: none already written changes.
+        let before = rows(m, order[..order.len() - 1])
+        if seen.len() < before.len() || seen[..before.len()] != before.view_of() {
+            broken.push(verify.FailureId.invariant("append", .Custom("rewrote the past")))
+        }
+    }
+}
+
+test "in every order a run's inputs can arrive, the rows say what was known and are only added to" {
+    let space = verify.spec<Arrivals, Vec<u8>, u8>(Arrivals { lose_withdrawals: false }).explore(.{ name: "arrivals" })
+    // 1 + 6 + 30 + 120 + 360 + 720 + 720 orders.
+    assert space.states_len() == 1957
+}
+
+test "the model catches lost withdrawals" {
+    let broken = verify.spec<Arrivals, Vec<u8>, u8>(Arrivals { lose_withdrawals: true })
+    let found = broken.try_explore(.{ name: "arrivals" })
+    verify.breaks("lost withdrawals", found.verdict, op: .Some("read")).assert_caught()
+}

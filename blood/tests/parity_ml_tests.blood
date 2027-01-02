@@ -1,0 +1,9 @@
+namespace cs.mlparity
+
+test "a changed bit, a null in place of a value and a missing row all count" {
+    let theirs = of([.Some(1.0), .None, .Some(4.0)])
+    assert compare_f64(theirs, theirs) == Diff { rows: 3, differ: 0, largest: 0.0 }
+    assert compare_f64(of([.Some(1.0), .None, .Some(5.0)]), theirs) == Diff { rows: 3, differ: 1, largest: 0.25 }
+    assert compare_f64(of([.None, .Some(0.0), .Some(4.0)]), theirs).differ == 2
+    assert compare_f64(of([.Some(1.0), .None]), theirs).differ == 3
+}

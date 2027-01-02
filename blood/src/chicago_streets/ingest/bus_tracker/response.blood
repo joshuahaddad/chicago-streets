@@ -1,0 +1,72 @@
+/// The shape every response shares: a `bustime-response` with a list of records and a list of `error` entries.
+namespace cs.bus_tracker
+
+/// A record type one call returns.
+pub trait Record {
+    /// The list in `bustime-response` that holds these records.
+    fn entries() -> str
+    /// One record. `polled_at` is our own clock when the answer came, for a local time in the repeated hour.
+    fn read(record: std.json.DocNode, polled_at: i64) -> Self fails { Malformed }
+}
+
+/// One `error` entry. `about` is the ID it names, `.None` when it is about the whole request.
+@derive(Eq, Show)
+pub struct ErrorEntry {
+    pub msg: str,
+    pub about: Option<str>,
+}
+
+/// What a body says about the IDs asked for, the records aside: `ids[i]` is the ID of record `i`, and
+/// `dropped_ids` has the ID of each malformed record dropped, `.None` when even that couldn't be read.
+@derive(Eq, Show)
+pub struct Answer {
+    pub ids: Vec<str>,
+    pub dropped_ids: Vec<Option<str>>,
+    pub errors: Vec<ErrorEntry>,
+}
+
+/// One body parsed: the records kept, and what it says about the IDs.
+pub struct Parsed<R> {
+    pub records: Vec<R>,
+    pub answer: Answer,
+}
+
+/// The array `name` in a response: empty when absent, `MalformedResponse` when something else is there.
+fn list(response: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { response } fails { MalformedResponse } {
+    match response.get(name) {
+        .None => .None,
+        .Some(n) => if n.is_array() { .Some(n) } else { fail MalformedResponse {} },
+    }
+}
+
+/// The records in one body, asked for by the ID field `by`. Malformed records are dropped and counted, but an
+/// error entry with no message makes the whole body malformed: it could be the daily limit.
+pub fn parse_body<R: Record>(body: [u8], by: str, polled_at: i64) -> Parsed<R> fails { MalformedResponse } {
+    let doc = std.json.Doc.parse_bytes(body) ?? fail MalformedResponse {}
+    let response = doc.root().get("bustime-response") ?? fail MalformedResponse {}
+    if !response.is_object() { fail MalformedResponse {} }
+    let records: Vec<R> = []
+    let answer = Answer { ids: [], dropped_ids: [], errors: [] }
+    if list(response, R.entries())? is .Some(entries) {
+        records.reserve(entries.len())
+        let each = entries.elems()
+        while each.next(entries) is .Some(entry) {
+            let read: Option<R> = try { .Some(R.read(entry, polled_at)?) } catch { Malformed { .. } => .None }
+            match read {
+                .Some(record) => {
+                    records.push(move record)
+                    answer.ids.push(field_id(entry, by) ?? "")
+                },
+                .None => answer.dropped_ids.push(field_id(entry, by)),
+            }
+        }
+    }
+    if list(response, "error")? is .Some(entries) {
+        let each = entries.elems()
+        while each.next(entries) is .Some(entry) {
+            let msg = text_field(entry, "msg") ?? fail MalformedResponse {}
+            answer.errors.push(ErrorEntry { msg, about: field_id(entry, by) })
+        }
+    }
+    Parsed { records, answer }
+}

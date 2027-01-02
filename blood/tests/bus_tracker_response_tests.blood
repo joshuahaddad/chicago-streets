@@ -1,0 +1,27 @@
+namespace cs.bus_tracker
+
+test "a dropped record whose route can't be read names no route" {
+    for entry in [bus("\"rt\":null"), "\"not a vehicle\"", "7"] {
+        assert parse_body<Vehicle>(vehicles_body([entry.clone()], ""), "rt", POLLED_AT)?.answer.dropped_ids == [.None]
+    }
+}
+
+test "an error entry names the ID the call asked by, or none" {
+    let got = parse_body<Vehicle>(vehicles_body([], "{\"rt\":\"8\",\"msg\":\"a\"},{\"stpid\":\"9\",\"msg\":\"b\"}"), "rt", POLLED_AT)?
+    assert got.answer.errors == [ErrorEntry { msg: "a", about: .Some("8") }, ErrorEntry { msg: "b", about: .None }]
+}
+
+test "a body that isn't a Bus Tracker response is malformed" {
+    for raw in [
+        "<html>502 Bad Gateway</html>",
+        "",
+        "[]",
+        "{\"something-else\":{}}",
+        "{\"bustime-response\":[]}",
+        "{\"bustime-response\":{\"error\":[{\"rt\":\"8\"}]}}",
+        "{\"bustime-response\":{\"vehicle\":null}}",
+    ] {
+        let malformed = try { let _ = parse_body<Vehicle>(raw, "rt", POLLED_AT)?; false } catch { MalformedResponse {} => true }
+        assert malformed
+    }
+}

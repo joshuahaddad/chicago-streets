@@ -1,0 +1,88 @@
+/// A made-up run on a made-up pattern, and the requests that fetched it.
+namespace cs.orchestration
+
+/// 2026-12-16. In Chicago it starts at 06:00 UTC.
+const DAY: i64 = 20803
+
+const PID: i64 = 9001
+
+/// `hour`:`minute`:`second` UTC on `DAY`.
+fn at(hour: i64, minute: i64, second: i64 = 0) -> i64 {
+    DAY * cs.core.DAY + hour * cs.core.HOUR + minute * cs.core.MINUTE + second * cs.core.SECOND
+}
+
+/// A pattern as CTA sends it, with stops 9101 to 9104 every 1,000 ft.
+fn pattern(pid: i64) -> str {
+    let points: Vec<str> = []
+    for n in 0i64..4 {
+        points.push("{\"seq\": ${n + 1}, \"lat\": 41.88, \"lon\": ${-87.63 + n.to_f64() / 1000.0}, \"typ\": \"S\", \"stpid\": \"910${n + 1}\", \"stpnm\": \"Stop\", \"pdist\": ${n * 1000}.0}")
+    }
+    "{\"pid\": $pid, \"ln\": 3000.0, \"rtdir\": \"Eastbound\", \"pt\": [${std.text.join(points, ", ")}]}"
+}
+
+fn body(patterns: Vec<str>) -> str { "{\"bustime-response\": {\"ptr\": [${std.text.join(patterns, ", ")}]}}" }
+
+fn run_sql(mut c: cs.database.Conn, sql: str, values: [cs.database.Value]) needs { cs.database.Live } fails { cs.database.Error } {
+    let _ = c.query(sql, values)?
+}
+
+/// A getpatterns request for `asked` that got `raw`.
+fn fetch(
+    mut c: cs.database.Conn, started: i64, asked: str, raw: Option<str>, error: Option<str> = .None,
+) needs { cs.database.Live } fails { cs.database.Error } {
+    let id = c.query(
+        "INSERT INTO request_log (poll_id, request_number, call, params, error, request_start_time, request_end_time)
+         VALUES (gen_random_uuid(), 1, 'getpatterns', jsonb_build_object('pid', $$1::text), $$2, $$3, $$3) RETURNING poll_id",
+        [.Text(asked.clone()), if error is .Some(e) { .Text(e.clone()) } else { .Null }, .Time(started)],
+    )?.text(0, 0)?
+    if raw is .Some(text) {
+        run_sql(mut c, "INSERT INTO raw_body VALUES ($$1, 1, convert_to($$2, 'UTF8'))", [.Text(id), .Text(text.clone())])?
+    }
+}
+
+/// One version of `PID`'s pattern.
+fn store_version(mut c: cs.database.Conn, first_seen: i64, last_seen: i64) needs { cs.database.Live } fails { cs.database.Error } {
+    run_sql(mut c, "INSERT INTO pattern_version VALUES ($$1, $$2, $$3, repeat('0', 64), 'Eastbound', NULL, 3000)", [
+        .Int(PID), .Time(first_seen), .Time(last_seen),
+    ])?
+    for n in 0i64..4 {
+        run_sql(mut c, "INSERT INTO pattern_point VALUES ($$1, $$2, $$3, 'S', $$4, 'Stop', 41.88, $$5, $$6)", [
+            .Int(PID), .Time(first_seen), .Int(n + 1), .Text("910${n + 1}"), .Text("${-87.63 + n.to_f64() / 1000.0}"),
+            .Int(n * 1000),
+        ])?
+    }
+}
+
+/// A run's pings every 30 s from 13:00: a layover at 0 ft, then on past every stop. Each is committed 14 s later.
+fn store_run(mut c: cs.database.Conn, vid: str, rt: str = "22", stsd: i64 = DAY) needs { cs.database.Live } fails { cs.database.Error } {
+    c.run("SET session_replication_role = replica")? // The requests of these positions aren't there.
+    let n: i64 = 0
+    for pdist in [0i64, 0, 600, 1400, 2100, 3100] {
+        let time = (stsd - DAY) * cs.core.DAY + at(13, 0) + 30 * n * cs.core.SECOND
+        run_sql(
+            mut c,
+            "INSERT INTO positions (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, tatripid, tablockid,
+                                    origtatripno, mode, stst, stsd, poll_id, request_number, inserted_at)
+             VALUES ($$1, $$2, 41.88, -87.63, 0, $$3, $$4, '', $$5, false, '', '', '', 1, 25200, $$6, gen_random_uuid(), 1,
+                     $$2::timestamp + interval '14 s')",
+            [.Text(vid.clone()), .Time(time), .Int(PID), .Text(rt.clone()), .Int(pdist), .Date(stsd)],
+        )?
+        n += 1
+    }
+    c.run("SET session_replication_role = origin")?
+}
+
+/// The run of `tests/test_departure_seen.py`: on a pattern fetched before and after it.
+fn store_day(mut c: cs.database.Conn) needs { cs.database.Live } fails { cs.database.Error } {
+    store_version(mut c, at(11, 0), at(16, 0))?
+    store_run(mut c, "8001")?
+    fetch(mut c, at(12, 0), "$PID", .Some(body([pattern(PID)])))?
+    fetch(mut c, at(16, 0), "$PID", .Some(body([pattern(PID)])))?
+}
+
+fn texts(mut c: cs.database.Conn, sql: str) -> Vec<str> needs { cs.database.Live } fails { cs.database.Error } {
+    let rows = c.query(sql, [])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(rows.text(i, 0)?) }
+    out
+}

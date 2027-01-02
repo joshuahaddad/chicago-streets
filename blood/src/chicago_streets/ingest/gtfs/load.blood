@@ -1,0 +1,320 @@
+/// Loading one GTFS feed into the `gtfs_` tables: every table in one transaction, or none.
+///
+/// `columns_of` has CTA's columns as of the 2026-11-29 feed. A changed header or an unknown `.txt` file refuses the feed
+/// rather than loading part of it. GTFS makes most files optional, so one that the zip lacks has no rows. Other files
+/// (CTA's licence page) count towards the feed's ID and have no table.
+namespace cs.gtfs
+
+/// The files that have a table, in the order they load. The table is `gtfs_` and the file's stem.
+pub const FILES: [str; 10] = [
+    "agency.txt", "calendar.txt", "calendar_dates.txt", "frequencies.txt", "routes.txt", "shapes.txt", "stop_times.txt",
+    "stops.txt", "transfers.txt", "trips.txt",
+]
+
+/// How a column's fields read, and its type in the table. `Time` is stored as an integer.
+@derive(Copy, Eq)
+pub enum Kind { Text, Smallint, Integer, Double, Date, Time }
+
+pub struct Column { pub name: str, pub kind: Kind }
+
+priv fn column(name: str, kind: Kind) -> Column { Column { name: name.clone(), kind } }
+
+/// The columns of a file in `FILES`, in the feed's order.
+pub fn columns_of(file: str) -> Vec<Column> {
+    match file {
+        "agency.txt" => [
+            column("agency_id", .Text), column("agency_name", .Text), column("agency_url", .Text),
+            column("agency_timezone", .Text), column("agency_lang", .Text), column("agency_phone", .Text),
+            column("agency_fare_url", .Text),
+        ]
+        "calendar.txt" => [
+            column("service_id", .Text), column("monday", .Smallint), column("tuesday", .Smallint),
+            column("wednesday", .Smallint), column("thursday", .Smallint), column("friday", .Smallint),
+            column("saturday", .Smallint), column("sunday", .Smallint), column("start_date", .Date),
+            column("end_date", .Date),
+        ]
+        "calendar_dates.txt" => [
+            column("service_id", .Text), column("date", .Date), column("exception_type", .Smallint),
+        ]
+        "frequencies.txt" => [
+            column("trip_id", .Text), column("start_time", .Time), column("end_time", .Time),
+            column("headway_secs", .Integer),
+        ]
+        "routes.txt" => [
+            column("agency_id", .Text), column("route_id", .Text), column("route_short_name", .Text),
+            column("route_long_name", .Text), column("route_type", .Smallint), column("route_url", .Text),
+            column("route_color", .Text), column("route_text_color", .Text),
+        ]
+        "shapes.txt" => [
+            column("shape_id", .Text), column("shape_pt_lat", .Double), column("shape_pt_lon", .Double),
+            column("shape_pt_sequence", .Integer), column("shape_dist_traveled", .Double),
+        ]
+        "stop_times.txt" => [
+            column("trip_id", .Text), column("arrival_time", .Time), column("departure_time", .Time),
+            column("stop_id", .Text), column("stop_sequence", .Integer), column("stop_headsign", .Text),
+            column("pickup_type", .Smallint), column("shape_dist_traveled", .Double),
+        ]
+        "stops.txt" => [
+            column("stop_id", .Text), column("stop_code", .Text), column("stop_name", .Text),
+            column("stop_desc", .Text), column("stop_lat", .Double), column("stop_lon", .Double),
+            column("location_type", .Smallint), column("parent_station", .Text),
+            column("wheelchair_boarding", .Smallint),
+        ]
+        "transfers.txt" => [
+            column("from_stop_id", .Text), column("to_stop_id", .Text), column("transfer_type", .Smallint),
+        ]
+        "trips.txt" => [
+            column("route_id", .Text), column("service_id", .Text), column("trip_id", .Text),
+            column("direction_id", .Smallint), column("block_id", .Text), column("shape_id", .Text),
+            column("direction", .Text), column("wheelchair_accessible", .Smallint), column("schd_trip_id", .Text),
+        ]
+        _ => []
+    }
+}
+
+priv fn has_table(file: str) -> bool { columns_of(file).len() > 0 }
+
+/// Far past CTA's feed (51 MB, 260 MB unzipped), and short of what would fill the machine's memory.
+priv const LIMITS: zip.Options = zip.Options {
+    max_archive_bytes: 1_073_741_824, max_entry_bytes: 2_147_483_648, max_inflated_bytes: 2_147_483_648,
+    max_inflate_bytes: 2_147_483_648, validate_paths: false,
+}
+
+/// A feed's files in memory. Reading one proves only that it is a whole zip.
+pub struct Feed {
+    /// SHA-256 hex over each file's name and SHA-256, one line per file, in filename order. The zip's own bytes and the
+    /// order of files in it don't count, so a re-zip of the same files keeps the ID.
+    pub id: str
+    priv names: Vec<str>
+    /// The contents of each file in `FILES` that the zip has.
+    priv contents: Map<str, Vec<u8>>
+}
+
+/// `name` is the zip's name in an error.
+pub fn Feed.read(name: str, zipped: [u8]) -> Feed fails { FeedError } {
+    let archive = zip.Archive.from_bytes_with(zipped, LIMITS) catch { _ => fail unreadable(name) }
+    let names: Vec<str> = []
+    for entry in archive.entries() {
+        if !entry.path.ends_with("/") { names.push(entry.path.clone()) }
+    }
+    names.sort()
+    let lines = ""
+    let contents: Map<str, Vec<u8>> = Map.new()
+    for file in names {
+        let bytes = archive.bytes(file, LIMITS) catch { _ => fail unreadable(name) }
+        lines.push("$file ${std.enc.hex_32(std.crypto.sha256(bytes))}\n")
+        if has_table(file) { contents.insert(file.clone(), move bytes) }
+    }
+    Feed { id: std.enc.hex_32(std.crypto.sha256(lines)), names: move names, contents: move contents }
+}
+
+priv fn unreadable(name: str) -> FeedError { FeedError { file: name.clone(), problem: .NotAZip } }
+
+/// The first `.txt` file by name that no table is for.
+pub fn Feed.unknown_file(f: Feed) -> Option<str> {
+    for name in f.names {
+        if name.ends_with(".txt") && !has_table(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// A reader before the first row of `file`. A file the feed lacks has no rows.
+pub fn Feed.rows(f: Feed, file: str) -> FileReader from { f } fails { FeedError } {
+    let .Some(contents) = f.contents.get_view(file) else { return reader(file, []) }
+    let text = contents.view_of()
+    if !text.is_valid_utf8() { fail FeedError { file: file.clone(), problem: .NotUtf8 } }
+    let r = reader(file, text)
+    let _ = r.step()?
+    let found: Vec<str> = []
+    for i in 0..r.spans.len() { found.push(std.text.from_utf8_lossy(r.field(i))) }
+    let expected: Vec<str> = []
+    for c in r.columns { expected.push(c.name.clone()) }
+    if found != expected { fail FeedError { file: file.clone(), problem: .Columns { found, expected } } }
+    r
+}
+
+priv fn reader(file: str, text: [u8]) -> FileReader from { text } {
+    FileReader {
+        file: file.clone(), text, columns: columns_of(file), cursor: csv.Cursor.new(csv.bom_len(text), 1), spans: [],
+        line: 0, unquoted: std.bytes.Bytes.new(),
+    }
+}
+
+/// Goes through a file's rows, one at a time.
+pub struct FileReader {
+    priv file: str
+    priv text: [u8]
+    pub columns: Vec<Column>
+    priv cursor: csv.Cursor
+    priv spans: Vec<csv.FieldSpan>
+    /// The line the current row ends on.
+    priv line: u64
+    priv unquoted: std.bytes.Bytes
+}
+
+/// Moves to the next record of any width. False at the end.
+priv fn FileReader.step(mut r: FileReader) -> bool fails { FeedError } {
+    let from = r.cursor.line
+    let row = r.cursor.next_row(r.text, csv.Options.rfc4180(), mut r.spans) catch {
+        _ => fail FeedError { file: r.file.clone(), line: .Some(from), problem: .Quotes }
+    }
+    let .Some(row) = row else { return false }
+    r.line = if r.text[row.next - 1] == '\n' || r.text[row.next - 1] == '\r' { row.line - 1 } else { row.line }
+    true
+}
+
+/// Moves to the next row. False at the end of the file.
+pub fn FileReader.next(mut r: FileReader) -> bool fails { FeedError } {
+    if !r.step()? { return false }
+    if r.spans.len() != r.columns.len() {
+        fail r.refused(.Width { values: r.spans.len(), columns: r.columns.len() })
+    }
+    // `"a"b` comes back as it was, quotes and all.
+    for span in r.spans {
+        if span.quoting is .Plain && span.end > span.start && r.text[span.start] == '"' {
+            fail r.refused(.Quotes)
+        }
+    }
+    true
+}
+
+/// The current row's field `i`, without its quotes.
+pub fn FileReader.field(mut r: FileReader, i: u64) -> [u8] from { r } {
+    let span = r.spans[i]
+    if span.quoting is .Escaped {
+        csv.unescape_into(r.text, csv.Options.rfc4180(), span.start, span.end, mut r.unquoted)
+        r.unquoted.view_of()
+    } else { span.slice(r.text) }
+}
+
+priv fn FileReader.refused(r: FileReader, move problem: Problem) -> FeedError {
+    FeedError { file: r.file.clone(), line: .Some(r.line), problem }
+}
+
+/// `problem` in column `i` of the current row.
+pub fn FileReader.refuse(r: FileReader, i: u64, move problem: FieldError) -> FeedError {
+    r.refused(.Value { column: r.columns[i].name.clone(), problem })
+}
+
+/// What `load_feed` did.
+@derive(Eq, Show)
+pub struct LoadResult {
+    pub feed_id: str
+    /// False when the feed was already loaded.
+    pub loaded: bool
+}
+
+// calendar.txt's start_date, and calendar_dates.txt's exception_type for a date the service is added on.
+priv const START_DATE: u64 = 8
+
+priv const SERVICE_ADDED: i64 = 1
+
+/// The first and last service dates the feed covers: calendar's ranges and the dates calendar_dates adds.
+pub fn service_dates(f: Feed) -> (i64, i64) fails { FeedError } {
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    let ranges = f.rows("calendar.txt")?
+    while ranges.next()? {
+        for i in START_DATE..START_DATE + 2 {
+            if ranges.field(i).len() > 0 {
+                let day = parse_date(ranges.field(i)) catch { e => fail ranges.refuse(i, e) }
+                first = std.num.min(first, day)
+                last = std.num.max(last, day)
+            }
+        }
+    }
+    let exceptions = f.rows("calendar_dates.txt")?
+    while exceptions.next()? {
+        if exceptions.field(1).len() == 0 || exceptions.field(2).len() == 0 { continue }
+        let day = parse_date(exceptions.field(1)) catch { e => fail exceptions.refuse(1, e) }
+        let kind = parse_int(exceptions.field(2)) catch { e => fail exceptions.refuse(2, e) }
+        if kind == SERVICE_ADDED {
+            first = std.num.min(first, day)
+            last = std.num.max(last, day)
+        }
+    }
+    if first > last { fail FeedError { file: "calendar.txt", problem: .NoServiceDates } }
+    (first, last)
+}
+
+/// Puts one field into the COPY as its column's type.
+priv fn write_field(mut w: cs.database.RowWriter, kind: Kind, field: [u8]) fails { FieldError } {
+    if field.len() == 0 {
+        w.null()
+        return
+    }
+    match kind {
+        .Text => w.text(field)
+        .Smallint => w.smallint(parse_smallint(field)?)
+        .Integer => w.integer(parse_integer(field)?)
+        .Double => w.double(parse_double(field)?)
+        .Date => w.date(parse_date(field)?)
+        .Time => w.integer(parse_stored_time(field)?)
+    }
+}
+
+/// Adds the reader's current row, tagged with its feed.
+priv fn write_row(mut w: cs.database.RowWriter, mut r: FileReader, feed_id: str) fails { FeedError } {
+    let columns = r.columns.len()
+    w.row((columns + 1).to_u16())
+    w.text(feed_id)
+    for i in 0..columns {
+        let kind = r.columns[i].kind
+        write_field(mut w, kind, r.field(i)) catch { e => fail r.refuse(i, e) }
+    }
+}
+
+/// Sends every row, or returns why the file is refused.
+priv fn write_rows(
+    mut w: cs.database.RowWriter, mut r: FileReader, feed_id: str,
+) -> Option<FeedError> needs { cs.database.Live } fails { cs.database.Error } {
+    loop {
+        let more = r.next() catch { e => return .Some(e) }
+        if !more { return .None }
+        write_row(mut w, mut r, feed_id) catch { e => return .Some(e) }
+        w.flush()?
+    }
+}
+
+/// COPYs one file's rows into its table.
+priv fn copy_file(mut c: cs.database.Conn, f: Feed, file: str) needs { cs.database.Live } fails { cs.database.Error, FeedError } {
+    let r = f.rows(file)?
+    let names: Vec<str> = ["feed_id"]
+    for column in r.columns { names.push(column.name.clone()) }
+    let w = c.copy_rows("gtfs_${file[..file.len() - ".txt".len()]}", names)?
+    let wrote: Result<Option<FeedError>, cs.database.Error> = try write_rows(mut w, mut r, f.id)
+    match move wrote {
+        .Ok(.None) => { let _ = w.finish(mut c)? }
+        .Ok(.Some(refused)) => {
+            w.abort(mut c)
+            fail refused
+        }
+        .Err(error) => {
+            w.abort(mut c)
+            fail error
+        }
+    }
+}
+
+/// Loads `f`, every table or none, unless a feed with its ID is already loaded.
+///
+/// `published_at` (the server's Last-Modified) and `fetched_at` are microseconds since the epoch. Two loads of one feed
+/// at once don't both load: the second waits on the first's `gtfs_feed` row.
+pub fn load_feed(
+    mut c: cs.database.Conn, f: Feed, published_at: Option<i64>, fetched_at: i64,
+) -> LoadResult needs { cs.database.Live } fails { cs.database.Error, FeedError } {
+    if f.unknown_file() is .Some(file) { fail FeedError { file, problem: .NoTable } }
+    let (first, last) = service_dates(f)?
+    let loaded = c.tx() { mut c =>
+        let added = c.query(
+            "INSERT INTO gtfs_feed (feed_id, published_at, fetched_at, first_service_date, last_service_date)
+             VALUES ($$1, $$2, $$3, $$4, $$5) ON CONFLICT DO NOTHING RETURNING feed_id",
+            [.Text(f.id.clone()), cs.database.Value.time(published_at), .Time(fetched_at), .Date(first), .Date(last)],
+        )?
+        if added.len() > 0 {
+            for file in FILES { copy_file(mut c, f, file)? }
+        }
+        added.len() > 0
+    }?
+    LoadResult { feed_id: f.id.clone(), loaded }
+}

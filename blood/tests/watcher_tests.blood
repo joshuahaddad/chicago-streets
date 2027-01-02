@@ -1,0 +1,45 @@
+namespace cs.ingest
+
+test "the watcher sweeps at start and every hour, and asks for new pids between" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Says("No data found for parameter"), Redis.Memory, PatternStore.Memory([7], false), Stop.After(65 * 60 * SECONDS) } {
+            watch_until_stopped()
+            let writes = Kept.writes()
+            assert writes.len() == 13
+            for i in 0..writes.len() {
+                let (_, pids) = writes[i].clone()
+                assert pids == if i % 12 == 0 { "1,2,7" } else { "7" }
+            }
+            assert times(writes)[0..3] == ["14:16", "14:21", "14:26"]
+            assert Kept.releases() == 13
+            assert RedisControl.text_at("bus_tracker:requests:2026-11-20") == .Some("13")
+        }
+    }
+}
+
+test "the watcher asks for 10 pids a call, and a rejected key ends the pass" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        for (msg, calls) in [("No data found for parameter", 3u64), ("Invalid API access key supplied", 1u64)] {
+            provide { Says(msg.clone()), Redis.Memory, PatternStore.Memory([i.to_i64() for i in 3..24u64], false), Stop.After(SECONDS) } {
+                watch_until_stopped()
+                let writes = Kept.writes()
+                assert writes.len() == calls
+                let (_, first) = writes[0].clone()
+                assert first == "1,2,3,4,5,6,7,8,9,10"
+            }
+        }
+    }
+}
+
+test "with Postgres down the watcher asks for nothing, and lets go of its connection" (seed: u64) {
+    provide { VirtualTime } {
+        start_on_friday(seed)
+        provide { Says("No data found for parameter"), Redis.Memory, PatternStore.Memory([7], true), Stop.After(601 * SECONDS) } {
+            watch_until_stopped()
+            assert Kept.writes().len() == 0
+            assert Kept.releases() == 3
+        }
+    }
+}

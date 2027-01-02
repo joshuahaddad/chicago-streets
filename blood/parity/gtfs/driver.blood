@@ -123,7 +123,7 @@ fn answer(
         }
         // day DATE
         "day" => {
-            let built = cs.gtfs.rebuild_day(mut c, number(question[1])?)?
+            let built = cs.labels.rebuild_run_trip(mut c, number(question[1])?)?
             out.push("day\t${question[1]}\t${built.runs}\t${built.rows}\n")
         }
         // field KIND TEXT

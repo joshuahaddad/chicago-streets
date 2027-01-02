@@ -1,0 +1,59 @@
+namespace cs.frame
+
+/// No row.
+pub const NONE: u32 = 4294967295
+
+/// A short text, such as CTA's `8123`, in one word: cheap to hash and compare, and ordered as the text is. `K` is what
+/// it names, so a bus never joins to a route.
+@derive(Copy)
+pub struct Id<K> { priv raw: u64 }
+
+/// A text that doesn't fit an `Id`: over 8 bytes, or with a zero byte.
+@derive(Eq, Show)
+pub struct NotAnId { pub text: str }
+
+pub fn Id.of<K>(text: [u8]) -> Id<K> fails { NotAnId } {
+    let n = text.len()
+    let raw: u64 = 0
+    let ok = n <= 8
+    if ok {
+        for i in 0..n {
+            if text[i] == 0 { ok = false }
+            raw = (raw << 8) | text[i].to_u64()
+        }
+    }
+    if !ok { fail NotAnId { text: std.text.from_utf8_lossy(text) } }
+    Id<K> { raw: if n == 0 { 0 } else { raw << (8 * (8 - n)) } }
+}
+
+pub fn Id.text<K>(id: Id<K>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..8 {
+        let byte = (id.raw >> (56 - 8 * i)).to_u8()
+        if byte != 0 { out.push_byte(byte) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@inline(always)
+pub fn Id.word<K>(id: Id<K>) -> u64 { id.raw }
+
+impl<K> Eq for Id<K> {
+    @inline fn eq(a: Self, b: Self) -> bool { a.raw == b.raw }
+}
+
+impl<K> Ord for Id<K> {
+    @inline fn cmp(a: Self, b: Self) -> Ordering { a.raw.cmp(b.raw) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl<K> Hash for Id<K> {
+    @inline fn hash(v: Self) -> u64 { std.hash.wymix(v.raw ^ 0x9e3779b97f4a7c15, 0xe7037ed1a0b428db) }
+}
+
+impl<K> Show for Id<K> {
+    fn show(x: Self, mut out: str) { out.push(x.text()) }
+}
+
+/// The id of an empty text.
+pub fn Id.none<K>() -> Id<K> { Id<K> { raw: 0 } }

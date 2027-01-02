@@ -1,0 +1,126 @@
+namespace cs.gtfs
+
+/// One made-up position of a run on `day`, at 09:00 local. Its request isn't there, so the foreign key is off.
+fn ping(
+    mut c: cs.database.Conn, day: i64, stst: Option<i64>, pid: i64, vid: str = "8123", rt: str = "22",
+) needs { cs.database.Live } fails { cs.database.Error } {
+    c.run("SET session_replication_role = replica")?
+    let _ = c.query(
+        "INSERT INTO positions (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, tatripid, tablockid, origtatripno,
+                                mode, stst, stsd, poll_id, request_number)
+         VALUES ($$1, $$2, 41.9, -87.6, 0, $$3, $$4, 'Howard', 0, false, '', '', '', 1, $$5, $$6, gen_random_uuid(), 0)",
+        [
+            .Text(vid.clone()), .Time(cs.core.chicago_to_utc(day * cs.core.DAY + 9 * cs.core.HOUR)), .Int(pid),
+            .Text(rt.clone()), if stst is .Some(start) { .Int(start) } else { .Null }, .Date(day),
+        ],
+    )?
+}
+
+/// The rows of `run_trip` as text, one each, without the feed.
+fn stored(mut c: cs.database.Conn) -> Vec<str> needs { cs.database.Live } fails { cs.database.Error } {
+    let rows = c.query(
+        "SELECT concat_ws(' ', stsd, rt, stst, pid, coalesce(trip_id, '-'), to_char(known_at, 'MM-DD HH24')) FROM run_trip
+         ORDER BY stsd, rt, stst, pid, known_at",
+        [],
+    )?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { out.push(rows.text(i, 0)?) }
+    out
+}
+
+@tag("postgres")
+test "each run and pid gets its trip in the feed, known from the feed's fetch" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let feed = load(mut c, tied())?.feed_id
+            ping(mut c, FRIDAY, .Some(29700), 5432)?
+            ping(mut c, FRIDAY, .Some(29700), 5433, "8124")? // The same run reported on the tie's other pattern.
+            ping(mut c, FRIDAY, .Some(91200), 9999, "8126")? // One trip starts then, whatever the pid.
+            ping(mut c, FRIDAY, .Some(30000), 5432, "8127")? // No trip starts then.
+            ping(mut c, FRIDAY, .None, 5432, "8125")? // Not on a run.
+            assert cs.labels.rebuild_run_trip(mut c, FRIDAY)? == cs.labels.DayResult { runs: 3, rows: 4 }
+            assert stored(mut c)? == [
+                "2026-11-20 22 29700 5432 6820000001 11-11 09", "2026-11-20 22 29700 5433 6820000003 11-11 09",
+                "2026-11-20 22 30000 5432 - 11-11 09", "2026-11-20 22 91200 9999 6820000002 11-11 09",
+            ]
+            assert c.query("SELECT DISTINCT feed_id FROM run_trip", [])?.text(0, 0)? == feed
+        }?
+    }
+}
+
+@tag("postgres")
+test "a run that starts after midnight gets the trip the feed files under the next date" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let late = tied(
+                "22,68201,6820000004,0,682000000701,68205432,North,1,4\n",
+                "6820000004,00:40:00,00:40:00,1001,1,Howard,0,0\n",
+            )
+            let _ = load(mut c, late)?
+            ping(mut c, FRIDAY - 1, .Some(88800), 5432)? // 24:40 on Thursday is 00:40 on Friday.
+            ping(mut c, FRIDAY, .Some(88800), 5432, "8124")? // The service doesn't run on Saturday.
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY - 1)?
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY)?
+            assert stored(mut c)? == ["2026-11-19 22 88800 5432 6820000004 11-11 09", "2026-11-20 22 88800 5432 - 11-11 09"]
+        }?
+    }
+}
+
+@tag("postgres")
+test "a run whose pattern starts before its trip's first stop gets the trip that starts just after" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let soon = tied(
+                "22,68201,6820000004,0,682000000701,68205432,North,1,4\n",
+                "6820000004,09:01:00,09:01:00,1001,1,Howard,0,0\n",
+            )
+            let _ = load(mut c, soon)?
+            ping(mut c, FRIDAY, .Some(32400), 5432)?
+            ping(mut c, FRIDAY, .Some(32400), 5433, "8124")? // A pattern the trip isn't on.
+            // A tie no pid breaks, and a route the feed lacks.
+            ping(mut c, FRIDAY, .Some(29700), 9999, "8125")?
+            ping(mut c, FRIDAY, .Some(29700), 5432, "8126", "X9")?
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY)?
+            assert stored(mut c)? == [
+                "2026-11-20 22 29700 9999 - 11-11 09", "2026-11-20 22 32400 5432 6820000004 11-11 09",
+                "2026-11-20 22 32400 5433 - 11-11 09", "2026-11-20 X9 29700 5432 - 11-11 09",
+            ]
+        }?
+    }
+}
+
+@tag("postgres")
+test "a run has a row in every feed covering its day" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let _ = load(mut c, tied())?
+            // A later feed renames the 25:20 trip, and a third one's calendar doesn't reach FRIDAY.
+            let later: Vec<(str, str)> = []
+            for (name, text) in tied() { later.push((name.clone(), text.replace("6820000002", "6830000002"))) }
+            let _ = load(mut c, later, utc(2026, 11, 21, 9))?
+            let _ = load(mut c, [("calendar.txt", SAMPLE_CALENDAR.replace("20261029", "20261201"))], utc(2026, 11, 22, 9))?
+            ping(mut c, FRIDAY, .Some(91200), 5432)?
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY)?
+            assert stored(mut c)? == [
+                "2026-11-20 22 91200 5432 6820000002 11-11 09", "2026-11-20 22 91200 5432 6830000002 11-21 09",
+            ]
+        }?
+    }
+}
+
+@tag("postgres")
+test "a rebuild replaces its day and leaves the others, and a day no feed covers has no rows" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            ping(mut c, FRIDAY, .Some(29700), 5432)?
+            assert cs.labels.rebuild_run_trip(mut c, FRIDAY)? == cs.labels.DayResult { runs: 1, rows: 0 }
+            let _ = load(mut c, tied())?
+            ping(mut c, FRIDAY + 3, .Some(91200), 5432, "8124")?
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY)?
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY + 3)?
+            c.run("UPDATE run_trip SET trip_id = NULL")?
+            let _ = cs.labels.rebuild_run_trip(mut c, FRIDAY)?
+            assert stored(mut c)? == ["2026-11-20 22 29700 5432 6820000001 11-11 09", "2026-11-23 22 91200 5432 - 11-11 09"]
+        }?
+    }
+}

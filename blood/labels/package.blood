@@ -1,7 +1,0 @@
-Package {
-    name: "cs.labels"
-    caps: []
-    test_caps: [.Scheduler]
-    deps: [Dep { name: "cs.core" }]
-    test_deps: [Dep { name: "verify", source: .Blood }]
-}

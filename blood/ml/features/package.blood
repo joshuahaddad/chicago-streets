@@ -1,6 +1,0 @@
-/// `cs.features`: how fast a bus and its route have been moving, and both joined to the moments a prediction is asked for.
-Package {
-    name: "cs.features"
-    caps: [.Clock]
-    deps: [Dep { name: "cs.core" }, Dep { name: "cs.frame" }, Dep { name: "cs.pipeline" }, Dep { name: "cs.datasets" }]
-}

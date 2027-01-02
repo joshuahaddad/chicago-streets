@@ -1,0 +1,37 @@
+namespace cs.bus_tracker
+
+test "a well-formed vehicle parses into our types" {
+    let got = parse_body<Vehicle>(vehicles_body([bus("")], ""), "rt", POLLED_AT)?
+    assert got.records == [Vehicle {
+        vid: "8123", tmstmp: at("2026-11-20T14:15:30"), lat: 41.88, lon: -87.63, hdg: 358, pid: 5432, rt: "22",
+        des: "Howard", pdist: 12400, dly: false, spd: .Some(14), tatripid: "1001", tablockid: "22 -701",
+        origtatripno: "260001", zone: .None, mode: 1, psgld: .Some("HALF_EMPTY"), stopid: .None, stopstatus: .None,
+        timepointid: .None, sequence: .None, gtfsseq: .None, srvtmstmp: .None, blk: .None, stst: .Some(29700),
+        stsd: .Some(20777),
+    }]
+    assert got.answer == Answer { ids: ["22"], dropped_ids: [], errors: [] }
+}
+
+test "a malformed vehicle is dropped under its route, and the rest kept" {
+    for bad in [
+        "\"lat\":\"north\"",
+        "\"lat\":null",
+        "\"tmstmp\":\"2026-11-20T08:15:30\"",
+        "\"tmstmp\":\"20261131 08:15:30\"",
+        "\"dly\":\"false\"",
+        "\"des\":null",
+        "\"stst\":null",
+        "\"stsd\":\"soon\"",
+    ] {
+        let got = parse_body<Vehicle>(vehicles_body([bus("\"vid\":\"1\""), bus("\"rt\":\"36\",$bad"), bus("\"vid\":\"3\"")], ""), "rt", POLLED_AT)?
+        assert [v.vid.clone() for v in got.records] == ["1", "3"]
+        assert got.answer.dropped_ids == [.Some("36")]
+    }
+}
+
+test "numbers come as text or as numbers, and an unknown load is none" {
+    let got = parse_body<Vehicle>(vehicles_body([bus("\"rt\":22,\"hdg\":358.9,\"pid\":\" 54 \",\"psgld\":\"N/A\",\"zone\":null")], ""), "rt", POLLED_AT)?
+    let v = got.records[0].clone()
+    assert (v.rt, v.hdg, v.pid) == ("22", 358, 54)
+    assert v.psgld == .None && v.zone == .None
+}

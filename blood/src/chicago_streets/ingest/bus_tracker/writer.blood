@@ -1,0 +1,64 @@
+/// One polled request into Postgres: its log row, its raw body and its positions, in one transaction.
+namespace cs.ingest
+
+/// One request of a poll. `request_number` is its attempt number within the poll's call, from 1.
+pub struct Polled {
+    pub poll_id: std.Uuid,
+    pub request_number: i64,
+    pub record: cs.bus_tracker.RequestRecord<cs.bus_tracker.Vehicle>,
+}
+
+/// Where polled requests are written for good.
+pub service Rows {
+    /// Fails if nothing can be written now.
+    fn ready() fails { DatabaseError };
+    /// Commits one request's log row, raw body and positions together, or none of them. One already written adds
+    /// nothing.
+    fn write(polled: Polled) fails { DatabaseError };
+}
+
+const INSERT_POSITION: str = "INSERT INTO positions (vid, tmstmp, lat, lon, hdg, pid, rt, des, pdist, dly, spd, tatripid, tablockid, origtatripno, zone, mode, psgld, stopid, stopstatus, timepointid, sequence, gtfsseq, srvtmstmp, blk, stst, stsd, poll_id, request_number) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28) ON CONFLICT DO NOTHING"
+
+fn position_params(v: cs.bus_tracker.Vehicle, poll_id: str, number: i64) -> Vec<pg.Param> {
+    [
+        text_param(v.vid), time_param(v.tmstmp), float_param(v.lat), float_param(v.lon), int_param(v.hdg), int_param(v.pid),
+        text_param(v.rt), text_param(v.des), int_param(v.pdist), text_param("${v.dly}"), maybe_int_param(v.spd),
+        text_param(v.tatripid), text_param(v.tablockid), text_param(v.origtatripno), maybe_text_param(v.zone), int_param(v.mode),
+        maybe_text_param(v.psgld), maybe_text_param(v.stopid), maybe_int_param(v.stopstatus), maybe_int_param(v.timepointid),
+        maybe_int_param(v.sequence), maybe_int_param(v.gtfsseq),
+        if v.srvtmstmp is .Some(at) { time_param(at) } else { pg.Param.null() },
+        maybe_int_param(v.blk), maybe_int_param(v.stst),
+        if v.stsd is .Some(day) { date_param(day) } else { pg.Param.null() },
+        text_param(poll_id), int_param(number),
+    ]
+}
+
+fn insert(mut conn: pg.Conn, polled: Polled) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let poll_id = polled.poll_id.text()
+    let batch = pg.Pipeline.new()
+    add_request(mut batch, poll_id, polled.request_number, polled.record)
+    for v in polled.record.parsed {
+        batch.add_exec_stmt(INSERT_POSITION, position_params(v, poll_id, polled.request_number), POSITION_STATEMENT, .Auto)
+    }
+    send_batch(mut conn, move batch)?
+}
+
+pub layer Rows.Postgres(move config: pg.Config): Rows
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls }
+{
+    let held: Mutex<Option<pg.Conn>> = Mutex.new(.None)
+    defer close_held(move held)
+    fn ready() fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> =>
+            let _ = on_connection(mut conn, config, { mut c: pg.Conn => try c.query("SELECT 1", [], 0, .None) })?
+        })
+    }
+    fn write(polled: Polled) fails { DatabaseError } {
+        held.with({ mut conn: Option<pg.Conn> => on_connection(mut conn, config, { mut c: pg.Conn => try insert(mut c, polled) })? })
+    }
+}
+
+/// Why an entry wasn't written, when trying the same entry again can't be blamed on an outage.
+fn write_polled(entry: Entry) needs { Rows } fails { DatabaseError, NotAnEntry } {
+    Rows.write(decode(entry.polled() ?? fail NotAnEntry {})?)?
+}

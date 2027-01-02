@@ -1,0 +1,94 @@
+/// Made-up patterns and pings for the tests. Every stop and ping is at HOME unless a test moves it.
+namespace cs.labels
+
+/// 2026-12-16 15:00 UTC.
+const T0: i64 = 20803 * cs.core.DAY + 15 * cs.core.HOUR
+
+const V1: PatternKey = PatternKey { pid: 1, version: 20788 * cs.core.DAY }
+
+const V2: i64 = 20789 * cs.core.DAY
+
+const HOME_LAT: f64 = 41.88
+
+const HOME_LON: f64 = -87.63
+
+priv fn at(s: i64) -> i64 { T0 + s * cs.core.SECOND }
+
+priv fn stops(points: [(str, f64)]) -> Vec<Stop> {
+    let made: Vec<Stop> = []
+    for p in points {
+        made.push(Stop {
+            seq: made.len().to_i64() + 1,
+            stpid: p.0.clone(),
+            pdist: p.1,
+            lat: HOME_LAT,
+            lon: HOME_LON,
+        })
+    }
+    made
+}
+
+/// Stops S0, S1, ... `gap` feet apart.
+priv fn spaced(n: u64, gap: f64) -> Vec<Stop> {
+    let points: Vec<(str, f64)> = Vec.from_fn(n) { i => ("S$i", i.to_f64() * gap) }
+    stops(points)
+}
+
+/// One pattern version, `V1`.
+priv fn only(move pattern: Vec<Stop>) -> Patterns {
+    let patterns = Patterns.new()
+    patterns.add(V1, move pattern)
+    patterns
+}
+
+/// A point `feet` east of HOME.
+priv fn east(feet: f64) -> f64 { HOME_LON + feet / (FEET_PER_DEGREE * (HOME_LAT * RADIANS_PER_DEGREE).cos()) }
+
+/// What a test changes about a ping.
+@derive(Copy)
+priv struct Moved {
+    key: PatternKey = V1
+    lon: f64 = HOME_LON
+}
+
+priv fn ping(s: i64, pdist: f64, moved: Moved = Moved {}) -> Ping {
+    Ping { tmstmp: at(s), key: moved.key, pdist, lat: HOME_LAT, lon: moved.lon }
+}
+
+/// A ping every 30 s from `from` at each distance.
+priv fn every_30(from: i64, pdists: [f64], moved: Moved = Moved {}) -> Vec<Ping> {
+    Vec.from_fn(pdists.len()) { i => ping(from + 30 * i.to_i64(), pdists[i], moved) }
+}
+
+priv fn joined(move a: Vec<Ping>, move b: Vec<Ping>) -> Vec<Ping> {
+    a.append_move(move b)
+    a
+}
+
+priv fn push_ms(mut out: str, at: i64) { out.push_i64(cs.core.floor_div(at - T0 + 500, 1000)) }
+
+/// `stop arrival departure bracket` per event, with times in ms from T0.
+priv fn times(events: [StopEvent]) -> str {
+    let out = ""
+    for e in events {
+        if out.len() > 0 { out.push(", ") }
+        out.push(e.stpid)
+        out.push(" ")
+        if e.arrived_at is .Some(arrived) { push_ms(mut out, arrived) } else { out.push("-") }
+        out.push(" ")
+        push_ms(mut out, e.departed_at)
+        out.push(" ${e.bracket / 1000}")
+    }
+    out
+}
+
+/// `stop/visit@seq` per event, led by the pid when it isn't 1.
+priv fn walked(events: [StopEvent]) -> str {
+    let out = ""
+    for e in events {
+        if out.len() > 0 { out.push(" ") }
+        if e.key.pid != 1 { out.push("${e.key.pid}:") }
+        out.push("${e.stpid}/${e.visit}@${e.seq}")
+    }
+    out
+}

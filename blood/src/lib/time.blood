@@ -1,0 +1,78 @@
+namespace cs.core
+
+/// Microseconds in a second. Every time here is microseconds since the epoch, UTC, as polars' `Datetime("us")` is.
+pub const SECOND: i64 = 1000000
+
+pub const MINUTE: i64 = 60000000
+
+pub const HOUR: i64 = 3600000000
+
+pub const DAY: i64 = 86400000000
+
+/// How far past a service day's start its runs' positions are read (`labeller.WINDOW`).
+pub const DAY_WINDOW: i64 = 108000000000
+
+/// Division that rounds down, for a positive `b`: `/` rounds toward zero.
+pub fn floor_div(a: i64, b: i64) -> i64 requires b > 0 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// What `floor_div` leaves over, from 0 to less than `b`.
+pub fn floor_mod(a: i64, b: i64) -> i64 requires b > 0 { a - floor_div(a, b) * b }
+
+/// Days since the epoch of a proleptic Gregorian date.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The year, month and day of a count of days since the epoch.
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, day)
+}
+
+/// 0 for Monday to 6 for Sunday, as Python's `date.weekday()`.
+pub fn weekday(days: i64) -> i64 { floor_mod(days + 3, 7) }
+
+/// The `nth` Sunday of a month, in days since the epoch.
+fn nth_sunday(year: i64, month: i64, nth: i64) -> i64 {
+    let first = days_from_civil(year, month, 1)
+    first + (6 - weekday(first)) + (nth - 1) * 7
+}
+
+/// Chicago's offset from UTC at `at`, in microseconds: the US rule in force since 2007.
+pub fn chicago_offset(at: i64) -> i64 {
+    let (year, _, _) = civil_from_days(floor_div(at - 6 * HOUR, DAY))
+    let starts = nth_sunday(year, 3, 2) * DAY + 8 * HOUR
+    let ends = nth_sunday(year, 11, 1) * DAY + 7 * HOUR
+    if at >= starts && at < ends { -5 * HOUR } else { -6 * HOUR }
+}
+
+/// A Chicago wall-clock time as UTC. Of a time that happens twice, the first, as Python's `fold=0`.
+pub fn chicago_to_utc(local: i64) -> i64 {
+    let summer = local + 5 * HOUR
+    if chicago_offset(summer) == -5 * HOUR { summer } else { local + 6 * HOUR }
+}
+
+/// A stop time on service day `stsd`, in seconds from its start: noon less 12 hours, Chicago time.
+pub fn stop_time_utc(stsd: i64, seconds: i64) -> i64 {
+    chicago_to_utc(stsd * DAY + 12 * HOUR) - 12 * HOUR + seconds * SECOND
+}
+
+/// When a service day is due to be built: 07:30 the next morning, Chicago time.
+pub fn due(stsd: i64) -> i64 { chicago_to_utc((stsd + 1) * DAY + 7 * HOUR + 30 * MINUTE) }

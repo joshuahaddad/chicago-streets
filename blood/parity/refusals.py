@@ -87,11 +87,11 @@ def main() -> int:
         print(f"{took:5.2f} s  first check, of it all: {said.strip().splitlines()[-1]}")
         if "ok: check" not in said:
             return 1
-        mistake = copy / "ml/features/mistake.blood"
+        mistake = copy / "src/chicago_streets/features/mistake.blood"
         for name, code, source in MISTAKES:
             mistake.write_text(f"namespace cs.features\n{source}\n")
             said, took = check(copy)
-            refused = re.findall(r"(?:rejected|unsupported) ([\w ]+): (.*?)(?: \(cs| at ml|$)", said, re.MULTILINE)
+            refused = re.findall(r"(?:rejected|unsupported) ([\w ]+): (.*?)(?: \(cs| at src|$)", said, re.MULTILINE)
             codes = [found for found, _ in refused]
             wrong += code not in codes
             print(f"{took:5.2f} s  {name}:")

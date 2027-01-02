@@ -1,0 +1,194 @@
+namespace cs.gtfs
+
+fn reversed(move files: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..files.len() { out.push(files[files.len() - 1 - i].clone()) }
+    out
+}
+
+test "a feed's ID is the same for the same files zipped again in another order" {
+    let again = Feed.read("again.zip", zipped(reversed(sample_files([])))?)?
+    assert again.id == sample([])?.id
+}
+
+// From Python: `feed_id(zipfile.ZipFile(gtfs_zip("a.zip")))` on the same files.
+test "a feed's ID is the one Python gives it" {
+    assert sample([])?.id == "898d699c52674a7a37356cfa21bb8905beb9e19643e13e45bdd91cee1d4870e0"
+}
+
+test "a feed's ID changes with a file's bytes or its name" {
+    let base = sample([])?.id
+    let edited = sample([("stops.txt", SAMPLE_STOPS.replace("Example", "Other"))])?.id
+    let files = sample_files([])
+    files[files.len() - 1].0 = "licence.htm"
+    let renamed = Feed.read("renamed.zip", zipped(files)?)?.id
+    assert base != edited && base != renamed && edited != renamed
+}
+
+/// Why reading every row of `file` in a feed fails.
+fn refusal(file: str, text: str) -> str fails { zip.Error, FeedError } {
+    let feed = sample([(file.clone(), text.clone())])?
+    let read: Result<(), FeedError> = try {
+        let r = feed.rows(file)?
+        while r.next()? { }
+    }
+    match read {
+        .Ok(_) => "read"
+        .Err(error) => "$error"
+    }
+}
+
+test "a file whose header or rows have another shape is refused, by its line" {
+    assert refusal("transfers.txt", SAMPLE_TRANSFERS)? == "read"
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}1002,1001\n")? == "transfers.txt line 3: 2 values for 3 columns"
+    // A quoted line break counts as a line, and the last line may have no end.
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}\"a\nb\",1001")? == "transfers.txt line 4: 2 values for 3 columns"
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}\"1002,1001,0\n")? == "transfers.txt line 3: a malformed quoted value"
+    assert refusal("transfers.txt", "${SAMPLE_TRANSFERS}\"1002\"x,1001,0\n")? == "transfers.txt line 3: a malformed quoted value"
+    assert refusal("transfers.txt", "from,to\n")?.starts_with("transfers.txt: columns [from, to] differ from")
+    assert refusal("transfers.txt", "")?.starts_with("transfers.txt: columns")
+}
+
+test "a byte order mark, quotes and Windows line ends are not part of a value" {
+    let text = "\u{feff}from_stop_id,to_stop_id,transfer_type\r\n\"10,01\",\"say \"\"hi\"\"\",\r\n"
+    let feed = sample([("transfers.txt", text)])?
+    let r = feed.rows("transfers.txt")?
+    assert r.next()?
+    assert std.text.from_utf8_lossy(r.field(0)) == "10,01"
+    assert std.text.from_utf8_lossy(r.field(1)) == "say \"hi\"" && r.field(2).len() == 0
+    assert !r.next()?
+}
+
+test "a body that isn't a zip is refused" {
+    let read: Result<Feed, FeedError> = try Feed.read("x.zip", "<html>Maintenance</html>")
+    assert read is .Err(error) && "$error" == "x.zip: not a zip, or one that can't be read"
+}
+
+test "no bytes make the zip reader trap" (seed: u64, mut t: std.Tape) {
+    let zip = sample_zip([])?
+    for _ in 0..1 + t.pick(8) { zip[t.pick(zip.len())] = t.pick(256).to_u8() }
+    let _: Option<Feed> = try Feed.read("x.zip", zip)
+}
+
+const PUBLISHED_AT: i64 = 1794322800000000 // 2026-11-10 15:00
+
+const FETCHED_AT: i64 = 1794387600000000 // 2026-11-11 09:00
+
+fn load(
+    mut c: cs.database.Conn, replace: [(str, str)], fetched_at: i64 = FETCHED_AT,
+) -> LoadResult needs { cs.database.Live } fails { cs.database.Error, FeedError, zip.Error } {
+    load_feed(mut c, sample(replace)?, .Some(PUBLISHED_AT), fetched_at)?
+}
+
+/// How many rows each GTFS table holds, `gtfs_feed` last.
+fn row_counts(mut c: cs.database.Conn) -> Vec<i64> needs { cs.database.Live } fails { cs.database.Error } {
+    let counts: Vec<i64> = []
+    for file in FILES {
+        let table = "gtfs_${file[..file.len() - 4]}"
+        counts.push(c.query("SELECT count(*) FROM $table", [])?.int(0, 0)?)
+    }
+    counts.push(c.query("SELECT count(*) FROM gtfs_feed", [])?.int(0, 0)?)
+    counts
+}
+
+/// Why `replace`'s feed is refused.
+fn load_refusal(
+    mut c: cs.database.Conn, replace: [(str, str)],
+) -> str needs { cs.database.Live } fails { cs.database.Error, zip.Error } {
+    let loaded = load(mut c, replace) catch {
+        FeedError { file, line, problem } => return "${FeedError { file, line, problem }}"
+        _ => ?
+    }
+    "loaded ${loaded.feed_id}"
+}
+
+@tag("postgres")
+test "a loaded feed has its rows converted, and records its times and the service dates it covers" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let result = load(mut c, [])?
+            assert result.loaded
+            let rows = c.query(
+                "SELECT trip_id, arrival_time, stop_headsign FROM gtfs_stop_times WHERE feed_id = $$1 ORDER BY 1, 2",
+                [.Text(result.feed_id.clone())],
+            )?
+            assert rows.len() == 4
+            assert rows.text(0, 0)? == "6820000001" && rows.int(0, 1)? == 29700 && rows.text(0, 2)? == "Howard"
+            assert rows.int(3, 1)? == 91800 && rows.is_null(3, 2)
+            let feed = c.query("SELECT published_at, fetched_at, first_service_date, last_service_date FROM gtfs_feed", [])?
+            assert feed.time(0, 0)? == PUBLISHED_AT && feed.time(0, 1)? == FETCHED_AT
+            // calendar runs 29 Oct to 31 Dec; calendar_dates removes 26 Nov and adds 2 Jan.
+            assert feed.date(0, 2)? == cs.core.days_from_civil(2026, 10, 29)
+            assert feed.date(0, 3)? == cs.core.days_from_civil(2027, 1, 2)
+        }?
+    }
+}
+
+@tag("postgres")
+test "two versions of a feed sit side by side, and the same one loads once" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let first = load(mut c, [])?
+            let one = row_counts(mut c)?
+            let again = load(mut c, [])?
+            assert again == LoadResult { feed_id: first.feed_id.clone(), loaded: false }
+            assert row_counts(mut c)? == one
+            let second = load(mut c, [("stops.txt", SAMPLE_STOPS.replace("Example", "Other"))])?
+            assert second.loaded && second.feed_id != first.feed_id
+            let two = row_counts(mut c)?
+            for i in 0..one.len() { assert two[i] == 2 * one[i] }
+        }?
+    }
+}
+
+@tag("postgres")
+test "a feed that is refused leaves nothing, whatever loaded before its fault, and another loads after it" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let empty = row_counts(mut c)?
+            // stop_times loads after calendar, routes, shapes and others.
+            let late = load_refusal(mut c, [("stop_times.txt", "${SAMPLE_STOP_TIMES}6820000002,26:xx:00,26:00:00,1003,3,,0,7000\n")])?
+            assert late == "stop_times.txt line 6: arrival_time: \"26:xx:00\" isn't a time written H:MM:SS"
+            assert load_refusal(mut c, [("routes.txt", SAMPLE_ROUTES.replace("route_text_color", "route_sort_order"))])?
+                .starts_with("routes.txt: columns")
+            assert load_refusal(mut c, [("feed_info.txt", "feed_publisher_name\nCTA\n")])?
+                == "feed_info.txt: no table for this file"
+            let none = [
+                ("calendar.txt", "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"),
+                ("calendar_dates.txt", "service_id,date,exception_type\n"),
+            ]
+            assert load_refusal(mut c, none)? == "calendar.txt: the feed covers no service dates"
+            assert load_refusal(mut c, [("transfers.txt", "${SAMPLE_TRANSFERS}1002,1001\n")])?
+                == "transfers.txt line 3: 2 values for 3 columns"
+            assert row_counts(mut c)? == empty
+            assert load(mut c, [])?.loaded
+        }?
+    }
+}
+
+@tag("postgres")
+test "every file's columns are its table's" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            for file in FILES {
+                let found = c.query(
+                    "SELECT column_name, data_type FROM information_schema.columns
+                     WHERE table_name = $$1 AND column_name <> 'feed_id' ORDER BY ordinal_position",
+                    [.Text("gtfs_${file[..file.len() - 4]}")],
+                )?
+                let columns = columns_of(file)
+                assert found.len() == columns.len()
+                for i in 0..columns.len() {
+                    let stored = match columns[i].kind {
+                        .Text => "text"
+                        .Smallint => "smallint"
+                        .Integer | .Time => "integer"
+                        .Double => "double precision"
+                        .Date => "date"
+                    }
+                    assert found.text(i, 0)? == columns[i].name && found.text(i, 1)? == stored
+                }
+            }
+        }?
+    }
+}

@@ -1,6 +1,0 @@
-/// `cs.pipeline`: what a step promises of its table, features joined to asks as known then, and how far back to read.
-Package {
-    name: "cs.pipeline"
-    caps: []
-    deps: [Dep { name: "cs.core" }, Dep { name: "cs.frame" }]
-}

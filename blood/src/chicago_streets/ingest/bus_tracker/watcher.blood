@@ -1,0 +1,136 @@
+/// The pattern watcher: a `getpatterns` call for each pid the positions name that has no stored version, and once an
+/// hour for every pid, to see a pattern change.
+namespace cs.ingest
+
+const NEW_PID_EVERY: u64 = 300_000_000_000
+
+const SWEEP_EVERY: i64 = 3600 * 1_000_000
+
+/// Well past the writer's usual lag of seconds.
+const NEW_PID_LOOKBACK: i64 = 3600 * 1_000_000
+
+/// What one pass did: IDs asked for, calls and requests made, the IDs CTA had nothing for, those that failed, and
+/// what ended the pass early.
+@derive(Eq, Show)
+pub struct Pass {
+    pub asked: u64 = 0,
+    pub calls: u64 = 0,
+    pub requests: u64 = 0,
+    pub empty: Vec<str> = [],
+    pub failed: Vec<str> = [],
+    pub stopped_by: Option<str> = .None,
+}
+
+/// Counts one call's answer. Returns the refusal that ends a pass: a rejected key or the daily limit.
+fn Pass.add_call<R>(mut p: Pass, asked: [str], got: cs.bus_tracker.Collected<R>, at: i64) needs { Redis, std.Log } {
+    p.asked += asked.len()
+    p.calls += 1
+    p.requests += got.requests.len()
+    count(got.requests.len(), at)
+    for id in got.empty { p.empty.push(id.clone()) }
+    for id in got.failed { p.failed.push(id.clone()) }
+    let .Some(refused) = got.refused else { return }
+    for id in asked { p.failed.push(id.clone()) }
+    let name = refused.why.name()
+    let ids = cs.bus_tracker.text.join(asked, ",")
+    if refused.why == .KeyRejected || refused.why == .DailyLimitExceeded {
+        std.Log.error("fetch $ids: $name; ending the pass")
+        p.stopped_by = .Some(name)
+    } else {
+        std.Log.warn("fetch $ids: $name")
+    }
+}
+
+/// Fetches `pids` in groups of 10 and stores each request, until done, a stop, or a key or limit error.
+fn fetch_patterns(move pids: Vec<i64>, first_positions: [(i64, i64)], mut done: Vec<Versioned>) -> Pass
+    needs { cs.bus_tracker.Cta, Redis, PatternStore, Stop, std.sys.Clock, std.Log }
+    fails { DatabaseError }
+{
+    pids.sort()
+    let ids: Vec<str> = []
+    for i in 0..pids.len() { if i == 0 || pids[i] != pids[i - 1] { ids.push("${pids[i]}") } }
+    let pass = Pass {}
+    for batch in groups_of(ids, cs.bus_tracker.MAX_IDS) {
+        if pass.stopped_by is .Some(_) || stopping() { break }
+        let at = cs.bus_tracker.now()
+        let got = cs.bus_tracker.get_patterns(batch, cs.bus_tracker.RetrySettings {})
+        pass.add_call(batch, got, at)
+        let id = poll_id(PATTERN_POLLS, batch, at)
+        for i in 0..got.requests.len() {
+            for each in PatternStore.write(id, i.to_i64() + 1, got.requests[i], first_positions)? { done.push(each) }
+        }
+    }
+    pass
+}
+
+fn watch(sweep: bool) -> Pass
+    needs { cs.bus_tracker.Cta, Redis, PatternStore, Stop, std.sys.Clock, std.Log }
+    fails { DatabaseError }
+{
+    let unknown = PatternStore.unknown(if sweep { .None } else { .Some(cs.bus_tracker.now() - NEW_PID_LOOKBACK) })?
+    let pids: Vec<i64> = if sweep { PatternStore.stored()? } else { [] }
+    for (pid, _) in unknown { pids.push(pid) }
+    let done: Vec<Versioned> = []
+    let pass = fetch_patterns(pids, unknown, mut done)?
+    if pass.asked > 0 {
+        let stored = ""
+        for (name, outcome) in [("changed", Versioned.Changed), ("first", .First), ("seen", .Seen), ("stale", .Stale)] {
+            let n = done.count({ each => each == outcome })
+            if n > 0 { stored.push("$name $n, ") }
+        }
+        let kind = if sweep { "sweep" } else { "new pids" }
+        std.Log.info("$kind: ${pass.asked} pids (${unknown.len()} with no version), ${pass.calls} calls, ${pass.requests} requests; ${stored}no data for ${pass.empty}; failed ${pass.failed}")
+    }
+    pass
+}
+
+/// A pass every 5 minutes until a stop: a sweep at start and every hour, and the unknown pids of the last hour
+/// between. A pass that fails on Postgres is made again at the next, and a failed sweep stays due.
+pub fn watch_until_stopped() needs { cs.bus_tracker.Cta, Redis, PatternStore, Stop, std.sys.Clock, std.Log } {
+    let next_sweep = cs.bus_tracker.now()
+    while !stopping() {
+        let started = cs.bus_tracker.now()
+        let sweep = started >= next_sweep
+        match try watch(sweep) {
+            .Ok(_) => if sweep { next_sweep = started + SWEEP_EVERY },
+            .Err(e) => std.Log.warn("watcher: Postgres failed (${e.name()}); trying again in 5 min"),
+        }
+        PatternStore.release()
+        let _ = Stop.wait(NEW_PID_EVERY)
+    }
+}
+
+/// The pattern watcher: until SIGTERM or SIGINT.
+pub fn watcher(settings: Settings) -> u8
+    needs { cs.bus_tracker.Cta, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, crypto.Crypto, tls.Tls, std.Log }
+{
+    try {
+        provide { Redis.Live(settings.redis.clone()), PatternStore.Postgres(settings.postgres.clone()), Stop.OnSignals } { watch_until_stopped() }
+        std.Log.info("watcher: stopped")
+        0
+    } catch {
+        std.sys.IoError { .. } => no_signals(),
+    }
+}
+
+/// `blood build cs.ingest.watcher_service.main`: the pattern watcher, on `DATABASE_URL`, `REDIS_URL` and
+/// `CTA_BUS_TRACKER_KEY_FILE`.
+namespace cs.ingest.watcher_service
+
+pub fn main() -> u8 {
+    provide { cs.ingest.Machine } {
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+            let (settings, key) = try {
+                (cs.ingest.read_settings()?, cs.ingest.read_key()?)
+            } catch {
+                cs.ingest.NotConfigured { what } => {
+                    std.Log.error("watcher: configuration: $what")
+                    return 1
+                },
+            }
+            provide { http.DnsLookup, http.Client.Live, cs.bus_tracker.Cta.Http(cs.bus_tracker.BASE_URL.clone(), key.clone()) } {
+                cs.ingest.watcher(settings)
+            }
+        }
+    }
+}

@@ -1,0 +1,132 @@
+/// One body parsed and judged, as a line of JSON that the Python package can write too: how the two are compared.
+namespace cs.ingest
+
+fn push_list<T>(mut out: std.bytes.Bytes, items: [T], push: |mut std.bytes.Bytes, T| -> () from {}) {
+    out.push_bytes("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_bytes(", ") }
+        push(mut out, items[i])
+    }
+    out.push_bytes("]")
+}
+
+fn push_maybe(mut out: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(value) => cs.bus_tracker.text.push_json(mut out, value),
+        .None => out.push_bytes("null"),
+    }
+}
+
+fn push_prediction(mut out: std.bytes.Bytes, p: cs.bus_tracker.Prediction) {
+    let m = Members { out: std.bytes.Bytes.new() }
+    m.text("tmstmp", cs.bus_tracker.text.iso(p.tmstmp))
+    m.text("typ", p.typ)
+    m.text("stpnm", p.stpnm)
+    m.text("stpid", p.stpid)
+    m.text("vid", p.vid)
+    m.raw("dstp", "${p.dstp}")
+    m.text("rt", p.rt)
+    m.text("rtdd", p.rtdd)
+    m.text("rtdir", p.rtdir)
+    m.text("des", p.des)
+    m.text("prdtm", cs.bus_tracker.text.iso(p.prdtm))
+    m.text("tablockid", p.tablockid)
+    m.text("tatripid", p.tatripid)
+    m.text("origtatripno", p.origtatripno)
+    m.raw("dly", "${p.dly}")
+    m.raw("dyn", "${p.dyn_code}")
+    m.text("prdctdn", p.prdctdn)
+    m.maybe_text("zone", p.zone)
+    m.maybe_text("psgld", p.psgld)
+    m.maybe_int("gtfsseq", p.gtfsseq)
+    m.maybe_text("nbus", p.nbus)
+    m.maybe_int("stst", p.stst)
+    m.maybe_text("stsd", p.stsd.map({ move day => cs.bus_tracker.text.date(day) }))
+    m.raw("flagstop", "${p.flagstop}")
+    out.push_bytes("{")
+    out.push_bytes(m.out.view_of())
+    out.push_bytes("}")
+}
+
+fn push_pattern(mut out: std.bytes.Bytes, p: cs.bus_tracker.Pattern) {
+    let detour = cs.bus_tracker.Pattern { pid: 0, ln: 0.0, rtdir: "", dtrid: .None, points: p.detour_points.clone(), detour_points: [] }
+    out.push_bytes("[${p.pid}, \"${content_hash(p)}\", \"${content_hash(detour)}\"]")
+}
+
+fn push_answer(mut out: std.bytes.Bytes, answer: cs.bus_tracker.Answer, requested: [str]) {
+    out.push_bytes(", \"ids\": ")
+    push_list<str>(mut out, answer.ids, { mut o, id => cs.bus_tracker.text.push_json(mut o, id) })
+    out.push_bytes(", \"dropped_ids\": ")
+    push_list<Option<str>>(mut out, answer.dropped_ids, { mut o, id => push_maybe(mut o, id) })
+    out.push_bytes(", \"errors\": ")
+    push_list<cs.bus_tracker.ErrorEntry>(mut out, answer.errors, { mut o, e =>
+        o.push_bytes("[")
+        cs.bus_tracker.text.push_json(mut o, e.msg)
+        o.push_bytes(", ")
+        push_maybe(mut o, e.about)
+        o.push_bytes("]")
+    })
+    match try cs.bus_tracker.classify(answer, requested) {
+        .Err(refused) => {
+            out.push_bytes(", \"stop\": \"${refused.why.name()}\"")
+        },
+        .Ok(results) => {
+            out.push_bytes(", \"results\": ")
+            push_list<cs.bus_tracker.IdResult>(mut out, results, { mut o, r =>
+                let status = match r.status { .Done => "done", .Empty => "empty", .Pending => "pending" }
+                o.push_bytes("[")
+                cs.bus_tracker.text.push_json(mut o, r.id)
+                o.push_bytes(", \"$status\", ${r.records.len()}, ${r.dropped}]")
+            })
+        },
+    }
+}
+
+fn push_parsed<R: cs.bus_tracker.Record>(mut out: std.bytes.Bytes, body: [u8], by: str, requested: [str], at: i64, push: |mut std.bytes.Bytes, R| -> () from {}) {
+    match try cs.bus_tracker.parse_body<R>(body, by, at) {
+        .Err(_) => out.push_bytes("\"malformed\""),
+        .Ok(parsed) => {
+            out.push_bytes("{\"records\": ")
+            push_list<R>(mut out, parsed.records, push)
+            push_answer(mut out, parsed.answer, requested)
+            out.push_bytes("}")
+        },
+    }
+}
+
+/// The answer to one line of `kind <tab> by <tab> requested <tab> polled_at <tab> base64 body`. A `message` is a
+/// stream message, answered with what `encode` makes of it once decoded; `base64` bytes that are none, with `null`.
+pub fn parity_line(mut out: std.bytes.Bytes, line: str) fails { NotAnEntry } {
+    let parts = [p.clone() for p in line.split("\t")]
+    if parts.len() != 5 { fail NotAnEntry {} }
+    let requested = [id.clone() for id in parts[2].split(",")]
+    let at = std.num.parse_i64(parts[3]) ?? fail NotAnEntry {}
+    let body = std.enc.base64_decode_vec(parts[4], .Standard) ?? fail NotAnEntry {}
+    match parts[0] {
+        "vehicles" => push_parsed<cs.bus_tracker.Vehicle>(mut out, body, parts[1], requested, at, { mut o, v => push_vehicle(mut o, v) }),
+        "predictions" => push_parsed<cs.bus_tracker.Prediction>(mut out, body, parts[1], requested, at, { mut o, p => push_prediction(mut o, p) }),
+        "patterns" => push_parsed<cs.bus_tracker.Pattern>(mut out, body, parts[1], requested, at, { mut o, p => push_pattern(mut o, p) }),
+        "message" => match try decode(body) {
+            .Ok(polled) => out.push_bytes(encode(polled)),
+            .Err(_) => out.push_bytes("null"),
+        },
+        "poll_id" => out.push_bytes(poll_id(VEHICLE_POLLS, requested, at).text()),
+        _ => fail NotAnEntry {},
+    }
+}
+
+/// `blood run cs.ingest.parity_tool.main < cases > answers`: a line of JSON for each case `parity_line` takes.
+namespace cs.ingest.parity_tool
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(1 << 30) ?? return 1
+        let out = std.bytes.Bytes.new()
+        for line in (input.to_str() ?? return 1).lines() {
+            cs.ingest.parity_line(mut out, line) ?? return 1
+            out.push_bytes("\n")
+        }
+        std.sys.Stdio.write_out(out.view_of()) ?? return 1
+        0
+    }
+}

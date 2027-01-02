@@ -1,0 +1,257 @@
+namespace cs.features
+
+/// The speeds of these pings, in order of when they were known.
+priv fn speeds(rows: [Ping]) -> Vec<Option<f64>> {
+    let t = recent_speed(RecentSpeed.Reads.of(table(rows)))
+    let order: Vec<(i64, u64)> = []
+    for row in 0..t.vid.len() { order.push((t.known_at.us[row], row)) }
+    order.sort()
+    order.map({ o => t.recent_fps.at(o.1) })
+}
+
+test "the speed is over the last 10 minutes" {
+    let fps = speeds([
+        Ping { minutes: 0, pdist: 1000 }, Ping { minutes: 5, pdist: 4000 }, Ping { minutes: 11, pdist: 4720 }])
+    assert fps == [.None, .Some(10.0), .Some(2.0)]
+}
+
+test "time at the terminal does not count" {
+    let fps = speeds([
+        Ping { minutes: 0, pdist: 0 }, Ping { minutes: 4, pdist: 80 }, Ping { minutes: 5, pdist: 600 },
+        Ping { minutes: 6, pdist: 1200 }])
+    assert fps == [.None, .None, .None, .Some(10.0)]
+}
+
+test "a new run starts with no speed" {
+    let fps = speeds([
+        Ping { minutes: 0, pdist: 1000 }, Ping { minutes: 1, pdist: 1600 }, Ping { minutes: 2, pdist: 0, stst: 30000 }])
+    assert fps == [.None, .Some(10.0), .None]
+}
+
+test "a bus standing still or going backward has speed 0" {
+    let fps = speeds([
+        Ping { minutes: 0, pdist: 1000 }, Ping { minutes: 1, pdist: 1000 }, Ping { minutes: 2, pdist: 900 }])
+    assert fps == [.None, .Some(0.0), .Some(0.0)]
+}
+
+test "a ping committed after a newer one or over 10 minutes late gives no row" {
+    let fps = speeds([
+        Ping { minutes: 0, pdist: 1000 }, Ping { minutes: 2, pdist: 2200 }, Ping { minutes: 1, pdist: 9000, lag_s: 120 }])
+    assert fps == [.None, .Some(10.0)]
+    assert speeds([Ping { minutes: 0, pdist: 1000, lag_s: 601 }]).len() == 0
+}
+
+/// The table's rows with `known_at` in a span, as text, in order.
+priv fn rows_known(t: RecentSpeed, span: cs.pipeline.Span) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..t.vid.len() {
+        if !span.holds(t.known_at.us[row]) { continue }
+        let fps = if t.recent_fps.at(row) is .Some(x) { "$x" } else { "-" }
+        out.push("${t.known_at.us[row]} ${t.vid[row]} $fps")
+    }
+    out.sort()
+    out
+}
+
+test "no speed knows the future, and each is right when its inputs start its reach before it" {
+    let all = pings()
+    let everything = recent_speed(RecentSpeed.Reads.of(all))
+    assert everything.vid.len() > 0
+    let past = cs.pipeline.Span { start: at(-60 * 24 * 3), end: at(-60 * 24) }
+    for t in all.known_at.us {
+        // The rows known by then are the same without the pings known after.
+        let by = cs.pipeline.Span { start: past.start, end: t }
+        assert rows_known(recent_speed(RecentSpeed.Reads.of(all.within(by))), by) == rows_known(everything, by)
+        // The rows known then need only the pings known in the reach before it.
+        let then = cs.pipeline.Span { start: t, end: t }
+        let inputs = all.within(cs.pipeline.inputs_for<RecentSpeed>(then))
+        assert rows_known(recent_speed(RecentSpeed.Reads.of(inputs)), then) == rows_known(everything, then)
+    }
+    assert recent_speed(RecentSpeed.Reads.of(all.within(past))).vid.len() == 0
+}
+
+/// Runs of a few buses with every kind of lag, tie and step back.
+priv fn drawn(mut t: std.Tape) -> cs.datasets.PingTable {
+    let rows: Vec<Ping> = []
+    let seen: Set<(u64, u64)> = Set.new()
+    for _ in 0..t.pick(40) {
+        let (vid, minutes) = (t.pick(2), t.pick(25))
+        if !seen.insert((vid, minutes)) { continue }
+        rows.push(Ping {
+            minutes: minutes.to_i64(), pdist: (t.pick(5) * 400).to_i32(), lag_s: (t.pick(12) * 60).to_i64(),
+            vid: "$vid", stst: t.pick(2).to_i32(),
+        })
+    }
+    table(rows)
+}
+
+test "no speed knows the future, whatever the pings" (seed: u64, mut t: std.Tape) {
+    let all = drawn(mut t)
+    let everything = cs.pipeline.checked(recent_speed(RecentSpeed.Reads.of(all)))?
+    let by = cs.pipeline.Span { start: at(-1), end: at(t.pick(40).to_i64()) }
+    assert rows_known(recent_speed(RecentSpeed.Reads.of(all.within(by))), by) == rows_known(everything, by)
+    let then = cs.pipeline.Span { start: by.end, end: by.end }
+    let inputs = all.within(cs.pipeline.inputs_for<RecentSpeed>(then))
+    assert rows_known(recent_speed(RecentSpeed.Reads.of(inputs)), then) == rows_known(everything, then)
+}
+
+/// A table of `route_speed` as text, in order.
+priv fn day_rows(b: RouteSpeedBuilds) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..b.rt.len() { out.push("${b.rt[row]} ${b.route_fps[row]}") }
+    out.sort()
+    out
+}
+
+test "a route's speed is all its runs' feet over all their seconds past the terminal" {
+    let day = route_speed_day(table([
+        Ping { minutes: 0, pdist: 0 }, // At the terminal.
+        Ping { minutes: 20, pdist: 1000 },
+        Ping { minutes: 21, pdist: 1600 },
+        Ping { minutes: 20, pdist: 1000, vid: "2" },
+        Ping { minutes: 23, pdist: 1000, vid: "2" },
+        Ping { minutes: 20, pdist: 1000, vid: "3", rt: "9" },
+        Ping { minutes: 21, pdist: 4000, vid: "3", rt: "9" },
+        Ping { minutes: 20, pdist: 9000, vid: "4", stsd: DAY_N - 1 },
+    ]), DAY_N)
+    assert day_rows(day) == ["22 2.5", "9 50.0"]
+    assert day.known_at.us == [cs.core.due(DAY_N), cs.core.due(DAY_N)]
+}
+
+test "a run that goes backward covers no feet, and a route with no time past the terminal gives no row" {
+    let day = route_speed_day(table([
+        Ping { minutes: 20, pdist: 2000 }, Ping { minutes: 21, pdist: 1000 },
+        Ping { minutes: 20, pdist: 1000, vid: "2" }, Ping { minutes: 21, pdist: 1600, vid: "2" },
+        Ping { minutes: 20, pdist: 1000, rt: "9" },
+    ]), DAY_N)
+    assert day_rows(day) == ["22 5.0"]
+}
+
+/// What `newest_day` keeps of builds given as their day, speed and when they landed.
+priv fn kept(builds: [(i64, f64, i64)]) -> RouteSpeed {
+    let b = RouteSpeedBuilds { stsd: [], rt: [], route_fps: [], known_at: .{ us: [] } }
+    for (stsd, fps, landed) in builds { b.add(stsd, route("22"), fps, landed) }
+    newest_day(b)
+}
+
+/// The feature at each of these moments, from builds as they were stored.
+priv fn route_fps(builds: [(i64, f64, i64)], moments: [i64]) -> Vec<Option<f64>> {
+    let feature = kept(builds)
+    let asks: Vec<cs.frame.Id<cs.datasets.Route>> = Vec.filled(moments.len(), route("22"))
+    let rows = feature.route_fps.take(cs.pipeline.as_of(feature, asks, .{ us: moments.to_vec() }))
+    let out: Vec<Option<f64>> = []
+    for i in 0..moments.len() { out.push(rows.at(i)) }
+    out
+}
+
+test "a row is its route's newest day known, in that day's newest build" {
+    let old = DAY_N - 1
+    // Two days, each built again: the older once while it is the newest, and once after.
+    let t = kept([(old, 9.0, at(0)), (old, 10.0, at(3)), (DAY_N, 11.0, at(5)), (old, 8.0, at(7)), (DAY_N, 12.0, at(9))])
+    assert t.known_at.us == [at(0), at(3), at(5), at(9)]
+}
+
+test "a build counts until max_age after its day was due, also when the clocks change" {
+    for stsd in [DAY_N, cs.core.days_from_civil(2027, 7, 15), cs.core.days_from_civil(2027, 3, 13), cs.core.days_from_civil(2027, 11, 6)] {
+        let last = cs.core.due(stsd) + 2 * cs.core.DAY
+        assert kept([(stsd, 1.0, last), (stsd, 2.0, last + cs.core.SECOND)]).known_at.us == [last]
+    }
+}
+
+test "reach is the longest from a day's start to when it is due" {
+    let longest: i64 = 0
+    for stsd in [DAY_N, cs.core.days_from_civil(2027, 3, 13), cs.core.days_from_civil(2027, 11, 6)] {
+        let span = day_span(stsd)
+        longest = std.num.max(longest, span.end - span.start)
+        assert span.start + cs.core.DAY_WINDOW <= span.end
+    }
+    assert longest == DAY_REACH
+}
+
+test "a build is used only from when it landed, and one that is behind a newer day never" {
+    let (due, hour, next) = (cs.core.due(DAY_N), cs.core.HOUR, DAY_N + 1)
+    let rebuilt = route_fps([(DAY_N, 9.0, due), (DAY_N, 10.0, due + 3 * hour)], [due - hour, due, due + 2 * hour, due + 3 * hour])
+    assert rebuilt == [.None, .Some(9.0), .Some(9.0), .Some(10.0)]
+    let late = due + 10 * cs.core.DAY
+    assert route_fps([(DAY_N, 9.0, late)], [due + hour, late, late + hour]) == [.None, .None, .None]
+    let d = cs.core.due(next)
+    let behind = route_fps([(next, 11.0, d), (DAY_N, 9.0, d + 23 * hour)], [d - hour, d, d + 23 * hour, d + 48 * hour, d + 49 * hour, d + 70 * hour])
+    assert behind == [.None, .Some(11.0), .Some(11.0), .Some(11.0), .None, .None]
+}
+
+test "simulated days are known at 07:30 from the pings known by then, and read a day at a time" {
+    let t = table([Ping { minutes: 0, pdist: 1000 }, Ping { minutes: 1, pdist: 1600 }, Ping { minutes: 2, pdist: 9000, lag_s: 90000 }])
+    provide { std.sys.Clock.Fixed, Now(cs.core.due(DAY_N)), ReadLog, cs.datasets.Pings.Saved(move t), Noted } {
+        let simulated = simulate([DAY_N, DAY_N - 1, DAY_N])?
+        assert simulated.known_at.us == [cs.core.due(DAY_N)]
+        assert simulated.route_fps.at(0) == .Some(10.0)
+        assert Read.all() == [("pings", day_span(DAY_N - 1)), ("pings", day_span(DAY_N))]
+    }
+}
+
+test "simulating a day before it is due is an error, and reads nothing" {
+    provide { std.sys.Clock.Fixed, Now(cs.core.due(DAY_N) - 1), ReadLog, cs.datasets.Pings.Saved(pings()), Noted } {
+        let early = try { simulate([DAY_N])?; "" } catch {
+            NotDue { stsd, .. } => "$stsd isn't due"
+            cs.pipeline.Broken { reason, .. } => reason
+            cs.datasets.Unread { reason, .. } => reason
+        }
+        assert early == "20777 isn't due"
+        assert Read.all().len() == 0
+    }
+}
+
+const DAY: i64 = 20777
+
+fn columns(fps: f64) -> Vec<(str, Column)> {
+    [
+        ("known_at", .Time([.Some(0)])),
+        ("stsd", .Date([.Some(DAY)])),
+        ("rt", .Text([.Some("22")])),
+        ("route_fps", .Double([.Some(fps)])),
+    ]
+}
+
+@tag("postgres")
+test "a build is known from when it was written, beside the day's earlier ones" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ =>
+            let before = std.sys.Clock.wall().ns / 1000
+            assert add_day(mut c, "route_speed", columns(9.0))? == 1
+            assert add_day(mut c, "route_speed", columns(10.0))? == 1
+            let after = std.sys.Clock.wall().ns / 1000
+            let rows = c.query("SELECT stsd, rt, route_fps::text, known_at FROM route_speed ORDER BY known_at", [])?
+            assert rows.len() == 2
+            assert rows.date(0, 0)? == DAY && rows.text(0, 1)? == "22"
+            assert rows.text(0, 2)? == "9" && rows.text(1, 2)? == "10"
+            assert before <= rows.time(0, 3)? && rows.time(0, 3)? < rows.time(1, 3)? && rows.time(1, 3)? <= after
+        }?
+    }
+}
+
+@tag("postgres")
+test "a build waits for one that holds the table, and is stamped after it" {
+    provide { cs.database.Crypto, std.sys.Host, std.tasks.PoolTasks } {
+        cs.database.testing.with_database() { mut c, url =>
+            let released: i64 = 0
+            let locked = std.sync.WaitFlag.new()
+            scope {
+                let late = fork {
+                    assert locked.wait_timeout(30_000_000_000)
+                    let other = cs.database.connect(url)?
+                    defer other.close()
+                    add_day(mut other, "route_speed", columns(9.0))?
+                }
+                let held: Result<(), cs.database.Error> = try c.tx() { mut c =>
+                    c.run("LOCK TABLE route_speed IN SHARE ROW EXCLUSIVE MODE")?
+                    locked.notify_all()
+                    while c.query("SELECT count(*) FROM pg_locks WHERE NOT granted", [])?.int(0, 0)? == 0 { }
+                    released = std.sys.Clock.wall().ns / 1000
+                }
+                assert late.join()? == 1 && held.is_ok()
+            }
+            locked.close()
+            assert c.query("SELECT known_at FROM route_speed", [])?.time(0, 0)? > released
+        }?
+    }
+}

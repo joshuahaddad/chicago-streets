@@ -1,0 +1,21 @@
+namespace cs.bus_tracker
+
+const POLLED_AT: i64 = 1795184160000000
+
+/// One vehicle as the v3 JSON sends it, with `more` members after its own: a later one of the same name wins.
+fn bus(more: str) -> str {
+    let record = "{\"vid\":\"8123\",\"tmstmp\":\"20261120 08:15:30\",\"lat\":\"41.88\",\"lon\":\"-87.63\",\"hdg\":\"358\",\"pid\":5432,\"rt\":\"22\",\"des\":\"Howard\",\"pdist\":12400,\"dly\":false,\"spd\":14,\"tatripid\":\"1001\",\"tablockid\":\"22 -701\",\"origtatripno\":\"260001\",\"zone\":\"\",\"mode\":1,\"psgld\":\"HALF_EMPTY\",\"stst\":29700,\"stsd\":\"2026-11-20\""
+    if more.len() > 0 {
+        record.push(",")
+        record.push(more)
+    }
+    record.push("}")
+    record
+}
+
+fn vehicles_body(records: [str], errors: str) -> str {
+    let list = cs.bus_tracker.text.join(records, ",")
+    "{\"bustime-response\":{\"vehicle\":[$list],\"error\":[$errors]}}"
+}
+
+fn at(iso: str) -> i64 { cs.bus_tracker.text.parse_iso(iso) ?? 0 }

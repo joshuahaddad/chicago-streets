@@ -1,0 +1,9 @@
+namespace cs.bus_tracker
+
+test "prediction times keep their milliseconds" {
+    let record = "{\"tmstmp\":\"1795891271000\",\"typ\":\"A\",\"stpnm\":\"Example & First\",\"stpid\":\"9101\",\"vid\":\"9001\",\"dstp\":300,\"rt\":\"22\",\"rtdd\":\"22\",\"rtdir\":\"Southbound\",\"des\":\"T\",\"prdtm\":\"1795891310250\",\"tablockid\":\"22 -901\",\"tatripid\":\"1\",\"origtatripno\":\"2\",\"dly\":false,\"dyn\":0,\"prdctdn\":\"DUE\",\"zone\":\"\",\"psgld\":\"\",\"flagstop\":0}"
+    let got = parse_body<Prediction>("{\"bustime-response\":{\"prd\":[$record]}}", "vid", 0)?
+    assert got.answer.ids == ["9001"]
+    assert got.records[0].prdtm == at("2026-11-28T18:41:50.250000")
+    assert got.records[0].psgld == .None
+}

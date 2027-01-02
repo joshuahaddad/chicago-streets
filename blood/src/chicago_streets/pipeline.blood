@@ -1,0 +1,36 @@
+/// Checking a step's table against its contract. The rest of Python's `pipeline.py` has no counterpart: services and
+/// layers wire the steps, and the compiler does the checks that `Block.compile` does there.
+namespace cs.pipeline
+
+/// A step broke its table's contract.
+@derive(Eq, Show)
+pub struct Broken {
+    pub table: str
+    pub reason: str
+}
+
+/// The table, once its columns are seen to be of one height and no row repeats another's key and `known_at`.
+pub fn checked<T: Table>(move t: T) -> T fails { Broken } {
+    let heights = Table.heights(t)
+    let rows = heights[0]
+    for height in heights {
+        if height != rows { fail Broken { table: Table.name<T>(), reason: "its columns have $rows and $height rows" } }
+    }
+    let repeated = repeated_rows(t, rows)
+    if repeated > 0 { fail Broken { table: Table.name<T>(), reason: "$repeated rows repeat another's key" } }
+    move t
+}
+
+priv fn repeated_rows<T: Table>(t: T, rows: u64) -> u64 {
+    let size: u64 = 16
+    while size < rows * 2 { size *= 2 }
+    // A row's number plus 1, or 0.
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let repeated: u64 = 0
+    for row in 0..rows {
+        let at = t.row_hash(row) & (size - 1)
+        while slots[at] != 0 && !t.same_row((slots[at] - 1).to_u64(), row) { at = (at + 1) & (size - 1) }
+        if slots[at] == 0 { slots[at] = row.to_u32() + 1 } else { repeated += 1 }
+    }
+    repeated
+}

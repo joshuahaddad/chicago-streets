@@ -1,0 +1,10 @@
+namespace cs.bus_tracker
+
+test "a float prints as Python's repr prints it" {
+    for (x, shown) in [(1500.0f64, "1500.0"), (1e16, "1e+16"), (1e15, "1000000000000000.0"), (1.5e300, "1.5e+300"),
+                       (0.0001, "0.0001"), (0.00001, "1e-05"), (5e-324, "5e-324"), (-87.63, "-87.63"), (-0.0, "-0.0")] {
+        let out = ""
+        cs.bus_tracker.text.push_float(mut out, x)
+        assert out == shown
+    }
+}

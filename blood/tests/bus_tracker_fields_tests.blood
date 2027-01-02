@@ -1,0 +1,26 @@
+namespace cs.bus_tracker
+
+test "the repeated hour takes the later reading not after the poll" {
+    let local = "20261101 01:30:15"
+    assert to_utc(local, at("2026-11-01T07:30:40")) == .Some(at("2026-11-01T07:30:15"))
+    assert to_utc(local, at("2026-11-01T07:00:00")) == .Some(at("2026-11-01T06:30:15"))
+    assert to_utc(local, at("2026-11-01T06:00:00")) == .Some(at("2026-11-01T06:30:15"))
+}
+
+test "a time skipped in March is read as standard time" {
+    assert to_utc("20270314 02:30:00", at("2027-03-14T08:31:00")) == .Some(at("2027-03-14T08:30:00"))
+}
+
+test "a local time reads back as itself" (seed: u64, mut t: std.Tape) {
+    for _ in 0..50 {
+        let utc = at("2007-04-01T00:00:00") + t.pick(1_500_000_000).to_i64() * cs.core.SECOND
+        let wall = utc + cs.core.chicago_offset(utc)
+        let days = cs.core.floor_div(wall, cs.core.DAY)
+        let iso = cs.bus_tracker.text.iso(wall)
+        let local = "${iso[0..4]}${iso[5..7]}${iso[8..10]} ${iso[11..19]}"
+        // Polled as it was reported, either reading of a repeated hour is the right one.
+        assert to_utc(local, utc) == .Some(utc)
+        assert cs.bus_tracker.text.parse_date(cs.bus_tracker.text.date(days)) == .Some(days)
+        assert at(cs.bus_tracker.text.iso(utc + 7)) == utc + 7
+    }
+}

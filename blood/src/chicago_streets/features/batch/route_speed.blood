@@ -1,0 +1,110 @@
+namespace cs.features
+
+/// Every build of a service day's route speeds, as the `route_speed` table holds them: a day built again adds rows.
+@derive(cs.pipeline.Table)
+pub struct RouteSpeedBuilds {
+    @cs.pipeline.Table(key: true) pub stsd: Vec<i64>
+    @cs.pipeline.Table(key: true) pub rt: Vec<cs.frame.Id<cs.datasets.Route>>
+    pub route_fps: Vec<f64>
+    pub known_at: cs.pipeline.Times<cs.pipeline.Known>
+}
+
+/// How fast a route's buses moved on its last whole service day, in feet a second.
+@derive(cs.pipeline.Table)
+pub struct RouteSpeed {
+    @cs.pipeline.Table(key: true) pub rt: Vec<cs.frame.Id<cs.datasets.Route>>
+    pub route_fps: cs.frame.Nullable<f64>
+    pub known_at: cs.pipeline.Times<cs.pipeline.Known>
+}
+
+impl cs.pipeline.Feature for RouteSpeed {
+    /// Two days, so one failed morning is tolerated.
+    fn max_age() -> i64 { 2 * cs.core.DAY }
+    /// Far enough to see the newer day that a late build of an older one is behind.
+    fn reach() -> i64 { 2 * cs.core.DAY }
+    fn known_at(t: Self) -> view cs.pipeline.Times<cs.pipeline.Known> { t.known_at }
+}
+
+impl cs.pipeline.Keyed<cs.frame.Id<cs.datasets.Route>> for RouteSpeed {
+    fn key(t: Self, row: u64) -> cs.frame.Id<cs.datasets.Route> { t.rt[row] }
+}
+
+/// A run on a route, on the day that is built.
+@derive(Copy, Eq)
+priv struct DayRun {
+    vid: cs.frame.Id<cs.datasets.Bus>
+    rt: cs.frame.Id<cs.datasets.Route>
+    stst: i32
+    pid: i32
+}
+
+impl Hash for DayRun {
+    @inline fn hash(v: Self) -> u64 {
+        let run = (v.stst.to_u32().to_u64() << 32) | v.pid.to_u32().to_u64()
+        std.hash.wymix(std.hash.wymix(run ^ 0x9e3779b97f4a7c15, v.vid.word() ^ 0xe7037ed1a0b428db), v.rt.word() ^ run)
+    }
+}
+
+/// Each route's speed on a service day: all its runs' feet over all their seconds past the terminal.
+pub fn route_speed_day(p: cs.datasets.PingTable, stsd: i64) -> RouteSpeedBuilds {
+    let known_at = day_span(stsd).end
+    let used: Vec<u32> = Vec.with_capacity<u32>(p.len())
+    for row in 0..p.len() {
+        if p.stsd[row].to_i64() == stsd && p.known_at.us[row] <= known_at && p.pdist[row] > cs.datasets.TERMINAL_FT {
+            used.push(row.to_u32())
+        }
+    }
+    let runs = cs.frame.Index.build(used.len(), { i =>
+        let row = used[i].to_u64()
+        DayRun { vid: p.vid[row], rt: p.rt[row], stst: p.stst[row], pid: p.pid[row] }
+    })
+    // The rows of each run's first and last ping.
+    let first: Vec<u32> = Vec.filled(runs.keys.len(), cs.frame.NONE)
+    let last: Vec<u32> = Vec.filled(runs.keys.len(), cs.frame.NONE)
+    for i in 0..used.len() {
+        let (run, row) = (runs.of[i].to_u64(), used[i])
+        let at = p.tmstmp.us[row.to_u64()]
+        if first[run] == cs.frame.NONE || at < p.tmstmp.us[first[run].to_u64()] { first[run] = row }
+        if last[run] == cs.frame.NONE || at >= p.tmstmp.us[last[run].to_u64()] { last[run] = row }
+    }
+    let routes = cs.frame.Index.build(runs.keys.len(), { run => runs.keys[run].rt })
+    let feet = cs.frame.sum_by(routes.of, routes.keys.len(), { run =>
+        std.num.max(p.pdist[last[run].to_u64()].to_i64() - p.pdist[first[run].to_u64()].to_i64(), 0)
+    })
+    let seconds = cs.frame.sum_by(routes.of, routes.keys.len(), { run =>
+        (p.tmstmp.us[last[run].to_u64()] - p.tmstmp.us[first[run].to_u64()]) / cs.core.SECOND
+    })
+    let out = RouteSpeedBuilds { stsd: [], rt: [], route_fps: [], known_at: .{ us: [] } }
+    for route in 0..routes.keys.len() {
+        if seconds[route] > 0 {
+            out.add(stsd, routes.keys[route], feet[route].to_f64() / seconds[route].to_f64(), known_at)
+        }
+    }
+    out
+}
+
+pub fn RouteSpeedBuilds.add(
+    mut b: RouteSpeedBuilds, stsd: i64, rt: cs.frame.Id<cs.datasets.Route>, route_fps: f64, known_at: i64,
+) {
+    b.stsd.push(stsd)
+    b.rt.push(rt)
+    b.route_fps.push(route_fps)
+    b.known_at.us.push(known_at)
+}
+
+/// The speeds of routes, as a step that a test or an experiment can replace.
+pub service RouteSpeeds {
+    fn known(span: cs.pipeline.Span) -> RouteSpeed fails { cs.datasets.Unread };
+    fn want(_span: cs.pipeline.Span) {}
+}
+
+pub layer RouteSpeeds.Live: RouteSpeeds needs { RouteSpeedTable } {
+    fn known(span: cs.pipeline.Span) -> RouteSpeed fails { cs.datasets.Unread } {
+        newest_day(RouteSpeedTable.known(cs.pipeline.inputs_for<RouteSpeed>(span))?)
+    }
+}
+
+/// Speeds worked out before, such as simulated ones, used as they are.
+pub layer RouteSpeeds.Saved(move table: RouteSpeed): RouteSpeeds {
+    fn known(_span: cs.pipeline.Span) -> RouteSpeed { table.clone() }
+}

@@ -1,0 +1,499 @@
+/// The poller: Bus Tracker's vehicles for each group of routes, handed to the writer through a buffer.
+///
+/// The schedule's bus routes, busiest first, are split into groups of up to 10. A poll is one call for one group.
+/// A group is next due at `max(last request + MIN_GAP, newest report + REPORT_EVERY)`. A group with no vehicles
+/// waits for its routes' next departure, or `NO_SCHEDULE_WAIT` when there is none. The daily limit blocks every
+/// group until midnight in Chicago, and a rejected key stops the poller.
+///
+/// Every request a poll sends goes to the buffer, and one task moves the buffer to the stream in order, trying a
+/// request again until Redis takes it: an outage delays requests and never loses one. A try whose answer was lost
+/// may have arrived, so a request can be on the stream twice; the writer writes it once.
+///
+/// What the pollers keep in Redis beside the stream (when each group was last asked for, a running block, a rejected
+/// key, and the day's request count) is written best effort: a poll goes on while Redis is down. What it asks the
+/// schedule is behind `Timetable`; `cs.gtfs` has the queries.
+namespace cs.ingest
+
+const GROUP_SIZE: u64 = 10
+
+pub const MIN_GAP: i64 = 30 * 1_000_000
+
+/// About how often a bus reports.
+const REPORT_EVERY: i64 = 30 * 1_000_000
+
+const NO_SCHEDULE_WAIT: i64 = 3600 * 1_000_000
+
+/// About an hour of requests, at 13 groups every 30 s.
+const BUFFER_SIZE: u64 = 2000
+
+/// Between the loop's looks at what is due.
+const TICK: u64 = 1_000_000_000
+
+/// Between tries of one request while Redis is down.
+const SEND_RETRY: u64 = 1_000_000_000
+
+/// What the buffer gets to reach the stream on a stop.
+const DRAIN_WAIT: u64 = 30_000_000_000
+
+/// What a service polls: its own namespace for IDs, the call, and the parameter that holds the polled IDs.
+/// The namespaces are fixed: a new one would give a replayed poll a new ID.
+pub struct Polls {
+    pub namespace_id: str,
+    pub call: str,
+    pub by: str,
+}
+
+pub const VEHICLE_POLLS: Polls = Polls { namespace_id: "677c2b4d-2778-4412-9202-1539b35357b1", call: "getvehicles", by: "rt" }
+
+pub const PATTERN_POLLS: Polls = Polls { namespace_id: "a254ba68-4d64-4b64-9894-93a13bb23da8", call: "getpatterns", by: "pid" }
+
+pub const PREDICTION_POLLS: Polls = Polls { namespace_id: "0b8f7f0e-5d0c-4c43-9a43-6d2b1c1f5e54", call: "getpredictions", by: "vid" }
+
+/// The ID of the poll of `ids` dispatched at `dispatched_at`: a hash of the two, and of the call.
+pub fn poll_id(polls: Polls, ids: [str], dispatched_at: i64) -> std.Uuid {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes("{\"call\": ")
+    cs.bus_tracker.text.push_json(mut name, polls.call)
+    name.push_bytes(", \"dispatched_at\": \"${cs.bus_tracker.text.iso(dispatched_at)}\", \"params\": {\"${polls.by}\": ")
+    cs.bus_tracker.text.push_json(mut name, cs.bus_tracker.text.join(ids, ","))
+    name.push_bytes("}}")
+    uuid5(std.Uuid.parse(polls.namespace_id) ?? std.Uuid.nil(), name.to_str() ?? "")
+}
+
+/// `ids` in groups of up to `size`, in order.
+pub fn groups_of(ids: [str], size: u64) -> Vec<Vec<str>> requires size > 0 {
+    let groups: Vec<Vec<str>> = []
+    let group: Vec<str> = []
+    for id in ids {
+        group.push(id.clone())
+        if group.len() == size {
+            groups.push(group)
+            group = []
+        }
+    }
+    if group.len() > 0 { groups.push(group) }
+    groups
+}
+
+/// A hash: a group's routes, joined by commas, to its last dispatch.
+pub const LAST_REQUEST: str = "poller:last_request"
+
+pub const BLOCKED_UNTIL: str = "poller:blocked_until"
+
+/// A hash: `key`, a short SHA-256 of the key CTA rejected, and `at`, when.
+pub const KEY_REJECTED: str = "poller:key_rejected"
+
+/// Seconds a day's count is kept.
+const COUNT_KEPT: str = "172800"
+
+/// The key of the request count for the day in Chicago that holds `at`.
+pub fn request_count_key(at: i64) -> str { "bus_tracker:requests:${cs.bus_tracker.text.date(chicago_day(at))}" }
+
+/// The day in Chicago that holds `at`, as days since the epoch.
+pub fn chicago_day(at: i64) -> i64 { cs.core.floor_div(at + cs.core.chicago_offset(at), cs.core.DAY) }
+
+/// The first midnight in Chicago after `at`.
+pub fn next_chicago_midnight(at: i64) -> i64 { cs.core.chicago_to_utc((chicago_day(at) + 1) * cs.core.DAY) }
+
+fn remember(move commands: Vec<Command>) needs { Redis, std.Log } {
+    try { let _ = Redis.atomically(commands)? } catch {
+        err => std.Log.warn("redis: not written (${redis_error_name(err)})"),
+    }
+}
+
+pub fn remember_request(group: str, at: i64) needs { Redis, std.Log } {
+    remember([command(["HSET", LAST_REQUEST, group.clone(), cs.bus_tracker.text.iso(at)])])
+}
+
+pub fn remember_block(until: i64) needs { Redis, std.Log } {
+    remember([command(["SET", BLOCKED_UNTIL, cs.bus_tracker.text.iso(until)])])
+}
+
+/// Adds `requests` to the count of the day that holds `at`.
+pub fn count(requests: u64, at: i64) needs { Redis, std.Log } {
+    let key = request_count_key(at)
+    remember([command(["INCRBY", key.clone(), "$requests"]), command(["EXPIRE", key, COUNT_KEPT])])
+}
+
+/// The day's request count so far, all services together. `.None` if Redis can't be read.
+pub fn spent_today(at: i64) -> Option<i64> needs { Redis, std.Log } {
+    try {
+        let value = Redis.run(command(["GET", request_count_key(at)]))?.into_opt_str()?
+        // A count that is no number reads as spent: the ceiling must hold.
+        .Some(match value {
+            .Some(s) => std.num.parse_i64(s) ?? std.i64.MAX,
+            .None => 0,
+        })
+    } catch {
+        err => {
+            std.Log.warn("redis: count not read (${redis_error_name(err)})")
+            .None
+        },
+    }
+}
+
+/// A short SHA-256 of `key`: enough to tell one key from another, never the key.
+pub fn key_fingerprint(key: std.Redacted<str>) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(key.expose()))
+    std.enc.hex_str(digest[0..8])
+}
+
+/// Keeps that CTA rejected `key` at `at`.
+pub fn remember_rejection(key: std.Redacted<str>, at: i64) needs { Redis, std.Log } {
+    remember([command(["HSET", KEY_REJECTED, "key", key_fingerprint(key), "at", cs.bus_tracker.text.iso(at)])])
+}
+
+/// The value of a hash's field, as `HGETALL` answers.
+fn in_hash(hash: [redis.MapEntry], field: str) -> Option<str> {
+    for entry in hash {
+        if (entry.key.clone().into_str() ?? continue) == field { return .Some(entry.value.clone().into_str() ?? return .None) }
+    }
+    .None
+}
+
+/// When CTA rejected `key`, if Redis keeps that it did. `.None` for another key, or if Redis is down.
+pub fn rejected_at(key: std.Redacted<str>) -> Option<str> needs { Redis, std.Log } {
+    let marker = try { Redis.run(command(["HGETALL", KEY_REJECTED]))?.into_map()? } catch {
+        err => {
+            std.Log.warn("redis: rejected key not read (${redis_error_name(err)})")
+            return .None
+        },
+    }
+    if in_hash(marker, "key")? != key_fingerprint(key) { return .None }
+    in_hash(marker, "at")
+}
+
+/// Each group's last request, in the order of `groups`, and the last daily-limit block, when Redis has them.
+pub fn last_requests(groups: [str]) -> (Vec<Option<i64>>, Option<i64>) needs { Redis } fails { redis.Error } {
+    let hash = Redis.run(command(["HGETALL", LAST_REQUEST]))?.into_map()?
+    let blocked = Redis.run(command(["GET", BLOCKED_UNTIL]))?.into_opt_str()?
+    let last: Vec<Option<i64>> = []
+    for group in groups { last.push(read_time(in_hash(hash, group))) }
+    (last, read_time(blocked))
+}
+
+fn read_time(written: Option<str>) -> Option<i64> {
+    let s = written?
+    .Some(cs.bus_tracker.text.parse_iso(s) ?? return .None)
+}
+
+/// The schedule loaded from CTA's GTFS feeds.
+pub shareable service Timetable {
+    /// The bus routes in force on `day` as known at `at`, the one with most trips first.
+    fn bus_routes(day: i64, at: i64) -> Vec<str> fails { DatabaseError };
+    /// The earliest trip start of any of `routes` at or after `after`, up to `cs.gtfs.HORIZON_DAYS` ahead.
+    fn next_departure(routes: [str], after: i64) -> Option<i64> fails { DatabaseError };
+}
+
+/// The schedule in Postgres, a connection opened for each question: they are rare.
+pub layer Timetable.Postgres(move url: cs.database.Url): Timetable needs { cs.database.Live } {
+    fn bus_routes(day: i64, at: i64) -> Vec<str> fails { DatabaseError } {
+        let conn = cs.database.connect(url) catch { e => fail schedule_error(e) }
+        defer conn.close()
+        let routes = cs.gtfs.bus_routes(mut conn, day, at) catch { e => fail schedule_error(e) }
+        [route.route_id.clone() for route in routes]
+    }
+    fn next_departure(routes: [str], after: i64) -> Option<i64> fails { DatabaseError } {
+        let conn = cs.database.connect(url) catch { e => fail schedule_error(e) }
+        defer conn.close()
+        cs.gtfs.next_departure(mut conn, routes, after) catch { e => fail schedule_error(e) }
+    }
+}
+
+fn schedule_error(e: cs.database.Error) -> DatabaseError {
+    match e {
+        .Refused(state) => state_error("$state"),
+        .Unreachable => .Down { name: "Unreachable" },
+        .Lost => .Down { name: "Lost" },
+        .BadUrl => .Down { name: "BadUrl" },
+        .Mistyped | .Null | .Undone => .Refused { name: "$e" },
+    }
+}
+
+/// When the polled group is due again, and whether the poll blocks or stops the poller.
+@derive(Copy, Eq, Show)
+struct Outcome {
+    next_at: i64,
+    blocked_until: Option<i64> = .None,
+    stop: bool = false,
+}
+
+/// Requests on their way to the stream. `unsent` counts them until Redis has them.
+struct Buffer {
+    capacity: u64,
+    requests: std.sync.Channel<Polled>,
+    unsent: std.sync.Atomic<u64>,
+}
+
+/// When an empty group is due.
+fn after_empty(group: [str], name: str, at: i64) -> i64 needs { Timetable, std.Log } {
+    let departure = Timetable.next_departure(group, at) catch {
+        err => {
+            std.Log.warn("poll $name: schedule not read (${err.name()})")
+            return at + MIN_GAP
+        },
+    }
+    match departure {
+        .Some(departs) => std.num.max<i64>(at + MIN_GAP, departs),
+        .None => at + NO_SCHEDULE_WAIT,
+    }
+}
+
+fn judge_poll(polled: cs.bus_tracker.Collected<cs.bus_tracker.Vehicle>, group: [str], name: str, at: i64) -> Outcome
+    needs { Redis, Timetable, std.Log }
+{
+    if polled.refused is .Some(refused) {
+        match refused.why {
+            .KeyRejected => {
+                std.Log.error("poll $name: key rejected; stopping")
+                return Outcome { next_at: at + MIN_GAP, stop: true }
+            },
+            .DailyLimitExceeded => {
+                let until = next_chicago_midnight(at)
+                std.Log.error("poll $name: daily limit reached; blocked until ${cs.bus_tracker.text.iso(until)} UTC")
+                remember_block(until)
+                return Outcome { next_at: until, blocked_until: .Some(until) }
+            },
+            _ => {
+                std.Log.warn("poll $name: ${refused.why.name()}")
+                return Outcome { next_at: at + MIN_GAP }
+            },
+        }
+    }
+    if polled.kept.len() == 0 {
+        // A group that failed in part isn't known to be empty.
+        return Outcome { next_at: if polled.failed.len() > 0 { at + MIN_GAP } else { after_empty(group, name, at) } }
+    }
+    let newest = polled.at(0).tmstmp
+    for i in 1..polled.kept.len() { newest = std.num.max<i64>(newest, polled.at(i).tmstmp) }
+    Outcome { next_at: std.num.max<i64>(at + MIN_GAP, newest + REPORT_EVERY) }
+}
+
+/// Polls `group` once, hands every request to `buffer`, waiting while it is full, and says when the group is due.
+fn poll(group: [str], name: str, at: i64, buffer: Buffer) -> Outcome
+    needs { cs.bus_tracker.Cta, Redis, Timetable, std.sys.Clock, std.Log }
+{
+    remember_request(name, at)
+    let polled = cs.bus_tracker.get_vehicles(group, cs.bus_tracker.RetrySettings {})
+    let outcome = judge_poll(polled, group, name, at)
+    count(polled.requests.len(), at)
+    let id = poll_id(VEHICLE_POLLS, group, at)
+    let number: i64 = 0
+    for record in move polled.requests {
+        number += 1
+        let _ = buffer.unsent.fetch_add(1, .AcqRel)
+        let _ = buffer.requests.send(Polled { poll_id: id, request_number: number, record })
+    }
+    outcome
+}
+
+/// Adds one request to the stream, trying again while Redis is down, until `give_up`. Only the first failure of an
+/// outage is logged. Returns whether Redis has it.
+fn send_one(polled: Polled, give_up: std.sync.WaitFlag) -> bool needs { Redis, std.Log } {
+    let down = false
+    while (try add(polled)) is .Err(e) {
+        if !down { std.Log.warn("redis: stream not written (${redis_error_name(e)}); trying every 1 s") }
+        down = true
+        if give_up.wait_timeout(SEND_RETRY) { return false }
+    }
+    if down { std.Log.info("redis: stream written again") }
+    true
+}
+
+/// Moves each request in `buffer` to the stream, in order, until the buffer is closed and empty or `give_up`.
+fn send_all(buffer: Buffer, give_up: std.sync.WaitFlag) needs { Redis, std.Log } {
+    while (try buffer.requests.recv()) is .Ok(polled) {
+        if give_up.is_set() { continue }
+        if send_one(polled, give_up) { let _ = buffer.unsent.fetch_sub(1, .AcqRel) }
+    }
+}
+
+/// When each group is first due, and the end of a daily-limit block still running at `now`. A group is due
+/// `MIN_GAP` after its last request, or at once with none. If Redis is down, every group waits `MIN_GAP`.
+fn start_times(names: [str], now: i64) -> (Vec<i64>, Option<i64>) needs { Redis, std.Log } {
+    let (last, blocked) = last_requests(names) catch {
+        err => {
+            std.Log.warn("redis: start times not read (${redis_error_name(err)}); waiting 30 s")
+            return (Vec.filled(names.len(), now + MIN_GAP), .None)
+        },
+    }
+    let due: Vec<i64> = []
+    for i in 0..names.len() {
+        match last[i] {
+            .Some(at) => {
+                let ago = (now - at) / cs.core.SECOND
+                std.Log.info("start: group ${names[i]}: last request ${cs.bus_tracker.text.iso(at)} UTC, $ago s ago")
+                due.push(at + MIN_GAP)
+            },
+            .None => {
+                std.Log.info("start: group ${names[i]}: no request recorded")
+                due.push(now)
+            },
+        }
+    }
+    if blocked is .Some(until) && until > now {
+        std.Log.warn("start: daily limit blocks polling until ${cs.bus_tracker.text.iso(until)} UTC")
+        return (due, blocked)
+    }
+    (due, .None)
+}
+
+/// Polls `groups` as they fall due, each poll in a task of its own, until a stop or a rejected key. Returns whether
+/// it was the key. The polls in flight have finished when it returns.
+fn poll_until_stopped(groups: [Vec<str>], buffer: Buffer) -> bool
+    needs { cs.bus_tracker.Cta, Redis, Timetable, Stop, std.sys.Clock, std.tasks.Tasks, std.Log }
+{
+    let names: Vec<str> = []
+    for group in groups { names.push(cs.bus_tracker.text.join(group, ",")) }
+    let (due, blocked) = start_times(names, cs.bus_tracker.now())
+    let busy: Vec<bool> = Vec.filled(groups.len(), false)
+    scope {
+        let polls: Vec<std.tasks.Task<(u64, Outcome), std.tasks.NoError>> = Vec.new_linear()
+        let key_rejected = false
+        loop {
+            let flying: Vec<std.tasks.Task<(u64, Outcome), std.tasks.NoError>> = Vec.new_linear()
+            for each in move polls {
+                if !each.is_finished() {
+                    flying.push(each)
+                    continue
+                }
+                let (group, outcome) = each.join_ok()
+                busy[group] = false
+                due[group] = outcome.next_at
+                if outcome.blocked_until is .Some(_) { blocked = outcome.blocked_until }
+                key_rejected = key_rejected || outcome.stop
+            }
+            polls = flying
+            if key_rejected || stopping() { break }
+            let now = cs.bus_tracker.now()
+            if blocked is .Some(until) && now >= until { blocked = .None }
+            if blocked is .None && buffer.requests.len() < buffer.capacity {
+                for i in 0..groups.len() {
+                    if busy[i] || due[i] > now { continue }
+                    busy[i] = true
+                    polls.push(fork { (i, poll(groups[i], names[i], now, buffer)) })
+                }
+            }
+            let _ = Stop.wait(TICK)
+        }
+        for each in move polls { let _ = each.join_ok() }
+        key_rejected
+    }
+}
+
+/// How polling ended: whether a rejected key ended it, and how many requests never reached the stream.
+@derive(Copy, Eq, Show)
+pub struct Ended {
+    pub key_rejected: bool,
+    pub unsent: u64,
+}
+
+/// Polls `groups` until a stop or a rejected key. Then the polls in flight finish, and the buffer gets `DRAIN_WAIT`
+/// to reach the stream.
+pub fn poll_groups(groups: [Vec<str>]) -> Ended
+    needs { cs.bus_tracker.Cta, Redis, Timetable, Stop, std.sys.Clock, std.tasks.Tasks, std.Log }
+{
+    let buffer = Buffer { capacity: BUFFER_SIZE, requests: std.sync.Channel.new<Polled>(BUFFER_SIZE), unsent: std.sync.Atomic.new<u64>(0) }
+    let sent = std.sync.WaitFlag.new()
+    let give_up = std.sync.WaitFlag.new()
+    let key_rejected = scope {
+        let sender = fork {
+            send_all(buffer, give_up)
+            sent.notify_all()
+        }
+        let rejected = poll_until_stopped(groups, buffer)
+        buffer.requests.close()
+        if !sent.wait_timeout(DRAIN_WAIT) { give_up.notify_all() }
+        sender.join_ok()
+        rejected
+    }
+    sent.close()
+    give_up.close()
+    let Buffer { requests, unsent, .. } = buffer
+    requests.release()
+    Ended { key_rejected, unsent: unsent.load(.Acquire) }
+}
+
+/// Today's bus routes in groups, read again every `MIN_GAP` until Postgres answers with a schedule. Empty after a
+/// stop.
+pub fn load_groups() -> Vec<Vec<str>> needs { Timetable, Stop, std.sys.Clock, std.Log } {
+    while !stopping() {
+        let now = cs.bus_tracker.now()
+        let today = chicago_day(now)
+        match try Timetable.bus_routes(today, now) {
+            .Ok(routes) => {
+                if routes.len() > 0 {
+                    let groups = groups_of(routes, GROUP_SIZE)
+                    std.Log.info("groups: ${routes.len()} routes in ${groups.len()} groups")
+                    return groups
+                }
+                std.Log.warn("groups: no schedule covers ${cs.bus_tracker.text.date(today)}; trying again in 30 s")
+            },
+            .Err(e) => std.Log.warn("groups: Postgres failed (${e.name()}); trying again in 30 s"),
+        }
+        let _ = Stop.wait((MIN_GAP * 1000).to_u64())
+    }
+    []
+}
+
+/// Logs the one line every way out of the poller leaves, naming its cause, and returns `status`. `unsent` is
+/// `.None` when nothing was polled, so there was nothing to send.
+pub fn stop_line(cause: str, status: u8, unsent: Option<u64>) -> u8 needs { std.Log } {
+    let drained = match unsent {
+        .None => "nothing polled",
+        .Some(0) => "every request sent to the stream",
+        .Some(n) => "$n requests not sent to the stream in 30 s",
+    }
+    std.Log.log(if status == 0 { .Info } else { .Error }, "", "stop: $cause; $drained; exit $status")
+    status
+}
+
+/// Polls until a stop, and returns the exit status. A poller started with a key already rejected doesn't poll, and
+/// waits for a stop: whatever restarts it would otherwise have it ask again and again.
+pub fn serve(key: std.Redacted<str>) -> u8
+    needs { cs.bus_tracker.Cta, Redis, Timetable, Stop, std.sys.Clock, std.tasks.Tasks, std.Log }
+{
+    if rejected_at(key) is .Some(at) {
+        std.Log.error("start: CTA rejected this key at $at UTC; not polling. Replace the key file and restart the poller.")
+        while !Stop.wait(TICK) {}
+        return stop_line("${Stop.cause()} while waiting for a new key", 1, .None)
+    }
+    let groups = load_groups()
+    if groups.len() == 0 { return stop_line("${Stop.cause()} before the first poll", 0, .None) }
+    let ended = poll_groups(groups)
+    if ended.key_rejected {
+        remember_rejection(key, cs.bus_tracker.now())
+        return stop_line("key rejected", 1, .Some(ended.unsent))
+    }
+    stop_line(Stop.cause(), 0, .Some(ended.unsent))
+}
+
+/// The positions poller: until SIGTERM, SIGINT or a rejected key.
+pub fn poller(settings: Settings, key: std.Redacted<str>) -> u8
+    needs { cs.bus_tracker.Cta, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, crypto.Crypto, tls.Tls, std.Log }
+{
+    try {
+        provide { Redis.Live(settings.redis.clone()), Timetable.Postgres(settings.schedule.clone()), Stop.OnSignals } { serve(key) }
+    } catch {
+        std.sys.IoError { .. } => no_signals(),
+    }
+}
+
+/// `blood build cs.ingest.poller_service.main`: the positions poller, on `DATABASE_URL`, `REDIS_URL` and
+/// `CTA_BUS_TRACKER_KEY_FILE`.
+namespace cs.ingest.poller_service
+
+pub fn main() -> u8 {
+    provide { cs.ingest.Machine } {
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+            let (settings, key) = try {
+                (cs.ingest.read_settings()?, cs.ingest.read_key()?)
+            } catch {
+                cs.ingest.NotConfigured { what } => return cs.ingest.stop_line("configuration: $what", 1, .None),
+            }
+            provide { http.DnsLookup, http.Client.Live, cs.bus_tracker.Cta.Http(cs.bus_tracker.BASE_URL.clone(), key.clone()) } {
+                cs.ingest.poller(settings, key)
+            }
+        }
+    }
+}

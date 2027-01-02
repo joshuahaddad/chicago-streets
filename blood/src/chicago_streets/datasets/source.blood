@@ -1,0 +1,57 @@
+/// What the datasets share. A live layer's read opens a connection and closes it, so it holds nothing but the URL.
+namespace cs.datasets
+
+/// What an `Id` names.
+@derive(Copy)
+pub struct Bus {}
+
+@derive(Copy)
+pub struct Route {}
+
+@derive(Copy)
+pub struct Stop {}
+
+/// A source that couldn't be read.
+@derive(Eq, Show)
+pub struct Unread {
+    pub source: str
+    pub reason: str
+}
+
+/// A text that doesn't fit a `cs.frame.Id`. It fails the read: cut short, it could match another row's.
+@derive(Eq)
+pub struct BadId { pub column: str, pub text: str }
+
+impl Show for BadId {
+    fn show(x: Self, mut s: str) { s.push("${x.column}: '${x.text}' doesn't fit an id") }
+}
+
+/// Makes ids of a result's texts, and keeps the one that couldn't be.
+pub struct Ids { pub bad: Option<BadId> = .None }
+
+@inline
+pub fn Ids.of<K>(mut ids: Ids, column: str, text: [u8]) -> cs.frame.Id<K> fails { cs.database.Error } {
+    cs.frame.Id.of<K>(text) catch {
+        cs.frame.NotAnId { text: long } => {
+            ids.bad = .Some(BadId { column: column.clone(), text: long })
+            fail cs.database.Error.Mistyped
+        }
+    }
+}
+
+/// Fails with the bad id, when that is what ended the read, or with the read's own error.
+pub fn Ids.settle(move ids: Ids, read: Result<u64, cs.database.Error>) fails { cs.database.Error, BadId } {
+    if move ids.bad is .Some(bad) { fail bad }
+    if read is .Err(error) { fail error }
+}
+
+pub fn unread(source: str, move reason: str) -> Unread {
+    Unread { source: source.clone(), reason }
+}
+
+/// A connection to read `source` on.
+pub fn open(url: cs.database.Url, source: str) -> cs.database.Conn
+    needs { cs.database.Live } fails { Unread }
+{
+    cs.database.connect(url) catch { e => fail unread(source, "$e") }
+}

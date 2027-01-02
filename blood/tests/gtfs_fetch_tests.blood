@@ -1,0 +1,196 @@
+namespace cs.gtfs
+
+const ARCHIVE: str = "/archive"
+
+const LAST_MODIFIED: str = "Tue, 10 Nov 2026 15:00:00 GMT" // PUBLISHED_AT
+
+const NOW: i64 = 1796374800000000 // 2026-12-04 09:00
+
+/// CTA's server, answering the feed's URL, and no other, with `reply`.
+fn server(move reply: http.StubReply) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(http.Method.Get), matcher: .Url { url: FEED_URL.clone() }, reply,
+    })
+}
+
+fn sends(move body: Vec<u8>, modified: str = LAST_MODIFIED) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if modified.len() > 0 { headers.append("Last-Modified", modified)? }
+    server(.Ok { status: 200, headers, body })
+}
+
+/// The sample feed with a header that is refused.
+fn refused_zip() -> Vec<u8> fails { zip.Error } { sample_zip([("routes.txt", "route_id\n22\n")])? }
+
+/// What one fetch does against `cta`: what it returned or why it failed, and the request's If-Modified-Since.
+@derive(Eq, Show)
+struct Fetched { said: str, since: Option<str> }
+
+fn fetch_once(
+    mut c: cs.database.Conn, move cta: http.ClientStubConfig,
+) -> Fetched needs { cs.database.Live, std.sys.Fs } {
+    provide { http.Client.Stub(move cta) } {
+        let loaded: str = try {
+            match fetch_and_load(mut c, ARCHIVE, NOW)? {
+                .None => "not modified"
+                .Some(result) => if result.loaded { "loaded ${result.feed_id}" } else { "had ${result.feed_id}" }
+            }
+        } catch {
+            FeedRefused { feed_id, error, .. } => "refused $feed_id: $error"
+            FeedError { file, line, problem } => "${FeedError { file, line, problem }}"
+            FetchError { cause } => "${FetchError { cause }}"
+            std.sys.IoError { path, kind } => "$path: $kind"
+            e => "Postgres: $e"
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        Fetched { said: loaded, since: requests[0].headers.get("If-Modified-Since") }
+    }
+}
+
+/// The names of the kept zips.
+fn kept() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(ARCHIVE)? { names.push(entry.name.clone()) }
+    names
+}
+
+@tag("postgres")
+test "a new feed is kept by its ID and loaded, and the next fetch asks for a newer one" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ => provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir(ARCHIVE)?
+            let id = sample([])?.id
+            assert fetch_once(mut c, sends(sample_zip([])?)?) == Fetched { said: "loaded $id", since: .None }
+            assert kept()? == ["$id.zip"]
+            assert std.sys.Fs.read("$ARCHIVE/$id.zip")? == sample_zip([])?
+            let feed = c.query("SELECT published_at, fetched_at FROM gtfs_feed", [])?
+            assert feed.time(0, 0)? == PUBLISHED_AT && feed.time(0, 1)? == NOW
+            let next = fetch_once(mut c, server(.Ok { status: 304 }))
+            assert next == Fetched { said: "not modified", since: .Some(LAST_MODIFIED) }
+            // The same files uploaded again are kept once and not loaded again.
+            let again = zipped(reversed(sample_files([])))?
+            assert fetch_once(mut c, sends(move again)?).said == "had $id"
+            assert kept()?.len() == 1 && c.query("SELECT 1 FROM gtfs_feed", [])?.len() == 1
+        } }?
+    }
+}
+
+@tag("postgres")
+test "a feed with no Last-Modified is loaded with none" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ => provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir(ARCHIVE)?
+            assert fetch_once(mut c, sends(sample_zip([])?, "")?).said.starts_with("loaded")
+            assert c.query("SELECT published_at FROM gtfs_feed", [])?.is_null(0, 0)
+        } }?
+    }
+}
+
+@tag("postgres")
+test "a failed download, and a body that isn't a zip, keep and record nothing" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ => provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir(ARCHIVE)?
+            assert fetch_once(mut c, server(.Ok { status: 503 })).said == "$FEED_URL: status 503"
+            let slow = server(.Err { kind: .Timeout { phase: .Header } })
+            assert fetch_once(mut c, move slow).said == "$FEED_URL: timed out"
+            let cut = server(.BodyErr { prefix: sample_zip([])?, kind: .BodyRead { detail: "made up" } })
+            assert fetch_once(mut c, move cut).said == "$FEED_URL: the transfer failed"
+            let page = fetch_once(mut c, sends(std.bytes.of_str("<html>Maintenance</html>"))?)
+            assert page.said == "$FEED_URL: not a zip, or one that can't be read"
+            assert kept()?.len() == 0
+            assert c.query("SELECT 1 FROM gtfs_feed UNION ALL SELECT 1 FROM gtfs_feed_refused", [])?.len() == 0
+        } }?
+    }
+}
+
+@tag("postgres")
+test "a refused feed is kept and recorded, and skipped until a newer one" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ => provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir(ARCHIVE)?
+            let _ = load_feed(mut c, sample([("stops.txt", SAMPLE_STOPS.replace("Example", "Old"))])?, .Some(utc(2026, 10, 1)), NOW)?
+            let id = Feed.read("x.zip", refused_zip()?)?.id
+            let refused = fetch_once(mut c, sends(refused_zip()?)?)
+            assert refused.said.starts_with("refused $id: routes.txt: columns")
+            assert kept()? == ["$id.zip"]
+            let row = c.query("SELECT feed_id, published_at, fetched_at, error, message FROM gtfs_feed_refused", [])?
+            assert row.len() == 1 && row.text(0, 0)? == id && row.time(0, 1)? == PUBLISHED_AT && row.time(0, 2)? == NOW
+            assert row.text(0, 3)? == "GtfsFeedError" && refused.said == "refused $id: ${row.text(0, 4)?}"
+            assert fetch_once(mut c, server(.Ok { status: 304 })).since == .Some(LAST_MODIFIED)
+            let fixed = sends(sample_zip([])?, "Thu, 10 Dec 2026 15:00:00 GMT")?
+            assert fetch_once(mut c, move fixed).said.starts_with("loaded")
+            assert c.query("SELECT max(published_at) FROM gtfs_feed", [])?.time(0, 0)? == utc(2026, 12, 10, 15)
+        } }?
+    }
+}
+
+@tag("postgres")
+test "a Postgres failure records nothing, and the zip is still kept" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        cs.database.testing.with_database() { mut c, _ => provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir(ARCHIVE)?
+            c.run("DROP TABLE gtfs_trips CASCADE")?
+            let failed = fetch_once(mut c, sends(sample_zip([])?)?)
+            assert failed.said == "Postgres: it refused a statement with SQLSTATE 42P01"
+            assert kept()?.len() == 1
+            assert c.query("SELECT 1 FROM gtfs_feed UNION ALL SELECT 1 FROM gtfs_feed_refused", [])?.len() == 0
+        } }?
+    }
+}
+
+/// A run of the command in an environment: its exit status and everything it logged.
+struct Ran { status: u8, logged: str }
+
+fn run_in(
+    env: [(str, str)], move cta: http.ClientStubConfig,
+) -> Ran needs { cs.database.Live } fails { std.Malformed, std.sys.IoError } {
+    let lines = log.Ring.Buffer.new(64)
+    defer lines.close()
+    let status = provide {
+        std.sys.Env.Fixed(std.sys.EnvMap.from(env)?), std.sys.MemFs, http.Client.Stub(move cta), std.Log.Null, log.Ring(lines),
+    } {
+        std.sys.Fs.create_dir(ARCHIVE)?
+        run_fetch()
+    }
+    let logged = ""
+    for record in lines.snapshot() { logged.push("${record.level.as_str()} ${record.msg}\n") }
+    Ran { status, logged }
+}
+
+@tag("postgres")
+test "the command logs what it did, and exits 1 when it failed" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        let server = std.sys.Env.var(cs.database.testing.SERVER_VARIABLE) ?? ""
+        cs.database.testing.with_database() { mut c, _ =>
+            let url = "$server/${c.query("SELECT current_database()", [])?.text(0, 0)?}"
+            let env = [(cs.database.URL_VARIABLE, url), (ARCHIVE_DIR_VARIABLE, ARCHIVE)]
+            let refused = run_in(env, sends(refused_zip()?)?)?
+            assert refused.status == 1 && refused.logged.starts_with("error gtfs fetch: refused feed")
+            assert refused.logged.contains("skipped until CTA publishes a newer feed")
+            let undated = run_in(env, sends(refused_zip()?, "")?)?
+            assert undated.status == 1 && undated.logged.contains("so it is fetched again tomorrow")
+            let loaded = run_in(env, sends(sample_zip([])?)?)?
+            assert loaded.status == 0 && loaded.logged == "info gtfs fetch: loaded feed ${sample([])?.id}\n"
+        }?
+    }
+}
+
+test "the command names a setting that is missing" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        for missing in [cs.database.URL_VARIABLE, ARCHIVE_DIR_VARIABLE] {
+            let other = if missing == ARCHIVE_DIR_VARIABLE { cs.database.URL_VARIABLE } else { ARCHIVE_DIR_VARIABLE }
+            let ran = run_in([(other, "x")], http.ClientStubConfig.empty())?
+            assert ran.status == 1 && ran.logged == "error gtfs fetch: $missing: not set\n"
+        }
+    }
+}
+
+test "the command never logs the database's URL" {
+    provide { cs.database.Crypto, std.sys.Host } {
+        let url = "postgresql://user:made-up-for-this-test@127.0.0.1:1/db?connect_timeout=1"
+        let ran = run_in([(cs.database.URL_VARIABLE, url), (ARCHIVE_DIR_VARIABLE, ARCHIVE)], http.ClientStubConfig.empty())?
+        assert ran.status == 1 && ran.logged == "error gtfs fetch: Postgres failed: it can't be reached\n"
+    }
+}

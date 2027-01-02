@@ -1,0 +1,183 @@
+/// A batch feature's table: the days it is built for, the builds it holds, and adding one.
+namespace cs.features
+
+/// How far before a service day's 07:30 build its pings start. The extra hour is for the night the clocks go back.
+pub const DAY_REACH: i64 = cs.core.DAY + 8 * cs.core.HOUR + 30 * cs.core.MINUTE
+
+/// From the first to the last time that an input of service day `stsd` can become known.
+pub fn day_span(stsd: i64) -> cs.pipeline.Span {
+    cs.pipeline.Span { start: cs.core.stop_time_utc(stsd, 0), end: cs.core.due(stsd) }
+}
+
+/// The builds that were of their route's newest service day when they became known.
+///
+/// One that landed over `max_age` after its day was due is left out: it would make an old value look new.
+pub fn newest_day(builds: RouteSpeedBuilds) -> RouteSpeed {
+    let max_age = cs.pipeline.Feature.max_age<RouteSpeed>()
+    let order: Vec<(i64, i64, u64)> = []
+    for row in 0..builds.stsd.len() {
+        let at = builds.known_at.us[row]
+        if at - cs.core.due(builds.stsd[row]) <= max_age { order.push((at, builds.stsd[row], row)) }
+    }
+    order.sort()
+    let routes = cs.frame.Index.build(order.len(), { i => builds.rt[order[i].2] })
+    let newest: Vec<i64> = Vec.filled(routes.keys.len(), std.i64.MIN)
+    let out = RouteSpeed { rt: [], route_fps: cs.frame.Nullable.with_capacity<f64>(order.len()), known_at: .{ us: [] } }
+    for i in 0..order.len() {
+        let (at, stsd, row) = order[i]
+        let route = routes.of[i].to_u64()
+        if stsd < newest[route] { continue }
+        newest[route] = stsd
+        out.rt.push(builds.rt[row])
+        out.route_fps.push(.Some(builds.route_fps[row]))
+        out.known_at.us.push(at)
+    }
+    out
+}
+
+/// A service day can't be built before it is due: its pings may not all be in.
+@derive(Copy, Eq, Show)
+pub struct NotDue { pub stsd: i64, pub due: i64 }
+
+/// The feature, had each of these service days been built on time: known at 07:30 the next morning.
+///
+/// It assumes that every build was on time, which production's may not have been. Provide it as `RouteSpeeds.Saved`,
+/// so an experiment can ask about moments before the real rows were written. It reads a day at a time.
+pub fn simulate(days: [i64]) -> RouteSpeed
+    needs { cs.datasets.Pings, std.sys.Clock }
+    fails { cs.datasets.Unread, cs.pipeline.Broken, NotDue }
+{
+    let once: Vec<i64> = days.to_vec()
+    once.sort()
+    once.dedup()
+    let out = RouteSpeed { rt: [], route_fps: cs.frame.Nullable.with_capacity<f64>(0), known_at: .{ us: [] } }
+    for stsd in once {
+        let span = day_span(stsd)
+        if std.time.wall_ns() / 1000 < span.end { fail NotDue { stsd, due: span.end } }
+        let day = cs.pipeline.checked(route_speed_day(cs.datasets.Pings.known(span)?, stsd))?
+        for row in 0..day.rt.len() {
+            out.rt.push(day.rt[row])
+            out.route_fps.push(.Some(day.route_fps[row]))
+            out.known_at.us.push(span.end)
+        }
+    }
+    out
+}
+
+/// `$1` and `$2` are the first and last `known_at`.
+pub const ROUTE_SPEED_QUERY: str =
+    """
+    SELECT "stsd", "rt", "route_fps", "known_at" FROM "route_speed" WHERE known_at >= $$1 AND known_at <= $$2
+    """
+
+/// The `route_speed` table.
+pub service RouteSpeedTable {
+    fn known(span: cs.pipeline.Span) -> RouteSpeedBuilds fails { cs.datasets.Unread };
+}
+
+pub layer RouteSpeedTable.Saved(move builds: RouteSpeedBuilds): RouteSpeedTable {
+    fn known(span: cs.pipeline.Span) -> RouteSpeedBuilds {
+        let out = RouteSpeedBuilds { stsd: [], rt: [], route_fps: [], known_at: .{ us: [] } }
+        for row in 0..builds.rt.len() {
+            let at = builds.known_at.us[row]
+            if span.holds(at) { out.add(builds.stsd[row], builds.rt[row], builds.route_fps[row], at) }
+        }
+        out
+    }
+}
+
+pub layer RouteSpeedTable.Postgres(url: view cs.database.Url): RouteSpeedTable needs { cs.database.Live } {
+    fn known(span: cs.pipeline.Span) -> RouteSpeedBuilds fails { cs.datasets.Unread } {
+        let c = cs.datasets.open(url, "route_speed")?
+        defer c.close()
+        route_speed(mut c, span) catch {
+            cs.datasets.BadId { column, text } => fail cs.datasets.unread("route_speed", "${cs.datasets.BadId { column, text }}")
+            e => fail cs.datasets.unread("route_speed", "$e")
+        }
+    }
+}
+
+/// The builds in `route_speed` known in `span`, in no order.
+pub fn route_speed(mut c: cs.database.Conn, span: cs.pipeline.Span) -> RouteSpeedBuilds
+    needs { cs.database.Live } fails { cs.database.Error, cs.datasets.BadId }
+{
+    let t = RouteSpeedBuilds { stsd: [], rt: [], route_fps: [], known_at: .{ us: [] } }
+    let ids = cs.datasets.Ids {}
+    let read: Result<u64, cs.database.Error> = try c.read(
+        ROUTE_SPEED_QUERY, [.Time(span.start), .Time(span.end)], [.Date, .Text, .Double, .Time],
+    ) { mut r => try {
+        let stsd = r.date()?
+        let rt: cs.frame.Id<cs.datasets.Route> = ids.of("rt", r.text()?)?
+        let fps = r.double()?
+        t.add(stsd, rt, fps, r.time()?)
+    } }
+    ids.settle(read)?
+    t
+}
+
+/// A column of a feature's rows, as the type of its table's column. `.None` is null.
+pub enum Column {
+    Text(Vec<Option<str>>)
+    Integer(Vec<Option<i32>>)
+    Double(Vec<Option<f64>>)
+    /// Days since the epoch.
+    Date(Vec<Option<i64>>)
+    /// Microseconds since the epoch, UTC.
+    Time(Vec<Option<i64>>)
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    match c {
+        .Text(xs) => xs.len()
+        .Integer(xs) => xs.len()
+        .Double(xs) => xs.len()
+        .Date(xs) => xs.len()
+        .Time(xs) => xs.len()
+    }
+}
+
+priv fn Column.write(c: Column, at: u64, mut w: cs.database.RowWriter) {
+    match c {
+        .Text(xs) => if xs[at] is .Some(x) { w.text(x) } else { w.null() }
+        .Integer(xs) => if xs[at] is .Some(x) { w.integer(x) } else { w.null() }
+        .Double(xs) => if xs[at] is .Some(x) { w.double(x) } else { w.null() }
+        .Date(xs) => if xs[at] is .Some(x) { w.date(x) } else { w.null() }
+        .Time(xs) => if xs[at] is .Some(x) { w.time(x) } else { w.null() }
+    }
+}
+
+/// The column that says when a row became known.
+pub const KNOWN_AT: str = "known_at"
+
+/// Adds a build of a service day beside its earlier ones, and returns how many rows it has. `columns` are the rows, a
+/// name and its values each, all as long. They are known from when they are written, whatever `known_at` came with them.
+pub fn add_day(mut c: cs.database.Conn, table: str, columns: [(str, Column)]) -> u64
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    let names: Vec<str> = []
+    let kept: Vec<u64> = []
+    for i in 0..columns.len() {
+        if columns[i].0 != KNOWN_AT {
+            names.push(columns[i].0.clone())
+            kept.push(i)
+        }
+    }
+    names.push(KNOWN_AT.clone())
+    let rows = if columns.len() == 0 { 0 } else { columns[0].1.len() }
+    for column in columns { assert column.1.len() == rows }
+    c.tx() { mut c =>
+        // One build at a time, so a later one is stamped later.
+        c.run("LOCK TABLE ${cs.database.quoted(table)?} IN SHARE ROW EXCLUSIVE MODE")?
+        let now = std.sys.Clock.wall().ns / 1000
+        let w = c.copy_rows(table, names)?
+        let wrote: Result<(), cs.database.Error> = try {
+            for at in 0..rows {
+                w.row(names.len().to_u16())
+                for i in kept { columns[i].1.write(at, mut w) }
+                w.time(now)
+                w.flush()?
+            }
+        }
+        w.end(mut c, move wrote)?
+    }?
+}

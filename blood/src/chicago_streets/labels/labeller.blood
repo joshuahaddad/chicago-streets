@@ -1,0 +1,541 @@
+/// Stop departures from positions. A run is (`vid`, `stsd`, `stst`). `label_run` sets aside pings that aren't
+/// where their `pdist` says (`placed`), starts the trip at the later of `trip_start` and `first_stop_start`,
+/// cleans the rest (`clean`), and interpolates each stop's times on distance.
+///
+/// `PatternFetches` says when each pid was fetched successfully: the request got no error and its body holds the pid's
+/// pattern.
+namespace cs.labels
+
+/// One version of a pid's pattern: its `first_seen` names it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PatternKey {
+    pub pid: i64
+    pub version: i64
+}
+
+/// One stop of a pattern version, in `seq` order.
+@derive(Eq, Show)
+pub struct Stop {
+    pub seq: i64
+    pub stpid: str
+    pub pdist: f64
+    pub lat: f64
+    pub lon: f64
+}
+
+/// Every stored pattern version's stops. None is empty.
+pub struct Patterns {
+    priv by_key: Map<PatternKey, Vec<Stop>>
+}
+
+pub fn Patterns.new() -> Patterns { Patterns { by_key: Map.new() } }
+
+pub fn Patterns.add(mut p: Patterns, key: PatternKey, move stops: Vec<Stop>) {
+    assert stops.len() > 0
+    p.by_key.insert(key, move stops)
+}
+
+/// The stops of a version, or `.None` when it isn't stored.
+pub fn Patterns.find(p: Patterns, key: PatternKey) -> Option<[Stop]> from { p } {
+    match p.by_key.index_of_opt(key) {
+        .Some(at) => .Some(p.by_key.values_view()[at]),
+        .None => .None,
+    }
+}
+
+/// The stops of a version that is stored; it traps on one that isn't.
+pub fn Patterns.stops(p: Patterns, key: PatternKey) -> [Stop] from { p } {
+    p.by_key.values_view()[p.by_key.index_of_opt(key) ?? std.u64.MAX]
+}
+
+/// A ping that implies more than this from the last kept ping is dropped: 70 mph in feet a second.
+pub const MAX_SPEED: f64 = 70.0 * 5280.0 / 3600.0
+
+/// Feet in a degree of latitude.
+pub const FEET_PER_DEGREE: f64 = 364000.0
+
+/// A ping at or before a pattern's first stop and farther than this from it, in feet, isn't at the trip's start.
+pub const START_RADIUS: f64 = 1500.0
+
+/// What makes a ping stale (see `is_stale`). Measured on 2026-12-10 and 12-14.
+pub const STALE_GAP: i64 = 120 * cs.core.SECOND
+
+pub const STALE_PDIST: f64 = 50.0
+
+pub const STALE_DISTANCE: f64 = 1500.0
+
+const RADIANS_PER_DEGREE: f64 = 3.141592653589793 / 180.0
+
+/// One position of a run: when, on which pattern version, how far along, where.
+@derive(Copy, Eq, Show)
+pub struct Ping {
+    pub tmstmp: i64
+    pub key: PatternKey
+    pub pdist: f64
+    pub lat: f64
+    pub lon: f64
+}
+
+/// One bus departing one stop on its run, from its pings alone. `bracket` is the time between the two pings the
+/// departure lies between.
+@derive(Eq, Show)
+pub struct StopEvent {
+    pub key: PatternKey
+    pub seq: i64
+    pub stpid: str
+    pub visit: u64
+    pub arrived_at: Option<i64>
+    pub departed_at: i64
+    pub bracket: i64
+}
+
+/// A ping cleaning kept: its time, and its distance along the run in feet.
+@derive(Copy)
+pub struct Kept {
+    pub tmstmp: i64
+    pub along: f64
+}
+
+/// A stretch of a run on one pattern version: its stops `first` to `end` (exclusive), placed at `offset` + pdist.
+@derive(Copy)
+pub struct Segment {
+    pub key: PatternKey
+    pub offset: f64
+    pub first: u64
+    pub end: u64
+}
+
+/// Kept pings whose distances run on from one to the next, and the pattern segments they cover, in order.
+pub struct Track {
+    pub kept: Vec<Kept>
+    pub segments: Vec<Segment>
+}
+
+/// True when a ping at `along` feet, `tmstmp`, neither goes back past `last` nor implies more than 70 mph.
+pub fn keeps(last: Kept, tmstmp: i64, along: f64) -> bool {
+    along >= last.along && (along - last.along) / seconds(tmstmp - last.tmstmp) <= MAX_SPEED
+}
+
+/// True when `ping` is at most 70 mph on from `previous`, both on one pattern version and `ping` not behind.
+fn within_speed(previous: Ping, ping: Ping) -> bool {
+    keeps(Kept { tmstmp: previous.tmstmp, along: previous.pdist }, ping.tmstmp, ping.pdist)
+}
+
+/// The distance in feet from a ping to a point, flat: the points are at most a few miles apart.
+pub fn feet_apart(a: Ping, lat: f64, lon: f64) -> f64 {
+    let north = (lat - a.lat) * FEET_PER_DEGREE
+    let east = (lon - a.lon) * FEET_PER_DEGREE * (a.lat * RADIANS_PER_DEGREE).cos()
+    north.hypot(east)
+}
+
+/// True when `ping`, on `last`'s pattern version, has `last`'s pdist but has moved away from it.
+fn is_stale(last: Ping, ping: Ping) -> bool {
+    ping.key == last.key
+        && (ping.pdist - last.pdist).abs() <= STALE_PDIST
+        && feet_apart(ping, last.lat, last.lon) > STALE_DISTANCE
+}
+
+/// A run's pings that are where their `pdist` says, on stored pattern versions.
+///
+/// At or before the first stop, a ping must be within `START_RADIUS` of it: CTA holds `pdist` at 0 wherever the
+/// bus is before its route. Past it, a stale ping after `STALE_GAP` is set aside. The pings after it are judged
+/// against the same last kept ping, so frozen pings that follow are set aside too.
+pub fn placed(pings: [Ping], patterns: Patterns) -> Vec<Ping> {
+    let kept: Vec<Ping> = Vec.with_capacity(pings.len())
+    for ping in pings {
+        let .Some(stops) = patterns.find(ping.key) else { continue }
+        let first = stops[0]
+        let keep = if ping.pdist <= first.pdist {
+            feet_apart(ping, first.lat, first.lon) <= START_RADIUS
+        } else if kept.len() > 0 {
+            let last = kept[kept.len() - 1]
+            !(ping.tmstmp - last.tmstmp >= STALE_GAP && is_stale(last, ping))
+        } else {
+            true
+        }
+        if keep { kept.push(ping) }
+    }
+    kept
+}
+
+/// The index of the run's last ping at or before its first stop, before it first goes past its second stop, on
+/// its first pattern version; 0 when it has none. A bus that creeps forward at the terminal hasn't left.
+fn first_stop_start(pings: [Ping], patterns: Patterns) -> u64 {
+    if pings.len() == 0 { return 0 }
+    let key = pings[0].key
+    let stops = patterns.stops(key)
+    if stops.len() < 2 { return 0 }
+    let last: u64 = 0
+    for i in 0..pings.len() {
+        let ping = pings[i]
+        if ping.key != key { return 0 }
+        if i > 0 && pings[i - 1].pdist <= stops[1].pdist && stops[1].pdist < ping.pdist { return last }
+        if ping.pdist <= stops[0].pdist { last = i }
+    }
+    0
+}
+
+/// The index of the ping before the run's first stop departure, or 0 when it has none.
+///
+/// A departure is a stop at or past one ping and before the next, on one pattern version. A ping more than 70 mph
+/// on is skipped. A bus that drives to its first stop under the trip, `pdist` falling, starts at its last ping
+/// there. A bus that sat at the stop starts at its ping before it got there, so the stop keeps its arrival.
+fn trip_start(pings: [Ping], patterns: Patterns) -> u64 {
+    let last: u64 = 0
+    for i in 1..pings.len() {
+        let previous = pings[last]
+        let ping = pings[i]
+        if ping.key == previous.key && ping.pdist >= previous.pdist {
+            if !within_speed(previous, ping) { continue }
+            for stop in patterns.stops(ping.key) {
+                if previous.pdist <= stop.pdist && stop.pdist < ping.pdist {
+                    return before_arriving(pings, last, stop.pdist)
+                }
+            }
+        }
+        last = i
+    }
+    0
+}
+
+/// From `pings[from]` at `at` feet, back over the pings there to the one before them, if it's short of `at` on the
+/// same pattern version and within 70 mph; `from` when `pings[from]` isn't at `at`.
+fn before_arriving(pings: [Ping], from: u64, at: f64) -> u64 {
+    if pings[from].pdist != at { return from }
+    let i = from
+    while i > 0 && pings[i - 1].key == pings[i].key && pings[i - 1].pdist == at { i -= 1 }
+    if i == 0 { return 0 }
+    let before = pings[i - 1]
+    if before.key == pings[i].key && before.pdist < at && within_speed(before, pings[i]) { i - 1 } else { i }
+}
+
+/// The stop on both patterns between two pings: (its index on `old`, its index on `new`), or `.None`.
+///
+/// It's the first stop on `old`, from `from`, at or past `after` (the last kept ping's pdist on `old`) that is
+/// also on `new` at or before `before` (the next ping's pdist on `new`).
+fn find_join(old: [Stop], new: [Stop], from: u64, after: f64, before: f64) -> Option<(u64, u64)> {
+    for i in from..old.len() {
+        if old[i].pdist < after { continue }
+        for j in 0..new.len() {
+            if new[j].stpid == old[i].stpid && new[j].pdist <= before { return .Some((i, j)) }
+        }
+    }
+    .None
+}
+
+/// A run's pings, in time order and on stored versions, cleaned into tracks.
+///
+/// A ping is kept when `keeps` says so against the last kept ping. At a change of pattern version, the run joins
+/// at `find_join`'s stop and distance runs on across it; with no such stop, a new track starts.
+pub fn clean(pings: [Ping], patterns: Patterns) -> Vec<Track> {
+    let tracks: Vec<Track> = []
+    for ping in pings {
+        let stops = patterns.stops(ping.key)
+        let fresh = if tracks.len() == 0 {
+            true
+        } else {
+            let at = tracks.len() - 1
+            !extend(mut tracks[at], ping, stops, patterns)
+        }
+        if fresh {
+            tracks.push(Track {
+                kept: [Kept { tmstmp: ping.tmstmp, along: ping.pdist }],
+                segments: [Segment { key: ping.key, offset: 0.0, first: 0, end: stops.len() }],
+            })
+        }
+    }
+    tracks
+}
+
+/// Take `ping` into `track` or drop it; false when no stop joins its pattern version to the track's.
+fn extend(mut track: Track, ping: Ping, stops: [Stop], patterns: Patterns) -> bool {
+    let at = track.segments.len() - 1
+    let segment = track.segments[at]
+    let last = track.kept[track.kept.len() - 1]
+    if ping.key == segment.key {
+        let along = segment.offset + ping.pdist
+        if keeps(last, ping.tmstmp, along) { track.kept.push(Kept { tmstmp: ping.tmstmp, along }) }
+        return true
+    }
+    let old = patterns.stops(segment.key)
+    let .Some((i, j)) = find_join(old, stops, segment.first, last.along - segment.offset, ping.pdist) else {
+        return false
+    }
+    let offset = segment.offset + old[i].pdist - stops[j].pdist
+    let along = offset + ping.pdist
+    if keeps(last, ping.tmstmp, along) {
+        track.segments[at].end = i
+        track.segments.push(Segment { key: ping.key, offset, first: j, end: stops.len() })
+        track.kept.push(Kept { tmstmp: ping.tmstmp, along })
+    }
+    true
+}
+
+/// The time the bus was `along` feet, at constant speed between two kept pings with different distances.
+fn interpolate(before: Kept, after: Kept, along: f64) -> i64 {
+    let share = (along - before.along) / (after.along - before.along)
+    before.tmstmp + scale(share, after.tmstmp - before.tmstmp)
+}
+
+/// The stop events of one run, in the order it walks its stops.
+///
+/// A departure is interpolated between the last kept ping at or before the stop and the next one, an arrival
+/// between the first kept ping at or past it and the one before. A stop with no departure gets no row.
+pub fn label_run(pings: [Ping], patterns: Patterns) -> Vec<StopEvent> {
+    let events: Vec<StopEvent> = []
+    let visits: Map<str, u64> = Map.new()
+    let here = placed(pings, patterns)
+    let start = std.num.max(trip_start(here, patterns), first_stop_start(here, patterns))
+    for track in clean(here[start..], patterns) {
+        let kept = track.kept.view_of()
+        for segment in track.segments {
+            for stop in patterns.stops(segment.key)[segment.first..segment.end] {
+                let visit = (visits.get_cloned(stop.stpid) ?? 0) + 1
+                visits.insert(stop.stpid.clone(), visit)
+                let along = segment.offset + stop.pdist
+                let after = kept.partition_point { k => k.along <= along }
+                if after == 0 || after == kept.len() { continue }
+                let reached = kept.partition_point { k => k.along < along }
+                events.push(StopEvent {
+                    key: segment.key,
+                    seq: stop.seq,
+                    stpid: stop.stpid.clone(),
+                    visit,
+                    arrived_at: if reached == 0 {
+                        .None
+                    } else {
+                        .Some(interpolate(kept[reached - 1], kept[reached], along))
+                    },
+                    departed_at: interpolate(kept[after - 1], kept[after], along),
+                    bracket: kept[after].tmstmp - kept[after - 1].tmstmp,
+                })
+            }
+        }
+    }
+    events
+}
+
+/// The watcher's first sweep, 2026-12-15 02:20 UTC. A stop event before it, or before its pid's first successful
+/// fetch, is backfilled.
+pub const WATCHER_FIRST_SWEEP: i64 = 20802 * cs.core.DAY + 2 * cs.core.HOUR + 20 * cs.core.MINUTE
+
+/// One getpatterns request, as `request_log` and `raw_body` key it.
+@derive(Eq, Hash, Show)
+pub struct Request {
+    pub poll_id: str
+    pub number: i64
+}
+
+/// A request's body can't be read.
+@derive(Show)
+pub struct BodyUnreadable { pub reason: str }
+
+/// What getpatterns responses held. A body that is missing or doesn't parse holds no pattern.
+pub service Bodies {
+    fn holds(request: Request, pid: i64) -> bool fails { BodyUnreadable };
+}
+
+/// The pids each request's body holds, already parsed.
+pub layer Bodies.Memory(held: view Map<Request, Vec<i64>>): Bodies {
+    fn holds(request: Request, pid: i64) -> bool {
+        if held.get_view(request) is .Some(pids) { pids.contains(pid) } else { false }
+    }
+}
+
+struct Asked {
+    at: i64
+    request: Request
+}
+
+/// Every getpatterns request without an error, by the pids it asked for.
+pub struct PatternFetches {
+    priv by_pid: Map<i64, Vec<Asked>>
+}
+
+pub fn PatternFetches.new() -> PatternFetches { PatternFetches { by_pid: Map.new() } }
+
+/// Add a request that started at `at` and got no error. Requests come in the order they started.
+pub fn PatternFetches.add(mut f: PatternFetches, at: i64, request: Request, asked: Set<i64>) {
+    for pid in asked.items_view() {
+        if f.by_pid.get_view(pid) is .Some(before) { assert before[before.len() - 1].at <= at }
+        f.by_pid.push_entry(pid, Asked { at, request: request.clone() })
+    }
+}
+
+/// The pid's last successful fetch at or before `at`.
+pub fn PatternFetches.last_at_or_before(f: PatternFetches, pid: i64, at: i64) -> Option<i64>
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(asked) = f.by_pid.get_view(pid) else { return .None }
+    let i = asked.view_of().partition_point { a => a.at <= at }
+    while i > 0 {
+        i -= 1
+        if Bodies.holds(asked[i].request, pid)? { return .Some(asked[i].at) }
+    }
+    .None
+}
+
+/// The pid's first successful fetch after `at`.
+pub fn PatternFetches.first_after(f: PatternFetches, pid: i64, at: i64) -> Option<i64>
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(asked) = f.by_pid.get_view(pid) else { return .None }
+    for i in asked.view_of().partition_point({ a => a.at <= at })..asked.len() {
+        if Bodies.holds(asked[i].request, pid)? { return .Some(asked[i].at) }
+    }
+    .None
+}
+
+/// The time between the successful fetches around `at`, or `.None` when the pid has none before it or none after.
+pub fn PatternFetches.pattern_gap(f: PatternFetches, pid: i64, at: i64) -> Option<i64>
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(before) = f.last_at_or_before(pid, at)? else { return .None }
+    let .Some(after) = f.first_after(pid, at)? else { return .None }
+    .Some(after - before)
+}
+
+/// True when `at` is before the later of the pid's first successful fetch and the watcher's first sweep.
+pub fn PatternFetches.backfilled(f: PatternFetches, pid: i64, at: i64) -> bool
+    needs { Bodies } fails { BodyUnreadable }
+{
+    let .Some(first) = f.first_after(pid, std.i64.MIN)? else { return true }
+    at < std.num.max(first, WATCHER_FIRST_SWEEP)
+}
+
+/// The pids of the patterns in a getpatterns body, as the client parses them: none when it isn't a Bus Tracker response.
+pub fn pids_held(body: [u8]) -> Vec<i64> {
+    let parsed = cs.bus_tracker.parse_body<cs.bus_tracker.Pattern>(body, "pid", 0) catch {
+        cs.bus_tracker.MalformedResponse {} => return []
+    }
+    [pattern.pid for pattern in parsed.records]
+}
+
+/// The pids each body holds, of those read.
+pub struct Held { priv by_request: Map<Request, Vec<i64>> }
+
+/// What the bodies in `held` hold. Asking for one that wasn't read fails: taking it as empty would change the answer.
+pub layer Read(held: view Held): Bodies {
+    fn holds(request: Request, pid: i64) -> bool fails { BodyUnreadable } {
+        let .Some(pids) = held.by_request.get_view(request) else {
+            fail BodyUnreadable { reason: "the body of request ${request.number} of ${request.poll_id} wasn't read" }
+        }
+        pids.contains(pid)
+    }
+}
+
+/// A getpatterns request without an error, and the pids it asked for.
+pub struct Fetch {
+    pub at: i64
+    pub request: Request
+    pub asked: Set<i64>
+}
+
+priv const BODIES_BETWEEN: str = """
+    SELECT r.poll_id::text, r.request_number, b.body FROM request_log r JOIN raw_body b USING (poll_id, request_number)
+    WHERE r.call = 'getpatterns' AND r.error IS NULL AND r.request_start_time BETWEEN $$1 AND $$2
+    """
+
+priv const BODY: str = "SELECT body FROM raw_body WHERE poll_id = $$1 AND request_number = $$2"
+
+/// Reads what `PatternFetches` needs to tell of any time from `start` to `end`, for these pids: every body
+/// between the two, and for each pid those before, after and from the first on, up to one that holds it. `history` is
+/// every fetch, in time order. Each body is parsed as it comes, and none is kept: a day's are about a gigabyte.
+pub fn read_bodies(mut c: cs.database.Conn, history: [Fetch], pids: Set<i64>, start: i64, end: i64) -> Held
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    let held = Held { by_request: Map.new() }
+    let _ = c.read(BODIES_BETWEEN, [.Time(start), .Time(end)], [.Text, .Smallint, .Bytes]) { mut r => try {
+        let request = Request { poll_id: text(r.text()?)?, number: r.smallint()?.to_i64() }
+        let found = pids_held(r.bytes()?)
+        held.by_request.insert(move request, move found)
+    } }?
+    let by_pid: Map<i64, Vec<u64>> = Map.new()
+    for i in 0..history.len() {
+        // A request between the two that has no body holds nothing.
+        let within = history[i].at >= start && history[i].at <= end
+        if within && !held.by_request.contains(history[i].request) {
+            held.by_request.insert(history[i].request.clone(), [])
+        }
+        for pid in history[i].asked.items_view() {
+            if pids.contains(pid) { by_pid.push_entry(pid, i) }
+        }
+    }
+    for pid in pids.items_view() {
+        let .Some(own) = by_pid.get_view(pid) else { continue }
+        for i in own { if held.adds(mut c, history[i].request, pid)? { break } }
+        let before = own.view_of().partition_point { i => history[i].at < start }
+        for back in 0..before { if held.adds(mut c, history[own[before - 1 - back]].request, pid)? { break } }
+        for at in own.view_of().partition_point({ i => history[i].at <= end })..own.len() {
+            if held.adds(mut c, history[own[at]].request, pid)? { break }
+        }
+    }
+    held
+}
+
+/// Reads the request's body if it wasn't, and returns whether it holds the pid.
+priv fn Held.adds(mut h: Held, mut c: cs.database.Conn, request: Request, pid: i64) -> bool
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    if h.by_request.get_view(request) is .Some(pids) { return pids.contains(pid) }
+    let pids: Vec<i64> = []
+    let _ = c.read(BODY, [.Text(request.poll_id.clone()), .Int(request.number)], [.Bytes]) { mut r => try {
+        pids = pids_held(r.bytes()?)
+    } }?
+    let holds = pids.contains(pid)
+    h.by_request.insert(request.clone(), move pids)
+    holds
+}
+
+priv fn text(bytes: [u8]) -> str fails { cs.database.Error } {
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail cs.database.Error.Mistyped }
+}
+
+priv const STOPS: str = """
+    SELECT pid, first_seen, seq, stpid, pdist, lat, lon FROM pattern_point WHERE typ = 'S'
+    ORDER BY pid, first_seen, seq
+    """
+
+priv const FETCHES: str = """
+    SELECT request_start_time, poll_id::text, request_number, params->>'pid' FROM request_log
+    WHERE call = 'getpatterns' AND error IS NULL ORDER BY request_start_time
+    """
+
+/// Every stored pattern version's stops.
+priv fn read_patterns(mut c: cs.database.Conn) -> Patterns
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    let patterns = Patterns.new()
+    let key = PatternKey { pid: 0, version: 0 }
+    let stops: Vec<Stop> = []
+    let _ = c.read(STOPS, [], [.Integer, .Time, .Integer, .Text, .Double, .Double, .Double]) { mut r => try {
+        let pid = r.integer()?.to_i64()
+        let own = PatternKey { pid, version: r.time()? }
+        if own != key && stops.len() > 0 { patterns.add(key, std.mem.take(mut stops)) }
+        key = own
+        let seq = r.integer()?.to_i64()
+        let stpid = text(r.text()?)?
+        stops.push(Stop { seq, stpid, pdist: r.double()?, lat: r.double()?, lon: r.double()? })
+    } }?
+    if stops.len() > 0 { patterns.add(key, move stops) }
+    patterns
+}
+
+/// Every getpatterns request without an error, in time order.
+priv fn read_fetches(mut c: cs.database.Conn) -> Vec<Fetch>
+    needs { cs.database.Live } fails { cs.database.Error }
+{
+    let history: Vec<Fetch> = []
+    let _ = c.read(FETCHES, [], [.Time, .Text, .Smallint, .Text]) { mut r => try {
+        let at = r.time()?
+        let request = Request { poll_id: text(r.text()?)?, number: r.smallint()?.to_i64() }
+        let asked: Set<i64> = Set.new()
+        for pid in text(r.text()?)?.split(",") {
+            asked.insert(std.num.parse_i64(pid) catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail cs.database.Error.Mistyped
+            })
+        }
+        history.push(Fetch { at, request, asked })
+    } }?
+    history
+}

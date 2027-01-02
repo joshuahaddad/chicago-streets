@@ -52,12 +52,12 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let url = cs.database.Url.new(std.sys.Env.var(cs.database.URL_VARIABLE) ?? "")
         provide {
-            cs.sources.Pings(url), cs.sources.DayLabels(url), cs.sources.DayPredictions(url),
-            cs.sources.RouteSpeedTable(url),
+            cs.datasets.Pings.Postgres(url), cs.datasets.DayLabels.Postgres(url), cs.datasets.DayPredictions.Postgres(url),
+            cs.features.RouteSpeedTable.Postgres(url),
         } {
             try {
                 if args.len() != 3 || args[0] != "load" { fail Usage { what: "load DATASET DAY" } }
-                let .Some(day) = cs.daily.parse_day(args[2]) else { fail Usage { what: "${args[2]} is no date" } }
+                let .Some(day) = cs.orchestration.parse_day(args[2]) else { fail Usage { what: "${args[2]} is no date" } }
                 let out = std.text.join(load(args[1], day)?, "\n")
                 out.push("\n")
                 std.sys.Stdio.write_out(out)?

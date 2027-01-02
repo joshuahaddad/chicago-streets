@@ -1,0 +1,20 @@
+namespace cs.ingest
+
+/// A version 5 UUID: a SHA-1 of a namespace and a name.
+pub fn uuid5(namespace_id: std.Uuid, name: str) -> std.Uuid {
+    let input: Vec<u8> = []
+    for half in [namespace_id.hi, namespace_id.lo] {
+        for i in 0..8u64 { input.push((half >> (56 - 8 * i) & 0xff).to_u8()) }
+    }
+    let text: [u8] = name
+    for b in text { input.push(b) }
+    let digest: [u8; 20] = [0; 20]
+    std.crypto.sha1_into(input, mut digest)
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8u64 {
+        hi = hi << 8 | digest[i].to_u64()
+        lo = lo << 8 | digest[i + 8].to_u64()
+    }
+    std.Uuid { hi: hi & 0xffff_ffff_ffff_0fff | 0x5000, lo: lo & 0x3fff_ffff_ffff_ffff | 0x8000_0000_0000_0000 }
+}

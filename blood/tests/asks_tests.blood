@@ -1,0 +1,142 @@
+namespace cs.features
+
+priv fn asks() -> Asks {
+    Asks {
+        vid: [bus("1"), bus("2"), bus("9")],
+        rt: [route("22"), route("9"), route("22")],
+        made_at: .{ us: [at(5), at(8), at(12)] },
+    }
+}
+
+/// Both features' values for each ask, as text.
+priv fn values(j: Joined) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in 0..j.asks.vid.len() {
+        let bus = if j.recent_fps.at(row) is .Some(x) { "$x" } else { "-" }
+        let route = if j.route_fps.at(row) is .Some(x) { "$x" } else { "-" }
+        out.push("${j.asks.vid[row]} $bus $route")
+    }
+    out
+}
+
+/// What the joined features are, and what was pulled to make them.
+priv const BUS_SPAN: cs.pipeline.Span = .{ start: T0 - 25 * cs.core.MINUTE, end: T0 + 12 * cs.core.MINUTE }
+
+priv const ROUTE_SPAN: cs.pipeline.Span = .{
+    start: T0 + 5 * cs.core.MINUTE - 4 * cs.core.DAY, end: T0 + 12 * cs.core.MINUTE,
+}
+
+priv const WANTED: [str; 3] = ["1 18.333333333333332 11.0", "2 7.5 -", "9 - 12.0"]
+
+test "each source is read once, as far back as the features need and no further" {
+    provide {
+        ReadLog, cs.datasets.Pings.Saved(pings()), Noted, cs.datasets.Pings.Once, RecentSpeeds.Live,
+        RouteSpeedTable.Saved(route_builds()), NotedTable, RouteSpeeds.Live,
+    } {
+        assert values(join_features(asks())?) == WANTED
+        assert Read.all() == [("pings", BUS_SPAN), ("route_speed", ROUTE_SPAN)]
+    }
+}
+
+test "a training set and a live request get the same values" {
+    provide {
+        cs.datasets.Pings.Saved(pings()), RecentSpeeds.Live, RouteSpeedTable.Saved(route_builds()), RouteSpeeds.Live,
+    } {
+        let all = asks()
+        let alone: Vec<str> = []
+        for i in 0..all.vid.len() {
+            let one = Asks { vid: [all.vid[i]], rt: [all.rt[i]], made_at: .{ us: [all.made_at.us[i]] } }
+            alone.push(values(join_features(move one)?)[0].clone())
+        }
+        assert alone == WANTED
+    }
+}
+
+test "a saved feature replaces its step, and nothing provides what only it read" {
+    // No `Pings` here: with the speeds saved, the program that reads none is the one that compiles.
+    let saved = recent_speed(RecentSpeed.Reads.of(pings()))
+    provide { ReadLog, RecentSpeeds.Saved(move saved), RouteSpeedTable.Saved(route_builds()), NotedTable, RouteSpeeds.Live } {
+        assert values(join_features(asks())?) == WANTED
+        assert Read.all() == [("route_speed", ROUTE_SPAN)]
+    }
+}
+
+test "a saved table that does not cover the asks gives nulls" {
+    let none = RouteSpeed { rt: [], route_fps: cs.frame.Nullable.with_capacity<f64>(0), known_at: .{ us: [] } }
+    provide { cs.datasets.Pings.Saved(cs.datasets.PingTable.empty()), RecentSpeeds.Live, RouteSpeeds.Saved(move none) } {
+        assert values(join_features(asks())?) == ["1 - -", "2 - -", "9 - -"]
+    }
+}
+
+/// A feature with a longer reach on the same source.
+priv fn wide_reader(span: cs.pipeline.Span) -> u64 needs { cs.datasets.Pings } fails { cs.datasets.Unread } {
+    cs.datasets.Pings.known(span.back(45 * cs.core.MINUTE))?.len()
+}
+
+test "features on one source share a pull as long as the longest wants" {
+    let span = cs.pipeline.Span { start: at(0), end: at(12) }
+    provide { ReadLog, cs.datasets.Pings.Saved(pings()), Noted, cs.datasets.Pings.Once, RecentSpeeds.Live } {
+        RecentSpeeds.want(span)
+        cs.datasets.Pings.want(span.back(45 * cs.core.MINUTE))
+        let speeds = RecentSpeeds.known(span)?
+        assert wide_reader(span)? == 16 && speeds.vid.len() > 0
+        assert Read.all() == [("pings", span.back(45 * cs.core.MINUTE))]
+    }
+    // Not saying what is wanted costs a second pull and changes no row.
+    provide { ReadLog, cs.datasets.Pings.Saved(pings()), Noted, cs.datasets.Pings.Once, RecentSpeeds.Live } {
+        RecentSpeeds.known(span)?
+        assert wide_reader(span)? == 16 && Read.all().len() == 2
+    }
+}
+
+test "asks that repeat are an error, and so are none" {
+    provide { cs.datasets.Pings.Saved(pings()), RecentSpeeds.Live, RouteSpeedTable.Saved(route_builds()), RouteSpeeds.Live } {
+        let twice = Asks { vid: [bus("1"), bus("1")], rt: [route("22"), route("9")], made_at: .{ us: [at(5), at(5)] } }
+        let broken = try { join_features(move twice)?; "" } catch {
+            cs.pipeline.Broken { reason, .. } => reason
+            cs.pipeline.NoAsks {} => "no asks"
+            cs.datasets.Unread { reason, .. } => reason
+        }
+        assert broken == "1 rows repeat another's key"
+        let none = Asks { vid: [], rt: [], made_at: .{ us: [] } }
+        let empty = try { join_features(move none)?; "" } catch {
+            cs.pipeline.Broken { reason, .. } => reason
+            cs.pipeline.NoAsks {} => "no asks"
+            cs.datasets.Unread { reason, .. } => reason
+        }
+        assert empty == "no asks"
+    }
+}
+
+/// A model: the seconds to go 1000 feet at the bus's speed, or at its route's when the bus has none.
+priv fn eta(j: Joined, row: u64) -> Option<f64> {
+    let fps: Option<f64> = if j.recent_fps.at(row) is .Some(x) { .Some(x) } else { j.route_fps.at(row) }
+    fps.map({ move x => 1000.0 / x })
+}
+
+test "two models read one join, and a saved one replaces it with everything before it" {
+    let joined = provide {
+        ReadLog, cs.datasets.Pings.Saved(pings()), Noted, RecentSpeeds.Live, RouteSpeedTable.Saved(route_builds()),
+        NotedTable, RouteSpeeds.Live, JoinedFeatures.Live,
+    } {
+        let joined = JoinedFeatures.of(asks())?
+        assert [0u64, 1, 2].map({ row => eta(joined, row).is_some() }) == [true, true, true]
+        assert [0u64, 1, 2].map({ row => joined.recent_fps.at(row).is_some() }) == [true, true, false]
+        assert Read.all().len() == 2
+        joined
+    }
+    provide { JoinedFeatures.Saved(move joined) } {
+        assert values(JoinedFeatures.of(asks())?) == WANTED
+        let other = asks()
+        other.made_at.us[2] += 1
+        other.vid.push(bus("7"))
+        other.rt.push(route("22"))
+        other.made_at.us.push(at(3))
+        assert (try { JoinedFeatures.of(other)?; "" } catch {
+            NotTheAsks { asks_without_a_row, rows_without_an_ask } => "$asks_without_a_row $rows_without_an_ask"
+            cs.pipeline.Broken { reason, .. } => reason
+            cs.pipeline.NoAsks {} => "no asks"
+            cs.datasets.Unread { reason, .. } => reason
+        }) == "2 1"
+    }
+}
